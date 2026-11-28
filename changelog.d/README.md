@@ -78,4 +78,8 @@ fragment or edits `CHANGELOG.md` directly. A release pull request, which edits
 rules, but the fragments a pull request adds or changes are always checked.
 
 The layout is set in `[tool.towncrier]` in `pyproject.toml`, the heading and
-bullets in [template.md.j2](template.md.j2).
+bullets in [template.md.j2](template.md.j2), and the style the check enforces in
+`[tool.changelog-fragments]`. The check itself,
+`.github/check_changelog_fragments.py`, and the workflow that runs it,
+`.github/workflows/changelog.yml`, are the same in every repository that keeps
+its changelog this way; change them in all of them together.
