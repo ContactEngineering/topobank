@@ -546,24 +546,22 @@ def render_deepzoom(
         # Height pyramid for the interactive viewer, in a single file
         if generate_pyramid:
             filename = os.path.join(tmpdirname, PYRAMID_FILENAME)
-            try:
+            # Decide by type rather than by catching AttributeError, which
+            # would hide an error raised inside the topography's writer
+            if hasattr(data, "to_zarr_pyramid"):
                 # This is a Topography
                 data.to_zarr_pyramid(filename)
-            except AttributeError:
-                # This is likely just a numpy array
-                if physical_sizes is None or unit is None:
-                    filename = None
-                else:
-                    write_zarr_pyramid(
-                        data,
-                        filename,
-                        physical_sizes,
-                        unit,
-                        colorbar_title=colorbar_title,
-                        cmap=cmap,
-                    )
-            if filename is not None:
-                with open(filename, mode="rb") as f:
-                    folder.save_file(
-                        os.path.join(storage_prefix, PYRAMID_FILENAME), "der", File(f)
-                    )
+            else:
+                # A numpy array; the sizes and unit were checked above. The
+                # colormap is a property of the JPG pyramid, not of the heights.
+                write_zarr_pyramid(
+                    data,
+                    filename,
+                    physical_sizes,
+                    unit,
+                    colorbar_title=colorbar_title,
+                )
+            with open(filename, mode="rb") as f:
+                folder.save_file(
+                    os.path.join(storage_prefix, PYRAMID_FILENAME), "der", File(f)
+                )
