@@ -383,8 +383,12 @@ def delete_tolerating_restrict(
             outcome.deferred = len(candidates) - start
             break
         batch = candidates[start : start + batch_size]
+        # Each attempt in its own savepoint: a guard raising once Django's
+        # delete has begun writing (e.g. from a signal) must roll back only
+        # that attempt, also when the caller holds a transaction.
         try:
-            _, per_model = queryset.filter(pk__in=batch).delete()
+            with transaction.atomic():
+                _, per_model = queryset.filter(pk__in=batch).delete()
             outcome.deleted += per_model.get(model._meta.label, 0)
             continue
         except _PROTECTION_ERRORS:
@@ -396,7 +400,8 @@ def delete_tolerating_restrict(
                 outcome.deferred = len(rows) - i + len(candidates) - start - len(batch)
                 break
             try:
-                obj.delete()
+                with transaction.atomic():
+                    obj.delete()
                 outcome.deleted += 1
             except _PROTECTION_ERRORS:
                 known[obj.pk] = time.time()

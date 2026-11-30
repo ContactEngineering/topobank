@@ -122,9 +122,17 @@ def test_stops_at_the_deadline_and_defers_the_rest():
 
 @pytest.mark.django_db
 def test_deadline_inside_the_per_row_fallback(monkeypatch):
+    import types
+
     a, b, c = _surfaces(3)
-    clock = iter([0.0, 0.0, 0.0, 10.0, 10.0])  # out of time after the first row
-    monkeypatch.setattr(utils.time, "monotonic", lambda: next(clock))
+    # Checked before the batch and before each row: out of time after one row
+    clock = iter([0.0, 0.0, 10.0, 10.0])
+    # Patch the helper's view of the clock only, not `time.monotonic` itself
+    monkeypatch.setattr(
+        utils,
+        "time",
+        types.SimpleNamespace(monotonic=lambda: next(clock), time=time.time),
+    )
     with restricted(c.pk):
         outcome = delete_tolerating_restrict(
             Surface.all_objects.all(), "datasets", deadline=5.0, batch_size=3
