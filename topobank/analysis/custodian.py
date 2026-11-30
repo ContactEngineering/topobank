@@ -6,7 +6,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from ..taskapp.celeryapp import app
-from ..taskapp.utils import delete_tolerating_restrict
+from ..taskapp.utils import custodian_deadline, delete_tolerating_restrict
 from .models import WorkflowResult
 from .zip_model import ResultZipContainer
 
@@ -37,6 +37,8 @@ def periodic_cleanup():
     analysis_delay = getattr(
         settings, "TOPOBANK_ANALYSIS_DELETE_DELAY", settings.TOPOBANK_DELETE_DELAY
     )
+    # Shared by the two purges below; the bookkeeping steps after them always run.
+    deadline = custodian_deadline()
     # Resolve distinct PKs first: including the surfaces M2M in the filter
     # introduces a join that can return a row more than once, and ``.delete()``
     # cannot follow ``.distinct()``.
@@ -65,6 +67,7 @@ def periodic_cleanup():
         delete_tolerating_restrict(
             WorkflowResult.objects.filter(pk__in=deprecated_pks),
             "deprecated workflow results",
+            deadline=deadline,
         )
 
     # Delete all workflow results that were soft-deleted longer than the retention
@@ -83,7 +86,9 @@ def periodic_cleanup():
             count,
             settings.TOPOBANK_DELETE_DELAY,
         )
-        delete_tolerating_restrict(soft_deleted, "soft-deleted workflow results")
+        delete_tolerating_restrict(
+            soft_deleted, "soft-deleted workflow results", deadline=deadline
+        )
 
     # Delete all ZIP containers of workflow results (they are just temporary
     # download bundles and can be rebuilt at any time)

@@ -139,3 +139,25 @@ def test_periodic_cleanup_continues_past_restrict_protected_measurement(monkeypa
     assert Topography.all_objects.filter(pk=blocked.pk).exists()
     assert not Topography.all_objects.filter(pk=free.pk).exists()
     assert not Surface.all_objects.filter(pk=other_surface.pk).exists()
+
+
+@pytest.mark.django_db
+def test_periodic_cleanup_defers_purges_past_the_time_budget(settings):
+    # With the budget used up, the purges stop and leave their rows for the
+    # next run, while the cheap temporary-file steps still run.
+    from topobank.files.models import Manifest
+    from topobank.testing.mock_auth.authorization.models import PermissionSet
+
+    settings.TOPOBANK_CUSTODIAN_TIME_BUDGET = datetime.timedelta(0)
+    old = timezone.now() - datetime.timedelta(days=8)
+    surface = SurfaceFactory()
+    Surface.all_objects.filter(pk=surface.pk).update(deleted_at=old)
+    manifest = Manifest.objects.create(
+        permissions=PermissionSet.objects.create(), filename="orphan.txt", kind="raw"
+    )
+    Manifest.objects.filter(pk=manifest.pk).update(created_at=old, file=None)
+
+    periodic_cleanup()
+
+    assert Surface.all_objects.filter(pk=surface.pk).exists()
+    assert not Manifest.objects.filter(pk=manifest.pk).exists()

@@ -2,10 +2,15 @@ import importlib
 import logging
 import os
 import sys
+import time
+from dataclasses import dataclass
+from datetime import timedelta
 from functools import lru_cache
 from typing import Optional
 
+from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
+from django.core.cache import cache
 from django.db import transaction
 from django.db.models import RestrictedError
 
@@ -258,30 +263,157 @@ def run_task(
     transaction.on_commit(submit_task_to_celery)
 
 
-def delete_tolerating_restrict(queryset, description):
+#: Rows per bulk delete. Bounds the collector's memory and the size of one
+#: transaction, and how many rows a single RESTRICT failure sends down the
+#: (slow) per-row path.
+CUSTODIAN_DELETE_BATCH_SIZE = 100
+
+#: Seconds a row found protected by a RESTRICT reference is left alone before
+#: the custodian tries it again. Probing a protected row costs a full collector
+#: walk of everything that would cascade from it; repeating that for every
+#: protected row on every run is what kept the dataset purge busy for hours.
+#: Override with ``settings.TOPOBANK_CUSTODIAN_PROTECTED_TTL``.
+DEFAULT_CUSTODIAN_PROTECTED_TTL = 24 * 3600
+
+#: Wall-clock budget for one custodian run, shared by all its delete steps.
+#: Checked between batches, so a run can overshoot by one batch; keep it well
+#: below the manager queue's stalled-queue alarm (30 min).
+#: Override with ``settings.TOPOBANK_CUSTODIAN_TIME_BUDGET``.
+DEFAULT_CUSTODIAN_TIME_BUDGET = timedelta(minutes=15)
+
+
+def custodian_deadline():
+    """Monotonic deadline for a custodian run that starts now."""
+    budget = getattr(
+        settings, "TOPOBANK_CUSTODIAN_TIME_BUDGET", DEFAULT_CUSTODIAN_TIME_BUDGET
+    )
+    return time.monotonic() + budget.total_seconds()
+
+
+@dataclass
+class DeleteOutcome:
+    """What :func:`delete_tolerating_restrict` did with its rows."""
+
+    #: Rows deleted (not counting rows that went with them by CASCADE).
+    deleted: int = 0
+    #: Rows found protected by a RESTRICT reference in this call.
+    protected: int = 0
+    #: Rows left alone because an earlier call found them protected.
+    known_protected: int = 0
+    #: Rows not reached because the deadline passed.
+    deferred: int = 0
+
+
+def _protected_cache_key(model):
+    return f"custodian-restrict-protected:{model._meta.label_lower}"
+
+
+def _load_protected(model, ttl):
+    """Map pk -> time it was found protected, for entries younger than *ttl*.
+
+    The cache is an optimisation only: losing it (eviction, Redis restart,
+    an outage) costs one run that probes every protected row again.
+    """
+    try:
+        entries = cache.get(_protected_cache_key(model)) or {}
+    except Exception:  # noqa: BLE001 - a cache outage must not stop the purge
+        _log.warning("Custodian: could not read the protected-row cache.", exc_info=True)
+        return {}
+    cutoff = time.time() - ttl
+    return {pk: seen for pk, seen in entries.items() if seen >= cutoff}
+
+
+def _store_protected(model, entries, ttl):
+    try:
+        if entries:
+            cache.set(_protected_cache_key(model), entries, ttl)
+        else:
+            cache.delete(_protected_cache_key(model))
+    except Exception:  # noqa: BLE001
+        _log.warning("Custodian: could not write the protected-row cache.", exc_info=True)
+
+
+def delete_tolerating_restrict(
+    queryset, description, *, deadline=None, batch_size=CUSTODIAN_DELETE_BATCH_SIZE
+):
     """Delete the queryset's rows, skipping those protected by a RESTRICT reference.
 
     Downstream plugins may guard rows with RESTRICT foreign keys (e.g. a
     result a trained model was built from). A bulk delete aborts wholesale on
-    the first protected row, so fall back to per-row deletes and leave
-    protected rows for a later run, once their guard clears.
+    the first protected row, so this
 
-    Returns the number of rows that could not be deleted.
+    - deletes in batches of *batch_size* rows (in pk order), so one protected
+      row only sends its own batch down the per-row path;
+    - remembers rows found protected (in the Django cache, for
+      ``TOPOBANK_CUSTODIAN_PROTECTED_TTL`` seconds) and leaves them out of
+      later calls until that expires, so protected rows are probed about once
+      a day instead of on every run;
+    - stops when *deadline* (a :func:`time.monotonic` value) has passed and
+      reports the rest as deferred, so later steps of a custodian still run.
+      The next run picks the deferred rows up again.
+
+    Returns a :class:`DeleteOutcome`.
     """
-    try:
-        queryset.delete()
-        return 0
-    except RestrictedError:
-        skipped = 0
-        for obj in queryset.iterator():
+    model = queryset.model
+    ttl = getattr(
+        settings, "TOPOBANK_CUSTODIAN_PROTECTED_TTL", DEFAULT_CUSTODIAN_PROTECTED_TTL
+    )
+    known = _load_protected(model, ttl)
+
+    pks = list(queryset.order_by("pk").values_list("pk", flat=True).distinct())
+    # Forget rows that left the queryset (restored, or deleted elsewhere).
+    present = set(pks)
+    known = {pk: seen for pk, seen in known.items() if pk in present}
+    candidates = [pk for pk in pks if pk not in known]
+
+    outcome = DeleteOutcome(known_protected=len(pks) - len(candidates))
+
+    def out_of_time():
+        return deadline is not None and time.monotonic() >= deadline
+
+    for start in range(0, len(candidates), batch_size):
+        if out_of_time():
+            outcome.deferred = len(candidates) - start
+            break
+        batch = candidates[start : start + batch_size]
+        try:
+            _, per_model = queryset.filter(pk__in=batch).delete()
+            outcome.deleted += per_model.get(model._meta.label, 0)
+            continue
+        except RestrictedError:
+            pass
+        # Something in this batch is protected: find it row by row.
+        rows = list(queryset.filter(pk__in=batch).order_by("pk"))
+        for i, obj in enumerate(rows):
+            if out_of_time():
+                outcome.deferred = len(rows) - i + len(candidates) - start - len(batch)
+                break
             try:
                 obj.delete()
+                outcome.deleted += 1
             except RestrictedError:
-                skipped += 1
-        if skipped:
-            _log.info(
-                "Custodian: skipped %d %s protected by RESTRICT references.",
-                skipped,
-                description,
-            )
-        return skipped
+                known[obj.pk] = time.time()
+                outcome.protected += 1
+        if outcome.deferred:
+            break
+
+    _store_protected(model, known, ttl)
+
+    if outcome.deleted:
+        _log.info("Custodian: deleted %d %s.", outcome.deleted, description)
+    if outcome.protected or outcome.known_protected:
+        _log.info(
+            "Custodian: skipped %d %s protected by RESTRICT references "
+            "(%d newly found, %d known from earlier runs).",
+            outcome.protected + outcome.known_protected,
+            description,
+            outcome.protected,
+            outcome.known_protected,
+        )
+    if outcome.deferred:
+        _log.warning(
+            "Custodian: time budget used up; deferred %d %s to the next run.",
+            outcome.deferred,
+            description,
+        )
+    return outcome
