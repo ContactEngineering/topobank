@@ -12,6 +12,9 @@
 - BUG: A row found protected by a downstream RESTRICT foreign key is skipped
   for `TOPOBANK_CUSTODIAN_PROTECTED_TTL` seconds (default one day,
   remembered in the Django cache) instead of being probed again on every run
+- BUG: The custodians also skip rows protected by a downstream PROTECT
+  foreign key (e.g. a dataset published with topobank-publication) instead
+  of aborting the run
 - BUG: The dataset custodian deletes temporary ZIP containers and unlinked
   manifests before the purges, so a slow purge can no longer starve them
 - ENH: Deleting a manifest no longer saves the row it is about to delete (one

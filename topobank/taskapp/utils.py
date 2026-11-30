@@ -12,7 +12,7 @@ from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
 from django.db import transaction
-from django.db.models import RestrictedError
+from django.db.models import ProtectedError, RestrictedError
 
 from .celeryapp import app
 from .models import Dependency, TaskStateModel, Version
@@ -264,11 +264,11 @@ def run_task(
 
 
 #: Rows per bulk delete. Bounds the collector's memory and the size of one
-#: transaction, and how many rows a single RESTRICT failure sends down the
+#: transaction, and how many rows a single protected row sends down the
 #: (slow) per-row path.
 CUSTODIAN_DELETE_BATCH_SIZE = 100
 
-#: Seconds a row found protected by a RESTRICT reference is left alone before
+#: Seconds a row found protected by a RESTRICT or PROTECT reference is left alone before
 #: the custodian tries it again. Probing a protected row costs a full collector
 #: walk of everything that would cascade from it; repeating that for every
 #: protected row on every run is what kept the dataset purge busy for hours.
@@ -296,12 +296,17 @@ class DeleteOutcome:
 
     #: Rows deleted (not counting rows that went with them by CASCADE).
     deleted: int = 0
-    #: Rows found protected by a RESTRICT reference in this call.
+    #: Rows found protected by a RESTRICT or PROTECT reference in this call.
     protected: int = 0
     #: Rows left alone because an earlier call found them protected.
     known_protected: int = 0
     #: Rows not reached because the deadline passed.
     deferred: int = 0
+
+
+#: Raised by the collector when a RESTRICT or PROTECT foreign key forbids
+#: deleting a row. Both abort the delete before anything is changed.
+_PROTECTION_ERRORS = (RestrictedError, ProtectedError)
 
 
 def _protected_cache_key(model):
@@ -336,11 +341,13 @@ def _store_protected(model, entries, ttl):
 def delete_tolerating_restrict(
     queryset, description, *, deadline=None, batch_size=CUSTODIAN_DELETE_BATCH_SIZE
 ):
-    """Delete the queryset's rows, skipping those protected by a RESTRICT reference.
+    """Delete the queryset's rows, skipping those protected by a RESTRICT or
+    PROTECT reference.
 
-    Downstream plugins may guard rows with RESTRICT foreign keys (e.g. a
-    result a trained model was built from). A bulk delete aborts wholesale on
-    the first protected row, so this
+    Downstream plugins may guard rows with RESTRICT foreign keys (e.g. sds-api:
+    a result a trained model was built from) or PROTECT foreign keys (e.g.
+    topobank-publication: the dataset a publication points to). A bulk delete
+    aborts wholesale on the first protected row, so this
 
     - deletes in batches of *batch_size* rows (in pk order), so one protected
       row only sends its own batch down the per-row path;
@@ -380,7 +387,7 @@ def delete_tolerating_restrict(
             _, per_model = queryset.filter(pk__in=batch).delete()
             outcome.deleted += per_model.get(model._meta.label, 0)
             continue
-        except RestrictedError:
+        except _PROTECTION_ERRORS:
             pass
         # Something in this batch is protected: find it row by row.
         rows = list(queryset.filter(pk__in=batch).order_by("pk"))
@@ -391,7 +398,7 @@ def delete_tolerating_restrict(
             try:
                 obj.delete()
                 outcome.deleted += 1
-            except RestrictedError:
+            except _PROTECTION_ERRORS:
                 known[obj.pk] = time.time()
                 outcome.protected += 1
         if outcome.deferred:
@@ -403,7 +410,7 @@ def delete_tolerating_restrict(
         _log.info("Custodian: deleted %d %s.", outcome.deleted, description)
     if outcome.protected or outcome.known_protected:
         _log.info(
-            "Custodian: skipped %d %s protected by RESTRICT references "
+            "Custodian: skipped %d %s protected by RESTRICT or PROTECT references "
             "(%d newly found, %d known from earlier runs).",
             outcome.protected + outcome.known_protected,
             description,

@@ -47,9 +47,10 @@ def periodic_cleanup():
         q.delete()
 
     # The purges share one time budget; whatever they do not reach is picked
-    # up by the next run. A downstream RESTRICT (e.g. sds-api's
-    # PredictionResult on a measurement's workflow result) must not abort the
-    # whole purge and the steps after it. Small batches: a dataset or
+    # up by the next run. A downstream RESTRICT or PROTECT (e.g. sds-api's
+    # PredictionResult on a measurement's workflow result, or
+    # topobank-publication's Publication on a published dataset) must not
+    # abort the whole purge and the steps after it. Small batches: a dataset or
     # measurement delete removes every file it owns from storage (deepzoom
     # tiles: dozens to thousands each), so one batch can take minutes, and the
     # budget is only checked between batches.

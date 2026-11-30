@@ -1,7 +1,8 @@
 """Tests for ``topobank.taskapp.utils.delete_tolerating_restrict``.
 
-topobank itself has no RESTRICT foreign keys; downstream plugins (sds-api)
-add them. A ``pre_delete`` receiver that raises ``RestrictedError`` for chosen
+topobank itself has no RESTRICT or PROTECT foreign keys; downstream plugins
+add them (sds-api: RESTRICT; topobank-publication: PROTECT). A ``pre_delete``
+receiver that raises ``RestrictedError`` (or ``ProtectedError``) for chosen
 rows stands in for such a guard: like the real thing, it aborts a bulk delete
 as a whole and only the guarded row's own delete.
 """
@@ -10,7 +11,7 @@ import time
 from contextlib import contextmanager
 
 import pytest
-from django.db.models import RestrictedError
+from django.db.models import ProtectedError, RestrictedError
 from django.db.models.signals import pre_delete
 
 from topobank.manager.models import Surface
@@ -20,14 +21,14 @@ from topobank.testing.factories import SurfaceFactory
 
 
 @contextmanager
-def restricted(*protected_pks, probes=None):
-    """Make deleting any Surface in *protected_pks* raise RestrictedError."""
+def restricted(*protected_pks, probes=None, error=RestrictedError):
+    """Make deleting any Surface in *protected_pks* raise *error*."""
 
     def guard(sender, instance, **kwargs):
         if instance.pk in protected_pks:
             if probes is not None:
                 probes.append(instance.pk)
-            raise RestrictedError("protected", set())
+            raise error("protected", set())
 
     pre_delete.connect(guard, sender=Surface, weak=False)
     try:
@@ -57,6 +58,19 @@ def test_skips_protected_rows_and_deletes_the_rest():
             Surface.all_objects.all(), "datasets", batch_size=2
         )
     assert outcome.deleted == 3
+    assert outcome.protected == 1
+    assert list(Surface.all_objects.values_list("pk", flat=True)) == [b.pk]
+
+
+@pytest.mark.django_db
+def test_skips_rows_protected_by_a_protect_foreign_key():
+    # topobank-publication guards a published dataset with on_delete=PROTECT.
+    a, b, c = _surfaces(3)
+    with restricted(b.pk, error=ProtectedError):
+        outcome = delete_tolerating_restrict(
+            Surface.all_objects.all(), "datasets", batch_size=2
+        )
+    assert outcome.deleted == 2
     assert outcome.protected == 1
     assert list(Surface.all_objects.values_list("pk", flat=True)) == [b.pk]
 
