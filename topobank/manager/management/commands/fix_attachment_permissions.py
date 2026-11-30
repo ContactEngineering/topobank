@@ -14,20 +14,32 @@ broke that (topobank#1414), and copies are how datasets are published:
 Listing the attachments of such a published dataset is a 404 for everyone who
 could not see the original.
 
-A folder used only by the object whose permissions it lacks is switched to the
-object's permission set. A folder shared between objects with different
-permission sets cannot be: whatever it is switched to, one of them loses
-access or the other one's attachments become visible to too many users. Every
-object whose permissions differ from the shared folder's gets a copy of the
-folder with its own permission set instead.
+Every object whose permissions differ from its folder's gets a copy of the
+folder with its own permission set, and the old folder keeps its permissions.
+A folder shared between objects with different permission sets cannot simply
+be switched: whatever it is switched to, one of them loses access or the other
+one's attachments become visible to too many users. A folder used by a single
+object is copied too, rather than switched in place, because switching would
+make public whatever its files hold at that moment and whatever is written to
+them afterwards (e.g. through an upload URL handed out before), while a copy
+makes public only bytes that were checked, at storage paths nobody can write
+to. The old folder is then no longer used; it stays private and is reported,
+like folders of deleted datasets, which are kept too.
 
 Only files that existed when the dataset was published are made visible. The
 private original stays editable, so its owner may have added or replaced
 attachments in a shared folder after publication; those were never part of the
 publication and must not become public. A file created, changed or confirmed
-after publication is therefore left out of a copy, and a folder of a single
-object that contains such a file is not switched at all. Both are reported, for
-an admin to review.
+after publication, whose bytes were written after publication, or which is
+not confirmed at all, is therefore left out of a copy,
+and a folder of a single object that contains such a file is not copied at all
+(its other files would be published without it). Both are reported, for an
+admin to review.
+
+Uploads do not take any lock this command could wait for, so each file is
+checked against the state its age check approved, both before and after it is
+copied: if it was replaced at any point after that check, nothing of the folder
+is copied and it is reported, for another run.
 """
 
 import logging
@@ -99,43 +111,66 @@ def _last_change(manifest):
     return max(t for t in times if t is not None)
 
 
+def _written_at(manifest):
+    """When the bytes of `manifest` were written to storage; `None` if it has
+    none."""
+    if not manifest.file.name:
+        return None
+    return manifest.file.storage.get_modified_time(manifest.file.name)
+
+
+def _state(manifest):
+    """What identifies a file's content: its stored bytes (their name and when
+    they were written) and its row's last change. A replacement changes one of
+    them, also one that writes storage but not the row (an upload URL that was
+    handed out before and is used again)."""
+    return (manifest.file.name, _written_at(manifest)), _last_change(manifest)
+
+
 def _split_by_publication(folder, published_at):
-    """Files of `folder` from before and after publication (or of unknown age)."""
-    before, after = [], []
+    """The files of `folder` from before publication, each with the `_state()`
+    that was approved, and those from after publication or of unknown age.
+
+    Both the row and the bytes must predate publication: a row is read before
+    its bytes, so bytes written in between are caught by their own age. An
+    unfinished upload is of unknown age, as its bytes may arrive at any time.
+    """
+    approved, after = {}, []
     for manifest in folder.files.all():
-        if published_at is not None and _last_change(manifest) <= published_at:
-            before.append(manifest)
-        else:
+        if (
+            published_at is None
+            or manifest.confirmed_at is None
+            or _last_change(manifest) > published_at
+        ):
             after.append(manifest)
-    return before, after
+            continue
+        state = _state(manifest)
+        (_, written_at), _ = state
+        if written_at is None or written_at > published_at:
+            after.append(manifest)
+        else:
+            approved[manifest] = state
+    return approved, after
 
 
 class ChangedDuringCopy(Exception):
-    """A source file was replaced while it was being copied."""
+    """A source file was replaced after its age was checked."""
 
     def __init__(self, manifest):
         super().__init__(manifest)
         self.manifest = manifest
 
 
-def _stored_state(manifest):
-    """What identifies the bytes of `manifest` in storage: their name and when
-    they were written. A replacement changes one of the two, also one that
-    writes storage before its manifest row (a direct upload)."""
-    name = manifest.file.name
-    return name, manifest.file.storage.get_modified_time(name)
+def _copy_folder(folder, approved, permissions):
+    """A copy of `folder` with only the approved files and `permissions`.
 
-
-def _copy_folder(folder, manifests, permissions):
-    """A copy of `folder` with only the given (valid) files and `permissions`.
-
-    The age of each file was checked before, but its owner may replace it
-    while it is copied, and storage is outside any transaction. So each file's
-    stored bytes and manifest row are compared before and after it is copied;
-    if either changed, the copied files are deleted and `ChangedDuringCopy` is
-    raised, for the caller's transaction to roll back. The manifest rows are
-    locked meanwhile, so a replacement cannot record itself before the
-    comparison has seen its bytes.
+    `approved` maps each file whose age was checked to its `_state()` at that
+    check. Its owner may replace it at any time after, and storage is outside
+    any transaction. So each file is compared with its approved state before
+    and after it is copied; if it changed (or is gone), the copied files are
+    deleted and `ChangedDuringCopy` is raised, for the caller's transaction to
+    roll back. The manifest rows are locked meanwhile, so a replacement cannot
+    record itself before the comparison has seen its bytes.
     """
     copy = ManifestSet.objects.get(pk=folder.pk)
     copy.pk = None
@@ -144,19 +179,18 @@ def _copy_folder(folder, manifests, permissions):
     copies = []
     try:
         locked = Manifest.objects.select_for_update().in_bulk(
-            [m.pk for m in manifests]
+            [m.pk for m in approved]
         )
-        for manifest in manifests:
-            manifest = locked.get(manifest.pk)
-            if manifest is None or manifest.confirmed_at is None:
-                continue  # gone, or unfinished upload, as in ManifestSet.deepcopy
-            before = (_stored_state(manifest), _last_change(manifest))
+        for approved_manifest, approved_state in approved.items():
+            manifest = locked.get(approved_manifest.pk)
+            if manifest is None or _state(manifest) != approved_state:
+                raise ChangedDuringCopy(approved_manifest)
             manifest_copy = manifest.deepcopy(permissions=permissions)
             copies.append(manifest_copy)
             manifest_copy.folder = copy
             manifest_copy.save()
             manifest.refresh_from_db()
-            if (_stored_state(manifest), _last_change(manifest)) != before:
+            if _state(manifest) != approved_state:
                 raise ChangedDuringCopy(manifest)
     except Exception:
         for manifest_copy in copies:
@@ -192,7 +226,6 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         dry_run = options["dry_run"]
-        nb_switched = 0
         nb_copied = 0
         nb_review = 0
 
@@ -201,56 +234,51 @@ class Command(BaseCommand):
                 folder = obj.attachments
                 referrers = _referrers(folder.id)
                 label = f"{model.__name__} {obj.id} (attachments folder {folder.id})"
-                before, after = _split_by_publication(folder, _published_at(obj))
+                approved, after = _split_by_publication(folder, _published_at(obj))
 
-                if len(referrers) == 1:
-                    if after:
-                        # Switching the folder would publish these files too
-                        self._review(f"{label}: not switched", after)
-                        nb_review += 1
-                        continue
-                    self.stdout.write(f"{label}: switching folder to its permissions")
-                    nb_switched += 1
-                    if not dry_run:
-                        with transaction.atomic():
-                            folder.permissions_id = obj.permissions_id
-                            folder.save(update_fields=["permissions"])
-                            folder.files.update(permissions_id=obj.permissions_id)
-                else:
+                shared = len(referrers) > 1
+                if not shared and after:
+                    # Copying only the older files would publish the dataset
+                    # without the newer ones, without anybody deciding that
+                    self._review(f"{label}: not copied", after)
+                    nb_review += 1
+                    continue
+                if shared:
                     self.stdout.write(
                         f"{label}: folder is shared with "
                         f"{len(referrers) - 1} other object(s), copying the "
-                        f"{len(before)} file(s) from before publication"
+                        f"{len(approved)} file(s) from before publication"
                     )
-                    nb_copied += 1
                     if after:
                         self._review(f"{label}: left out of the copy", after)
                         nb_review += 1
-                    if not dry_run:
-                        try:
-                            with transaction.atomic():
-                                copy = _copy_folder(folder, before, obj.permissions)
-                                # Bypass save() and its signals, only the folder
-                                # changes
-                                model.all_objects.filter(pk=obj.pk).update(
-                                    attachments=copy
-                                )
-                        except ChangedDuringCopy as exc:
-                            nb_copied -= 1
-                            nb_review += 1
-                            self._review(
-                                f"{label}: not copied, run the command again",
-                                [exc.manifest],
-                                reason="changed while being copied",
+                else:
+                    self.stdout.write(
+                        f"{label}: copying the folder with its object's "
+                        f"permissions; folder {folder.id} stays private and is "
+                        "no longer used"
+                    )
+                nb_copied += 1
+                if not dry_run:
+                    try:
+                        with transaction.atomic():
+                            copy = _copy_folder(folder, approved, obj.permissions)
+                            # Bypass save() and its signals, only the folder
+                            # changes
+                            model.all_objects.filter(pk=obj.pk).update(
+                                attachments=copy
                             )
+                    except ChangedDuringCopy as exc:
+                        nb_copied -= 1
+                        nb_review += 1
+                        self._review(
+                            f"{label}: not copied, run the command again",
+                            [exc.manifest],
+                            reason="changed since their age was checked",
+                        )
 
         self.stdout.write(
-            self.style.SUCCESS(
-                f"Folders switched to their object's permissions: {nb_switched}"
-            )
-        )
-        self.stdout.write(
-            self.style.SUCCESS(f"Shared folders copied for an object: {nb_copied}")
+            self.style.SUCCESS(f"Folders copied for an object: {nb_copied}")
         )
         self.stdout.write(
             self.style.SUCCESS(f"Folders with files that need review: {nb_review}")

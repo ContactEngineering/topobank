@@ -11,7 +11,8 @@ import pytest
 from django.core.files.base import ContentFile
 from django.core.management import call_command
 
-from topobank.files.models import ManifestSet
+from topobank.files.models import Manifest, ManifestSet
+from topobank.manager.management.commands import fix_attachment_permissions as cmd
 from topobank.manager.models import Surface, Topography
 from topobank.testing.factories import SurfaceFactory, Topography2DFactory
 
@@ -54,7 +55,7 @@ def surface_with_foreign_permissions(original, published):
 
 
 @pytest.mark.django_db
-def test_switches_unshared_folder_to_its_surface(
+def test_copies_unshared_folder_for_its_surface(
     user_alice, user_bob, original, surface_with_foreign_permissions
 ):
     published = surface_with_foreign_permissions
@@ -64,12 +65,18 @@ def test_switches_unshared_folder_to_its_surface(
     _run()
 
     published.refresh_from_db()
-    assert published.attachments_id == folder_id  # fixed in place, not copied
+    # Copied rather than switched in place, so that only checked bytes, at
+    # storage paths nobody can write to, become visible
+    assert published.attachments_id != folder_id
     assert published.attachments.permissions_id == published.permissions_id
-    assert set(published.attachments.files.values_list("permissions_id", flat=True)) == {
-        published.permissions_id
-    }
-    assert folder_id in _visible_folder_ids(user_bob)
+    (copied_file,) = published.attachments.files.all()
+    assert copied_file.permissions_id == published.permissions_id
+    with copied_file.file.open("rb") as f:
+        assert f.read() == b"Some notes"
+    assert published.attachments_id in _visible_folder_ids(user_bob)
+    # The old folder is kept, and stays private
+    assert ManifestSet.objects.filter(pk=folder_id).exists()
+    assert folder_id not in _visible_folder_ids(user_bob)
     # Alice keeps her own attachments
     assert original.attachments_id in _visible_folder_ids(user_alice)
 
@@ -130,8 +137,7 @@ def test_is_idempotent_and_leaves_correct_folders_alone(
     _run()
 
     out = capsys.readouterr().out
-    assert "Folders switched to their object's permissions: 0" in out
-    assert "Shared folders copied for an object: 0" in out
+    assert "Folders copied for an object: 0" in out
     original.refresh_from_db()
     assert (original.attachments_id, original.attachments.permissions_id) == folder_before
 
@@ -139,6 +145,13 @@ def test_is_idempotent_and_leaves_correct_folders_alone(
 #
 # Attachments added after publication must stay private (review of #1429)
 #
+
+
+@pytest.fixture
+def bytes_as_old_as_rows(monkeypatch):
+    """Storage cannot be backdated (on S3 at least), so take a file's bytes to
+    be written when its (backdated) row was last changed."""
+    monkeypatch.setattr(cmd, "_written_at", cmd._last_change)
 
 
 def _age(obj, days):
@@ -154,7 +167,7 @@ def _age(obj, days):
 
 @pytest.mark.django_db
 def test_files_added_to_shared_folder_after_publication_are_not_copied(
-    capsys, user_bob, original, published
+    bytes_as_old_as_rows, capsys, user_bob, original, published
 ):
     original_topography = Topography2DFactory(surface=original)
     _attach(original_topography, "published.txt", b"Part of the publication")
@@ -183,8 +196,8 @@ def test_files_added_to_shared_folder_after_publication_are_not_copied(
 
 
 @pytest.mark.django_db
-def test_folder_with_files_newer_than_publication_is_not_switched(
-    capsys, user_bob, surface_with_foreign_permissions
+def test_folder_with_files_newer_than_publication_is_not_copied(
+    bytes_as_old_as_rows, capsys, user_bob, surface_with_foreign_permissions
 ):
     published = surface_with_foreign_permissions
     for manifest in published.attachments.files.all():
@@ -196,7 +209,8 @@ def test_folder_with_files_newer_than_publication_is_not_switched(
     _run()
 
     published.refresh_from_db()
-    # Switching would publish the newer file, so the folder is left for review
+    # Copying would publish the dataset without the newer file, so the folder
+    # is left for review
     assert published.attachments.permissions_id == folder_permissions
     assert published.attachments_id not in _visible_folder_ids(user_bob)
     out = capsys.readouterr().out
@@ -205,7 +219,7 @@ def test_folder_with_files_newer_than_publication_is_not_switched(
 
 @pytest.mark.django_db
 def test_a_topographys_cutoff_is_its_surfaces_creation_time(
-    capsys, user_bob, original, published
+    bytes_as_old_as_rows, capsys, user_bob, original, published
 ):
     """Migration 0072 gave every older topography the migration's time as its
     `created_at`; the surface's creation time is the copy's. A file added to
@@ -241,8 +255,6 @@ def test_a_file_replaced_while_it_is_copied_is_not_published(
     """The owner replaces a file of the shared folder after its age was
     checked, while it is being copied: the copy is dropped, nothing of the
     folder becomes visible, and the folder is reported for another run."""
-    from topobank.files.models import Manifest
-
     original_topography = Topography2DFactory(surface=original)
     _attach(original_topography, "notes.txt", b"Part of the publication")
     copied_topography = Topography2DFactory(surface=published)
@@ -268,5 +280,117 @@ def test_a_file_replaced_while_it_is_copied_is_not_published(
     assert copied_topography.attachments_id == shared_folder_id  # not copied
     assert shared_folder_id not in _visible_folder_ids(user_bob)
     out = capsys.readouterr().out
-    assert "changed while being copied" in out
+    assert "changed since their age was checked" in out
     assert "run the command again" in out
+
+
+def _before_copying(monkeypatch, action):
+    """Run `action(folder)` after the age check, right before the folder is
+    copied."""
+    copy_folder = cmd._copy_folder
+
+    def acted_upon(folder, approved, permissions):
+        action(folder)
+        return copy_folder(folder, approved, permissions)
+
+    monkeypatch.setattr(cmd, "_copy_folder", acted_upon)
+
+
+@pytest.mark.django_db
+def test_a_file_replaced_after_the_age_check_is_not_published(
+    capsys, monkeypatch, user_bob, original, published
+):
+    """A replacement that completes between the age check and the copy is
+    compared with what the age check approved, not taken as the new baseline."""
+    original_topography = Topography2DFactory(surface=original)
+    _attach(original_topography, "notes.txt", b"Part of the publication")
+    copied_topography = Topography2DFactory(surface=published)
+    Topography.all_objects.filter(pk=copied_topography.pk).update(
+        attachments=original_topography.attachments
+    )
+    shared_folder_id = original_topography.attachments_id
+    _before_copying(
+        monkeypatch,
+        lambda folder: folder.save_file(
+            "notes.txt", "att", ContentFile(b"Private replacement")
+        ),
+    )
+
+    _run()
+
+    copied_topography.refresh_from_db()
+    assert copied_topography.attachments_id == shared_folder_id  # not copied
+    assert shared_folder_id not in _visible_folder_ids(user_bob)
+    assert "changed since their age was checked" in capsys.readouterr().out
+
+
+@pytest.mark.django_db
+def test_an_unshared_folders_file_replaced_after_the_age_check_is_not_published(
+    capsys, monkeypatch, user_bob, surface_with_foreign_permissions
+):
+    published = surface_with_foreign_permissions
+    folder_id = published.attachments_id
+    _before_copying(
+        monkeypatch,
+        lambda folder: folder.save_file(
+            "notes.txt", "att", ContentFile(b"Private replacement")
+        ),
+    )
+
+    _run()
+
+    published.refresh_from_db()
+    assert published.attachments_id == folder_id
+    assert folder_id not in _visible_folder_ids(user_bob)
+    assert "changed since their age was checked" in capsys.readouterr().out
+
+
+@pytest.mark.django_db
+def test_an_upload_after_the_age_check_is_not_published(
+    monkeypatch, user_bob, surface_with_foreign_permissions
+):
+    """A file uploaded to a single object's folder after it was classified is
+    not part of the copy and stays private."""
+    published = surface_with_foreign_permissions
+    folder_id = published.attachments_id
+    _before_copying(
+        monkeypatch,
+        lambda folder: folder.save_file(
+            "late.txt", "att", ContentFile(b"Uploaded after the check")
+        ),
+    )
+
+    _run()
+
+    published.refresh_from_db()
+    assert set(published.attachments.files.values_list("filename", flat=True)) == {
+        "notes.txt"
+    }
+    late = Manifest.objects.get(folder_id=folder_id, filename="late.txt")
+    assert late.permissions_id != published.permissions_id
+    assert folder_id not in _visible_folder_ids(user_bob)
+
+
+@pytest.mark.django_db
+def test_bytes_written_after_publication_under_an_old_row_are_not_published(
+    capsys, user_bob, original, published
+):
+    """An upload URL handed out before publication can overwrite a file's
+    bytes without touching its row; the bytes' own age keeps them private."""
+    original_topography = Topography2DFactory(surface=original)
+    _attach(original_topography, "notes.txt", b"Overwritten later")
+    copied_topography = Topography2DFactory(surface=published)
+    Topography.all_objects.filter(pk=copied_topography.pk).update(
+        attachments=original_topography.attachments
+    )
+    for manifest in original_topography.attachments.files.all():
+        _age(manifest, days=3)  # the row is old ...
+    _age(published, days=2)
+    # ... but storage reports the bytes as just written
+
+    _run()
+
+    copied_topography.refresh_from_db()
+    assert not copied_topography.attachments.files.exists()
+    out = capsys.readouterr().out
+    assert "NEEDS REVIEW" in out and "notes.txt" in out
