@@ -111,12 +111,40 @@ def _last_change(manifest):
     return max(t for t in times if t is not None)
 
 
+#: Stands in for the write time of bytes that are missing from storage.
+MISSING = "missing from storage"
+
+
+def _is_missing(exc):
+    """Whether `exc` is storage reporting that a file does not exist.
+
+    The file system storage raises `FileNotFoundError`. S3 does so when opening
+    a file, but `get_modified_time` passes on botocore's `ClientError` with
+    status 404. Any other storage error is not a missing file and propagates.
+    """
+    if isinstance(exc, FileNotFoundError):
+        return True
+    response = getattr(exc, "response", None)
+    if not isinstance(response, dict):
+        return False
+    status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    code = response.get("Error", {}).get("Code")
+    return status == 404 or code in ("404", "NoSuchKey", "NotFound")
+
+
 def _written_at(manifest):
     """When the bytes of `manifest` were written to storage; `None` if it has
-    none."""
+    none, `MISSING` if its row names bytes that storage does not have (e.g.
+    while `ManifestSet.save_file` replaces them: it deletes the old bytes before
+    it saves the row)."""
     if not manifest.file.name:
         return None
-    return manifest.file.storage.get_modified_time(manifest.file.name)
+    try:
+        return manifest.file.storage.get_modified_time(manifest.file.name)
+    except Exception as exc:
+        if _is_missing(exc):
+            return MISSING
+        raise
 
 
 def _state(manifest):
@@ -133,7 +161,8 @@ def _split_by_publication(folder, published_at):
 
     Both the row and the bytes must predate publication: a row is read before
     its bytes, so bytes written in between are caught by their own age. An
-    unfinished upload is of unknown age, as its bytes may arrive at any time.
+    unfinished upload is of unknown age, as its bytes may arrive at any time,
+    and so is a file whose bytes are missing from storage.
     """
     approved, after = {}, []
     for manifest in folder.files.all():
@@ -146,7 +175,10 @@ def _split_by_publication(folder, published_at):
             continue
         state = _state(manifest)
         (_, written_at), _ = state
-        if written_at is None or written_at > published_at:
+        if written_at is MISSING:
+            manifest.missing_from_storage = True  # for the report
+            after.append(manifest)
+        elif written_at is None or written_at > published_at:
             after.append(manifest)
         else:
             approved[manifest] = state
@@ -167,9 +199,9 @@ def _copy_folder(folder, approved, permissions):
     `approved` maps each file whose age was checked to its `_state()` at that
     check. Its owner may replace it at any time after, and storage is outside
     any transaction. So each file is compared with its approved state before
-    and after it is copied; if it changed (or is gone), the copied files are
-    deleted and `ChangedDuringCopy` is raised, for the caller's transaction to
-    roll back. The manifest rows are locked meanwhile, so a replacement cannot
+    and after it is copied; if it changed (or is gone, its row or its bytes),
+    the copied files are deleted and `ChangedDuringCopy` is raised, for the
+    caller's transaction to roll back. The manifest rows are locked meanwhile, so a replacement cannot
     record itself before the comparison has seen its bytes.
     """
     copy = ManifestSet.objects.get(pk=folder.pk)
@@ -185,7 +217,14 @@ def _copy_folder(folder, approved, permissions):
             manifest = locked.get(approved_manifest.pk)
             if manifest is None or _state(manifest) != approved_state:
                 raise ChangedDuringCopy(approved_manifest)
-            manifest_copy = manifest.deepcopy(permissions=permissions)
+            try:
+                manifest_copy = manifest.deepcopy(permissions=permissions)
+            except Exception as exc:
+                # Its bytes vanished after the comparison above, e.g. in the
+                # middle of a replacement
+                if _is_missing(exc):
+                    raise ChangedDuringCopy(approved_manifest) from exc
+                raise
             copies.append(manifest_copy)
             manifest_copy.folder = copy
             manifest_copy.save()
@@ -216,7 +255,12 @@ class Command(BaseCommand):
         manifests,
         reason="added or changed after publication or of unknown age",
     ):
-        names = ", ".join(f"'{m.filename}' (manifest {m.pk})" for m in manifests)
+        names = ", ".join(
+            f"'{m.filename}' (manifest {m.pk}"
+            + (f", {MISSING}" if getattr(m, "missing_from_storage", False) else "")
+            + ")"
+            for m in manifests
+        )
         self.stdout.write(
             self.style.WARNING(
                 f"{label}: NEEDS REVIEW, {len(manifests)} file(s) {reason} "

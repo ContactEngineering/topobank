@@ -9,6 +9,7 @@ very same folder (Topography).
 
 import pytest
 from django.core.files.base import ContentFile
+from django.core.files.storage import default_storage
 from django.core.management import call_command
 
 from topobank.files.models import Manifest, ManifestSet
@@ -394,3 +395,125 @@ def test_bytes_written_after_publication_under_an_old_row_are_not_published(
     assert not copied_topography.attachments.files.exists()
     out = capsys.readouterr().out
     assert "NEEDS REVIEW" in out and "notes.txt" in out
+
+
+#
+# Bytes missing from storage (review of #1429): `ManifestSet.save_file` deletes
+# a file's bytes before it saves the row of their replacement
+#
+
+
+def _delete_bytes(folder, filename="notes.txt"):
+    default_storage.delete(folder.files.get(filename=filename).file.name)
+
+
+@pytest.mark.django_db
+def test_a_file_missing_from_storage_is_reported_in_a_dry_run(
+    capsys, surface_with_foreign_permissions
+):
+    published = surface_with_foreign_permissions
+    _delete_bytes(published.attachments)
+
+    _run("--dry-run")
+
+    out = capsys.readouterr().out
+    assert "NEEDS REVIEW" in out
+    assert "'notes.txt'" in out and "missing from storage" in out
+
+
+@pytest.mark.django_db
+def test_a_file_missing_from_storage_does_not_stop_the_repair(
+    capsys, user_alice, user_bob, original, surface_with_foreign_permissions
+):
+    """The folder with the missing file is left for review; other folders are
+    still repaired."""
+    broken = surface_with_foreign_permissions
+    broken_folder_id = broken.attachments_id
+    _delete_bytes(broken.attachments)
+    other = SurfaceFactory(created_by=user_bob)
+    Surface.all_objects.filter(pk=other.pk).update(
+        attachments=original.attachments.deepcopy()
+    )
+
+    _run()
+
+    broken.refresh_from_db()
+    other.refresh_from_db()
+    assert broken.attachments_id == broken_folder_id  # not copied
+    assert other.attachments.permissions_id == other.permissions_id  # repaired
+    assert "missing from storage" in capsys.readouterr().out
+
+
+@pytest.mark.django_db
+def test_a_file_that_disappears_before_copying_is_not_published(
+    capsys, monkeypatch, user_bob, surface_with_foreign_permissions
+):
+    published = surface_with_foreign_permissions
+    folder_id = published.attachments_id
+    _before_copying(monkeypatch, _delete_bytes)
+
+    _run()
+
+    published.refresh_from_db()
+    assert published.attachments_id == folder_id
+    assert folder_id not in _visible_folder_ids(user_bob)
+    assert "changed since their age was checked" in capsys.readouterr().out
+
+
+@pytest.mark.django_db
+def test_a_file_that_disappears_while_it_is_copied_is_not_published(
+    capsys, monkeypatch, user_bob, surface_with_foreign_permissions
+):
+    """The bytes vanish after the comparison, before `deepcopy` reads them."""
+    published = surface_with_foreign_permissions
+    folder_id = published.attachments_id
+    deepcopy = Manifest.deepcopy
+
+    def disappearing(self, permissions=None):
+        default_storage.delete(self.file.name)
+        return deepcopy(self, permissions=permissions)
+
+    monkeypatch.setattr(Manifest, "deepcopy", disappearing)
+
+    _run()
+
+    published.refresh_from_db()
+    assert published.attachments_id == folder_id
+    assert folder_id not in _visible_folder_ids(user_bob)
+    assert "changed since their age was checked" in capsys.readouterr().out
+
+
+class _ClientError(Exception):
+    """Shaped like botocore's ClientError, which S3's `get_modified_time`
+    raises for a missing key."""
+
+    def __init__(self, status, code):
+        super().__init__(code)
+        self.response = {
+            "Error": {"Code": code},
+            "ResponseMetadata": {"HTTPStatusCode": status},
+        }
+
+
+def test_missing_files_are_told_apart_from_other_storage_errors():
+    assert cmd._is_missing(FileNotFoundError())
+    assert cmd._is_missing(_ClientError(404, "404"))
+    assert cmd._is_missing(_ClientError(404, "NoSuchKey"))
+    assert not cmd._is_missing(_ClientError(403, "AccessDenied"))
+    assert not cmd._is_missing(PermissionError())
+    assert not cmd._is_missing(ValueError())
+
+
+@pytest.mark.django_db
+def test_other_storage_errors_are_not_swallowed(
+    monkeypatch, surface_with_foreign_permissions
+):
+    from django.core.files.storage import storages
+
+    def denied(self, name):
+        raise _ClientError(403, "AccessDenied")
+
+    monkeypatch.setattr(type(storages["default"]), "get_modified_time", denied)
+
+    with pytest.raises(_ClientError):
+        _run("--dry-run")
