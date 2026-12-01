@@ -1,4 +1,20 @@
+<!--
+Don't edit this file by hand. Each pull request adds its entry as a fragment in
+changelog.d/, and the release turns the fragments into a new version section
+here with towncrier. File names, style and the release steps are in
+changelog.d/README.md.
+
+Style, in short: newest version first, headed `# X.Y.Z (YYYY-MM-DD)`. One
+bullet per change a user, operator or downstream developer would notice,
+starting with API:, ENH:, BUG:, PERF:, SECURITY:, DEP:, BUILD:, MAINT:,
+UPSTREAM:, TST:, DOC: or CI: (the prefixes of CONTRIBUTING.md), wrapped at 80
+columns, ending in the pull request's reference, e.g. (#1447), and with no
+trailing period.
+-->
+
 # Changelog for *TopoBank*
+
+<!-- towncrier release notes start -->
 
 # 1.74.0 (2026-11-24)
 
