@@ -1821,17 +1821,32 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         other steps' files, and save (a measurement without a row yet excepted).
         The files they replace are deleted once that commits. Should the save
         fail, the files written are deleted and the measurement keeps its
-        previous ones."""
-        previous = {
-            f"{field}_id": getattr(self, f"{field}_id") for field in self._DERIVED_FIELDS
-        }
+        previous ones.
+
+        The other steps' files are taken from the derived folder the row
+        references now, under a lock on the row, not from the one this instance
+        was loaded with: another instance may have replaced that folder since,
+        and its files are deleted. A measurement that was deleted meanwhile, or
+        dispatched again while a run was rerunning the step, keeps what it has
+        and the files written are deleted.
+        """
+        derived_ids = [f"{field}_id" for field in self._DERIVED_FIELDS]
+        previous = {attname: getattr(self, attname) for attname in derived_ids}
+        row = None
+        superseded = False
         try:
             with transaction.atomic():
-                result = InspectionResult(derived={name: entry})
-                retired = self._attach_derived(result, row=None)
                 if self.pk is not None:
-                    models.Model.save(self, update_fields=list(self._DERIVED_FIELDS))
-                    self._record_steps(result)
+                    row = self._lock_row(*derived_ids)
+                    superseded = row is None or not self.is_current_task_run(row)
+                if not superseded:
+                    result = InspectionResult(derived={name: entry})
+                    retired = self._attach_derived(result, row)
+                    if self.pk is not None:
+                        models.Model.save(
+                            self, update_fields=list(self._DERIVED_FIELDS)
+                        )
+                        self._record_steps(result)
         except BaseException:
             # The manifests it was attached as are gone with the rollback
             for attname, pk in previous.items():
@@ -1839,6 +1854,21 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             if writer is not None:
                 writer.delete()
             raise
+        if superseded:
+            _log.warning(
+                "Topography %s was %s while its %s was being renewed; discarding "
+                "the files written.",
+                self.id,
+                "deleted" if row is None else "dispatched again",
+                name,
+            )
+            if row is not None:
+                # What the row references now, which this rerun did not touch
+                for attname in derived_ids:
+                    setattr(self, attname, row[attname])
+            if writer is not None:
+                writer.delete()
+            return
         transaction.on_commit(lambda: _delete_all(retired))
 
     def _derived(self, name):

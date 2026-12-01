@@ -22,7 +22,7 @@ from django.db.models import JSONField
 from topobank.files.models import Manifest, ManifestSet
 from topobank.manager import processing, steps
 from topobank.manager.models import Topography, processing_storage_prefix
-from topobank.taskapp.models import TaskStateModel
+from topobank.taskapp.models import TaskRun, TaskStateModel
 from topobank.taskapp.utils import run_task, task_dispatch
 from topobank.testing.factories import Topography1DFactory, Topography2DFactory
 
@@ -603,6 +603,83 @@ def test_a_single_derived_file_is_saved_without_a_save_of_the_measurement(broker
     assert stored.thumbnail_id == topo.thumbnail_id
     assert stored.thumbnail_id not in (None, old)
     assert not Manifest.objects.filter(pk=old).exists()
+
+
+def _derived_files(topo):
+    """File name -> storage key of the files in the measurement's derived folder."""
+    return dict(
+        Manifest.objects.filter(folder_id=topo.derived_id).values_list(
+            "filename", "file"
+        )
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_step_rerun_on_a_stale_instance_keeps_the_other_steps_files(broker):
+    # Two instances of one measurement, loaded before either reruns a step. The
+    # first rerun replaces the derived folder and deletes the old one, which
+    # the second instance still references.
+    pk = Topography2DFactory().pk
+    first = Topography.objects.get(pk=pk)
+    second = Topography.objects.get(pk=pk)
+    original = first.derived_id
+    before = _derived_files(first)
+    assert {"squeezed.nc", "dzi.json"} <= set(before)
+
+    first.make_thumbnail()
+    second.make_thumbnail()
+
+    stored = Topography.objects.get(pk=pk)
+    after = _derived_files(stored)
+    assert set(after) == set(before)
+    # The other steps' files are the ones written before, and still there
+    for filename, key in before.items():
+        if not filename.startswith("thumbnail."):
+            assert after[filename] == key
+            assert default_storage.exists(key)
+    assert stored.squeezed_datafile.folder_id == stored.derived_id
+    assert stored.deepzoom_id == stored.derived_id
+    assert stored.thumbnail_id == second.thumbnail_id
+    assert default_storage.exists(stored.thumbnail.file.name)
+    # Each rerun retired the folder it replaced
+    assert stored.derived_id == second.derived_id
+    assert not ManifestSet.objects.filter(pk__in=[original, first.derived_id]).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_step_rerun_on_a_deleted_measurement_leaks_no_files(broker, written):
+    topo = Topography2DFactory()
+    written.clear()
+
+    def get_deleted(_):
+        Topography.objects.filter(pk=topo.pk).delete()
+
+    with _after_writing("thumbnail", get_deleted):
+        topo.make_thumbnail()
+
+    assert _all_gone(written)
+    assert not Topography.objects.filter(pk=topo.pk).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_step_rerun_by_a_superseded_run_discards_its_files(broker, written):
+    topo = Topography2DFactory()
+    assert run_task(topo)
+    # As inside the run that was just dispatched...
+    topo._task_run = TaskRun(str(topo.task_id), topo.task_start_time)
+    # ...which a newer dispatch takes over
+    assert run_task(Topography.objects.get(pk=topo.pk), force=True)
+    stored_ids = _derived_ids(Topography.objects.get(pk=topo.pk))
+    files = _derived_files(topo)
+    written.clear()
+
+    topo.make_thumbnail()
+
+    assert written and _all_gone(written)
+    stored = Topography.objects.get(pk=topo.pk)
+    assert _derived_ids(stored) == stored_ids
+    assert _derived_files(stored) == files
+    assert _derived_ids(topo) == stored_ids
 
 
 @pytest.mark.django_db(transaction=True)
