@@ -1,26 +1,5 @@
 # Changelog for *TopoBank*
 
-# Unreleased
-
-- BUG: The custodians purge in committed batches (10 datasets or
-  measurements, 100 workflow results) instead of one transaction for
-  everything. A large backlog used to run into the Celery time limit and roll
-  back as a whole, after its files had already been removed from storage, so
-  no run ever made progress. Each run now stops its purges after
-  `TOPOBANK_CUSTODIAN_TIME_BUDGET` (default 15 minutes) and leaves the rest
-  for the next run
-- BUG: A row found protected by a downstream RESTRICT foreign key is skipped
-  for `TOPOBANK_CUSTODIAN_PROTECTED_TTL` seconds (default one day,
-  remembered in the Django cache) instead of being probed again on every run
-- BUG: The custodians also skip rows protected by a downstream PROTECT
-  foreign key (e.g. a dataset published with topobank-publication) instead
-  of aborting the run
-- BUG: The dataset custodian deletes temporary ZIP containers and unlinked
-  manifests before the purges, so a slow purge can no longer starve them
-- ENH: Deleting a manifest no longer saves the row it is about to delete (one
-  UPDATE per file, per deepzoom tile when a measurement is purged)
-- ENH: The custodians log how many rows they deleted
-
 # 1.74.0 (2026-11-24)
 
 - ENH: `TOPOBANK_WORKFLOW_DISPATCHER` names a callable that every submit path
