@@ -143,8 +143,9 @@ def test_deadline_inside_the_per_row_fallback(monkeypatch):
     import types
 
     a, b, c = _surfaces(3)
-    # Checked before the batch and before each row: out of time after one row
-    clock = iter([0.0, 0.0, 10.0, 10.0])
+    # Checked before the batch and before each row after the first: out of
+    # time after one row
+    clock = iter([0.0, 10.0, 10.0])
     # Patch the helper's view of the clock only, not `time.monotonic` itself
     monkeypatch.setattr(
         utils,
@@ -158,6 +159,53 @@ def test_deadline_inside_the_per_row_fallback(monkeypatch):
     assert outcome.deleted == 1
     assert outcome.deferred == 2
     assert Surface.all_objects.count() == 2
+
+
+@pytest.mark.django_db
+def test_probes_one_row_even_when_the_bulk_attempt_used_up_the_time(monkeypatch):
+    import types
+
+    a, b, c = _surfaces(3)
+    # In time for the batch, out of time from then on
+    clock = iter([0.0])
+    monkeypatch.setattr(
+        utils,
+        "time",
+        types.SimpleNamespace(monotonic=lambda: next(clock, 10.0), time=time.time),
+    )
+    with restricted(a.pk):
+        first = delete_tolerating_restrict(
+            Surface.all_objects.all(), "datasets", deadline=5.0, batch_size=3
+        )
+        second = delete_tolerating_restrict(Surface.all_objects.all(), "datasets")
+    # The first run found `a` protected, so the next one gets past it
+    assert first.protected == 1
+    assert first.deferred == 2
+    assert second.known_protected == 1
+    assert second.deleted == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_skips_protected_rows_outside_a_transaction():
+    # Without the test transaction each attempt is a transaction of its own
+    a, b, c, d = _surfaces(4)
+    with restricted(b.pk):
+        outcome = delete_tolerating_restrict(
+            Surface.all_objects.all(), "datasets", batch_size=2
+        )
+    assert outcome.deleted == 3
+    assert outcome.protected == 1
+    assert list(Surface.all_objects.values_list("pk", flat=True)) == [b.pk]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_completed_batches_stay_deleted_when_a_later_one_fails():
+    # The purge used to run in one transaction, so a failure (or the Celery
+    # time limit) late in the run rolled back everything deleted before it
+    a, b, c, d = _surfaces(4)
+    with restricted(c.pk, error=RuntimeError), pytest.raises(RuntimeError):
+        delete_tolerating_restrict(Surface.all_objects.all(), "datasets", batch_size=2)
+    assert sorted(Surface.all_objects.values_list("pk", flat=True)) == [c.pk, d.pk]
 
 
 @pytest.mark.django_db

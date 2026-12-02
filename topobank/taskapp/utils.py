@@ -357,7 +357,8 @@ def delete_tolerating_restrict(
       a day instead of on every run;
     - stops when *deadline* (a :func:`time.monotonic` value) has passed and
       reports the rest as deferred, so later steps of a custodian still run.
-      The next run picks the deferred rows up again.
+      The next run picks the deferred rows up again. After a failed bulk
+      attempt one row is always probed, so every run makes progress.
 
     Returns a :class:`DeleteOutcome`.
     """
@@ -393,10 +394,13 @@ def delete_tolerating_restrict(
             continue
         except _PROTECTION_ERRORS:
             pass
-        # Something in this batch is protected: find it row by row.
+        # Something in this batch is protected: find it row by row. The first
+        # row is probed even past the deadline: otherwise a bulk attempt that
+        # uses up the budget would leave this batch unchanged on every run,
+        # and nothing after it would ever be reached.
         rows = list(queryset.filter(pk__in=batch).order_by("pk"))
         for i, obj in enumerate(rows):
-            if out_of_time():
+            if i > 0 and out_of_time():
                 outcome.deferred = len(rows) - i + len(candidates) - start - len(batch)
                 break
             try:
