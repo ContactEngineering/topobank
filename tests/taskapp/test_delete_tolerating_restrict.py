@@ -1,10 +1,14 @@
 """Tests for ``topobank.taskapp.utils.delete_tolerating_restrict``.
 
 topobank itself has no RESTRICT or PROTECT foreign keys; downstream plugins
-add them (sds-api: RESTRICT; topobank-publication: PROTECT). A ``pre_delete``
-receiver that raises ``RestrictedError`` (or ``ProtectedError``) for chosen
-rows stands in for such a guard: like the real thing, it aborts a bulk delete
-as a whole and only the guarded row's own delete.
+add them (sds-api: RESTRICT; topobank-publication: PROTECT). Django raises
+``RestrictedError`` / ``ProtectedError`` for those from ``Collector.collect``,
+before the delete transaction opens and before anything is written.
+:func:`restricted` raises the same errors at the same point for chosen rows.
+
+:func:`failing_mid_delete` instead raises from ``pre_delete``, i.e. inside
+Django's delete transaction (``atomic(savepoint=False)``), for a guard (or
+any other failure) that strikes once the delete has begun.
 """
 
 import time
@@ -12,6 +16,7 @@ from contextlib import contextmanager
 
 import pytest
 from django.db.models import ProtectedError, RestrictedError
+from django.db.models.deletion import Collector
 from django.db.models.signals import pre_delete
 
 from topobank.manager.models import Surface
@@ -22,13 +27,35 @@ from topobank.testing.factories import SurfaceFactory
 
 @contextmanager
 def restricted(*protected_pks, probes=None, error=RestrictedError):
-    """Make deleting any Surface in *protected_pks* raise *error*."""
+    """Make collecting any Surface in *protected_pks* for deletion raise
+    *error*, as a RESTRICT or PROTECT foreign key pointing at it would."""
+    collect = Collector.collect
+
+    def guarded_collect(self, objs, source=None, **kwargs):
+        # Only the top-level call: the rows the caller asked to delete
+        if source is None:
+            hits = [o.pk for o in objs if isinstance(o, Surface) and o.pk in protected_pks]
+            if hits:
+                if probes is not None:
+                    probes.extend(hits)
+                raise error("protected", set())
+        return collect(self, objs, source=source, **kwargs)
+
+    Collector.collect = guarded_collect
+    try:
+        yield
+    finally:
+        Collector.collect = collect
+
+
+@contextmanager
+def failing_mid_delete(*pks, error=RestrictedError):
+    """Make deleting any Surface in *pks* raise *error* from ``pre_delete``,
+    inside Django's delete transaction."""
 
     def guard(sender, instance, **kwargs):
-        if instance.pk in protected_pks:
-            if probes is not None:
-                probes.append(instance.pk)
-            raise error("protected", set())
+        if instance.pk in pks:
+            raise error("failed", set())
 
     pre_delete.connect(guard, sender=Surface, weak=False)
     try:
@@ -198,12 +225,26 @@ def test_skips_protected_rows_outside_a_transaction():
     assert list(Surface.all_objects.values_list("pk", flat=True)) == [b.pk]
 
 
+@pytest.mark.django_db
+def test_guard_failing_mid_delete_rolls_back_only_that_attempt():
+    # The test transaction makes each attempt a savepoint inside it, as in a
+    # caller that holds a transaction: the failed attempt must not doom it
+    a, b, c, d = _surfaces(4)
+    with failing_mid_delete(b.pk):
+        outcome = delete_tolerating_restrict(
+            Surface.all_objects.all(), "datasets", batch_size=2
+        )
+    assert outcome.deleted == 3
+    assert outcome.protected == 1
+    assert list(Surface.all_objects.values_list("pk", flat=True)) == [b.pk]
+
+
 @pytest.mark.django_db(transaction=True)
 def test_completed_batches_stay_deleted_when_a_later_one_fails():
     # The purge used to run in one transaction, so a failure (or the Celery
     # time limit) late in the run rolled back everything deleted before it
     a, b, c, d = _surfaces(4)
-    with restricted(c.pk, error=RuntimeError), pytest.raises(RuntimeError):
+    with failing_mid_delete(c.pk, error=RuntimeError), pytest.raises(RuntimeError):
         delete_tolerating_restrict(Surface.all_objects.all(), "datasets", batch_size=2)
     assert sorted(Surface.all_objects.values_list("pk", flat=True)) == [c.pk, d.pk]
 
