@@ -7,7 +7,7 @@
 {% for section, types in sections.items() %}
 {% for type_name in definitions if type_name in types %}
 {% for text, values in types[type_name].items() %}
-{% set bullet = definitions[type_name]["name"] ~ ": " ~ (text | replace("\n", " ")) ~ ((" (" ~ (values | join(", ")) ~ ")") if values else "") %}
+{% set bullet = definitions[type_name]["name"] ~ ": " ~ (text.splitlines() | map("trim") | select | join(" ")) ~ ((" (" ~ (values | join(", ")) ~ ")") if values else "") %}
 - {{ bullet | wordwrap(78, break_long_words=False, wrapstring="\n  ") }}
 {% endfor %}
 {% endfor %}
