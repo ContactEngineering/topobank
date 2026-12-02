@@ -1,7 +1,7 @@
 import logging
 
 from django.core.exceptions import PermissionDenied
-from django.db.models import Q
+from django.db.models import F, Q
 from django.http import Http404
 
 from topobank.analysis.models import Workflow, WorkflowResult
@@ -202,13 +202,16 @@ class AnalysisController:
     def __len__(self):
         return len(self._analyses)
 
-    def _get_latest_analyses(self, include_deprecated=False):
+    def _get_latest_analyses(self, include_deprecated=False, latest_first=None):
         """
         Get the latest analyses.
 
         Deprecated results (computed from data that has changed since) are
         left out unless `include_deprecated` is set: without them, their
         subjects count as missing and are computed again.
+
+        `latest_first` is the ordering that decides which analysis of a
+        subject is the latest one; by default the one started last.
 
         The returned queryset comprises only the latest analyses, so for each
         subject there should be at most one result. Only analyses for the
@@ -245,6 +248,9 @@ class AnalysisController:
         if self._kwargs is not None:
             query = Q(kwargs=self._kwargs) & query
 
+        if latest_first is None:
+            latest_first = ["-task_start_time"]
+
         # Find and return analyses
         qs = (
             self.queryset.filter(query)
@@ -252,7 +258,7 @@ class AnalysisController:
                 "subject_topography_id",
                 "subject_surface_id",
                 "subject_tag_id",
-                "-task_start_time",
+                *latest_first,
             )
             .distinct(
                 "subject_topography_id",
@@ -294,8 +300,20 @@ class AnalysisController:
         Deprecated results count too: a subject whose only result was
         invalidated must be recomputed with the parameters chosen for it, not
         with the defaults.
+
+        The latest analysis is the one submitted last, not the one started
+        last: a deprecated analysis that never ran has no start time, and
+        PostgreSQL sorts NULL first in descending order, so it would otherwise
+        override the parameters of a newer analysis.
         """
-        return self._get_latest_analyses(include_deprecated=True)
+        return self._get_latest_analyses(
+            include_deprecated=True,
+            latest_first=[
+                F("task_submission_time").desc(nulls_last=True),
+                "-created_at",
+                "-id",
+            ],
+        )
 
     def _get_unique_kwargs(self, analyses=None):
         """

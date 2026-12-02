@@ -251,3 +251,72 @@ def test_controller_kwargs_override_parameters_of_invalidated_result(
         subject_topography=topography, deprecation_time__isnull=True
     ).get()
     assert recomputed.kwargs == requested
+
+
+def _result(workflow, user, topography, kwargs, submitted, started, state):
+    result = WorkflowResult.objects.create(
+        workflow_name=workflow.name,
+        subject_topography=topography,
+        kwargs=kwargs,
+        created_by=user,
+        task_state=state,
+        task_submission_time=submitted,
+        task_start_time=started,
+    )
+    result.permissions.grant_for_user(user, "edit")
+    return result
+
+
+@pytest.mark.django_db
+def test_parameters_come_from_newest_submission_not_from_never_run_result(
+    test_workflow, user_alice, topography
+):
+    """An older result that never started (no start time, which PostgreSQL
+    sorts first in descending order) must not override the parameters of a
+    newer result."""
+    earlier = timezone.now() - timezone.timedelta(hours=1)
+    later = timezone.now()
+    old = _result(
+        test_workflow, user_alice, topography, {"a": 5, "b": "bar"},
+        submitted=earlier, started=None, state=WorkflowResult.NOTRUN,
+    )
+    old.deprecation_time = later
+    old.save(update_fields=["deprecation_time"])
+    _result(
+        test_workflow, user_alice, topography, {"a": 7, "b": "bar"},
+        submitted=later, started=later, state=WorkflowResult.SUCCESS,
+    )
+
+    controller = AnalysisController(
+        user_alice, subjects=[topography], workflow=test_workflow
+    )
+    assert controller.unique_kwargs == {"a": 7, "b": "bar"}
+
+
+@pytest.mark.django_db
+def test_invalidated_subject_is_recomputed_with_newest_parameters(
+    test_workflow, user_alice, topography
+):
+    """Of several invalidated results, the one submitted last provides the
+    parameters for the recomputation, even if an older one never started."""
+    earlier = timezone.now() - timezone.timedelta(hours=1)
+    later = timezone.now()
+    _result(
+        test_workflow, user_alice, topography, {"a": 5, "b": "bar"},
+        submitted=earlier, started=None, state=WorkflowResult.NOTRUN,
+    )
+    _result(
+        test_workflow, user_alice, topography, {"a": 7, "b": "bar"},
+        submitted=later, started=later, state=WorkflowResult.SUCCESS,
+    )
+    _measurement_changed(topography)
+
+    controller = AnalysisController(
+        user_alice, subjects=[topography], workflow=test_workflow
+    )
+    controller.trigger_missing_analyses()
+
+    recomputed = WorkflowResult.objects.filter(
+        subject_topography=topography, deprecation_time__isnull=True
+    ).get()
+    assert recomputed.kwargs == {"a": 7, "b": "bar"}
