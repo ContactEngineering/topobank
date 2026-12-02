@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 dynamic = ["version"]
 name = 'topobank'
 description = 'A surface metrology cloud database'
-requires-python = ">=3.10.0"
+requires-python = ">=3.11.0"
 readme = 'README.rst'
 license = { file = 'LICENSE' }
 authors = [
@@ -26,7 +26,6 @@ classifiers = [
     'Programming Language :: Python',
     'Programming Language :: Python :: 3',
     'Programming Language :: Python :: 3 :: Only',
-    'Programming Language :: Python :: 3.10',
     'Programming Language :: Python :: 3.11',
     'Programming Language :: Python :: 3.12',
     'Programming Language :: Python :: 3.13',
@@ -69,7 +68,8 @@ dependencies = [
     # tornado>=4.2.0, <6.0.0
 
     # Surface topography I/O and analysis
-    'SurfaceTopography>=1.20.0',
+    # The zarr extra writes the zoomable height pyramid (to_zarr_pyramid)
+    'SurfaceTopography[zarr]>=1.29.0',
 
     # Validation
     'pydantic',
@@ -281,7 +281,7 @@ wrap = 80
 
 [tool.black]
 line-length = 88
-target-version = ["py310", "py311", "py312", "py313"]
+target-version = ["py311", "py312", "py313"]
 
 [tool.isort]
 profile = "black"
