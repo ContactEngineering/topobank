@@ -328,16 +328,27 @@ class AnalysisController:
         Automatically trigger analyses for missing subjects (tags,
         topographies or surfaces).
 
-        Save keyword arguments which should be used for missing analyses,
-        sorted by subject type.
+        A subject whose previous result was invalidated is recomputed with the
+        keyword arguments of that result; any other missing subject uses the
+        keyword arguments common to all selected subjects. Keyword arguments
+        given to the controller override both.
         """
-        kwargs = self.unique_kwargs
-        # Manually provided function kwargs override unique kwargs from prior analysis query
-        if self._kwargs is not None:
-            kwargs.update(self._kwargs)
+        # A subject whose result was invalidated is recomputed with the
+        # parameters of that result. Other missing subjects get the parameters
+        # common to all selected subjects.
+        previous_kwargs = [
+            (analysis.subject, analysis.kwargs) for analysis in self._parameter_source()
+        ]
 
         subjects_triggered = []
         for subject in self.subjects_without_analysis_results:
+            kwargs = next(
+                (dict(k) for s, k in previous_kwargs if s == subject),
+                dict(self.unique_kwargs),
+            )
+            # Manually provided function kwargs override those of prior analyses
+            if self._kwargs is not None:
+                kwargs.update(self._kwargs)
             if subject.is_shared(self._user):
                 try:
                     triggered_analysis = self._workflow.submit(

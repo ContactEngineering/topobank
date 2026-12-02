@@ -187,3 +187,67 @@ def test_invalidated_result_is_recomputed_with_its_parameters(
         subject_topography=topography, deprecation_time__isnull=True
     ).get()
     assert recomputed.kwargs == chosen
+
+
+@pytest.mark.django_db
+def test_invalidated_results_keep_parameters_that_differ_between_subjects(
+    test_workflow, user_alice
+):
+    """Each invalidated subject is recomputed with its own parameters, even if
+    the selected subjects disagree on them."""
+    surface = SurfaceFactory(created_by=user_alice)
+    topo1 = Topography2DFactory(surface=surface, name="topo1")
+    topo2 = Topography2DFactory(surface=surface, name="topo2")
+    chosen = {topo1: {"a": 7, "b": "bar"}, topo2: {"a": 9, "b": "bar"}}
+    for topography, kwargs in chosen.items():
+        result = WorkflowResult.objects.create(
+            workflow_name=test_workflow.name,
+            subject_topography=topography,
+            kwargs=kwargs,
+            created_by=user_alice,
+            task_state=WorkflowResult.SUCCESS,
+            task_start_time=timezone.now(),
+        )
+        result.permissions.grant_for_user(user_alice, "edit")
+    _measurement_changed(topo1)
+
+    controller = AnalysisController(
+        user_alice, subjects=[topo1, topo2], workflow=test_workflow
+    )
+    assert controller.subjects_without_analysis_results == [topo1]
+    assert controller.unique_kwargs == {"b": "bar"}
+    controller.trigger_missing_analyses()
+
+    recomputed = WorkflowResult.objects.filter(
+        subject_topography=topo1, deprecation_time__isnull=True
+    ).get()
+    assert recomputed.kwargs == chosen[topo1]
+
+
+@pytest.mark.django_db
+def test_controller_kwargs_override_parameters_of_invalidated_result(
+    test_workflow, user_alice, topography
+):
+    """Explicitly requested parameters win over those of the invalidated
+    result."""
+    result = WorkflowResult.objects.create(
+        workflow_name=test_workflow.name,
+        subject_topography=topography,
+        kwargs={"a": 7, "b": "bar"},
+        created_by=user_alice,
+        task_state=WorkflowResult.SUCCESS,
+        task_start_time=timezone.now(),
+    )
+    result.permissions.grant_for_user(user_alice, "edit")
+    _measurement_changed(topography)
+
+    requested = {"a": 3, "b": "bar"}
+    controller = AnalysisController(
+        user_alice, subjects=[topography], workflow=test_workflow, kwargs=requested
+    )
+    controller.trigger_missing_analyses()
+
+    recomputed = WorkflowResult.objects.filter(
+        subject_topography=topography, deprecation_time__isnull=True
+    ).get()
+    assert recomputed.kwargs == requested
