@@ -27,6 +27,14 @@ Prepend you commits with a shortcut indicating the type of changes they contain:
 * TST: Changes to the unit test environment
 * WIP: Work in progress
 
+Changelog
+---------
+Don't edit `CHANGELOG.md`. Add a fragment in `changelog.d/` instead, named after your
+pull request, e.g. `changelog.d/1447.enh.md`, holding the text of the bullet. The
+release turns the fragments into `CHANGELOG.md` with towncrier. See
+[changelog.d/README.md](changelog.d/README.md). A pull request without a fragment fails
+the `Changelog fragment` check unless it has the `no-changelog` label.
+
 API design
 ----------
 * No nested serialization: Exceptions are tags and properties
