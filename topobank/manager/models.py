@@ -45,6 +45,7 @@ from ..authorization.models import (
     ViewEditFull,
 )
 from ..exceptions import TaskBackendError
+from ..files.missing import missing_file_guard, report_missing_file
 from ..files.models import Manifest, ManifestSet
 from ..settings import defaults
 from ..taskapp.models import TaskStateModel
@@ -1526,10 +1527,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         if topo is None:
             if self.datafile.confirm_upload():
                 # Read raw file if squeezed file is unavailable
-                toporeader = get_topography_reader(
-                    self.datafile.file, format=self.datafile_format
-                )
-                topo = self._read(toporeader, apply_filters=apply_filters)
+                with missing_file_guard(self.datafile):
+                    toporeader = get_topography_reader(
+                        self.datafile.file, format=self.datafile_format
+                    )
+                    topo = self._read(toporeader, apply_filters=apply_filters)
             else:
                 raise RuntimeError(
                     f"Topography {self.id} does not appear to have a data file."
@@ -1577,6 +1579,16 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                     exc,
                     current,
                 )
+                if current == manifest.pk and not isinstance(
+                    exc, Manifest.DoesNotExist
+                ):
+                    # Nothing replaced the file: it was lost, not superseded.
+                    # The original datafile is read instead, but the admins
+                    # are told.
+                    report_missing_file(
+                        manifest,
+                        manifest.file.name if manifest.file else manifest.filename,
+                    )
                 if followed or current is None or current == manifest.pk:
                     return None, None
                 manifest = Manifest.objects.filter(pk=current).first()
@@ -1978,14 +1990,16 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         # found up to then
         result = InspectionResult()
         try:
-            inspect_datafile(
-                self.datafile.file,
-                self.inspection_parameters(filename=self.datafile.filename),
-                writer,
-                timer=timer,
-                label=self.id,
-                result=result,
-            )
+            # A data file missing in storage is reported to the admins
+            with missing_file_guard(self.datafile):
+                inspect_datafile(
+                    self.datafile.file,
+                    self.inspection_parameters(filename=self.datafile.filename),
+                    writer,
+                    timer=timer,
+                    label=self.id,
+                    result=result,
+                )
             saved = self.apply_inspection(result, prefix=writer.prefix)
         except Exception:
             # Whether the inspection or recording it failed, the files it wrote

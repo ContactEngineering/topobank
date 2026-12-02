@@ -1,0 +1,15 @@
+{#- Renders one release in this changelog's style; see changelog.d/README.md.
+    Types are listed in the order of [[tool.towncrier.type]] in pyproject.toml;
+    towncrier itself would list them in the order it found the files. Each
+    bullet is wrapped at 80 columns, continuation lines indented by two. -#}
+# {{ versiondata.version }} ({{ versiondata.date }})
+
+{% for section, types in sections.items() %}
+{% for type_name in definitions if type_name in types %}
+{% for text, values in types[type_name].items() %}
+{% set bullet = definitions[type_name]["name"] ~ ": " ~ (text.splitlines() | map("trim") | select | join(" ")) ~ ((" (" ~ (values | join(", ")) ~ ")") if values else "") %}
+- {{ bullet | wordwrap(78, break_long_words=False, wrapstring="\n  ") }}
+{% endfor %}
+{% endfor %}
+{% endfor %}
+{{ "\n" }}

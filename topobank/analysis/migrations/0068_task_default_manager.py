@@ -6,7 +6,7 @@ from django.db import migrations
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('analysis', '0066_workflowresult_soft_delete'),
+        ('analysis', '0067_workflowresult_task_wait_deadline'),
     ]
 
     operations = [

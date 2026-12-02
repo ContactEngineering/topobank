@@ -398,6 +398,14 @@ def reap_lost_tasks(
         _log.info(
             "Custodian: cleaned up after %d run(s) failed as lost earlier.", cleaned
         )
+    # Workflows waiting for a dependency are not in STARTED; one whose poll was
+    # lost is told by its deadline. Only judged while workers answer
+    # (guardrail 1): with none up, no poll runs and every deadline passes.
+    abandoned = 0
+    if live is not None:
+        from topobank.analysis.custodian import fail_abandoned_waiters
+
+        abandoned = fail_abandoned_waiters()
     # Without an answer from the workers only the runs of models with a task
     # backend were judged; the pass was skipped only if there were none of
     # those either
@@ -405,4 +413,5 @@ def reap_lost_tasks(
         "skipped": live is None and not candidates,
         "candidates": len(candidates),
         "failed": failed,
+        "abandoned_waiters": abandoned,
     }
