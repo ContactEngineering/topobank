@@ -9,6 +9,7 @@ from django.core.cache import cache
 from django.core.files.storage import default_storage
 
 from topobank.files.missing import MissingFileError
+from topobank.manager.models import Topography
 from topobank.testing.factories import (
     ManifestFactory,
     SurfaceFactory,
@@ -110,12 +111,20 @@ def test_reading_measurement_with_missing_datafile_names_the_measurement(user_al
     if topography.squeezed_datafile is not None:
         _lose(topography.squeezed_datafile)
 
-    with pytest.raises(MissingFileError):
+    # A fresh instance: the factory's still holds the data file open, and an
+    # open file can be read after it was deleted
+    topography = Topography.objects.get(pk=topography.pk)
+    with pytest.raises(MissingFileError) as excinfo:
         topography.read()
+    # A lost squeezed file is reported, and the data file is read instead; it
+    # is the lost data file that fails the read
+    assert excinfo.value.manifest_id == topography.datafile_id
 
-    (email,) = mail.outbox
-    assert f"Measurement {topography.pk}" in email.body
-    assert f"dataset {topography.surface_id}" in email.body
+    assert mail.outbox
+    assert f"manifest {topography.datafile_id} " in mail.outbox[-1].subject
+    for email in mail.outbox:
+        assert f"Measurement {topography.pk}" in email.body
+        assert f"dataset {topography.surface_id}" in email.body
 
 
 @pytest.mark.django_db
