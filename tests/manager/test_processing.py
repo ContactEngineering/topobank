@@ -133,7 +133,12 @@ def test_inspection_needs_no_database(tmp_path):
     assert _files(result, "thumbnail") == ["thumbnail.jpeg"]
     assert _files(result, "squeezed") == ["squeezed.nc"]
     assert "dzi.json" in _files(result, "deepzoom")
-    assert {entry["version"] for entry in result.derived.values()} == {"1"}
+    assert "pyramid.ozx" in _files(result, "deepzoom")
+    assert {name: entry["version"] for name, entry in result.derived.items()} == {
+        "deepzoom": "2",
+        "squeezed": "1",
+        "thumbnail": "1",
+    }
     for key in result.written_keys():
         assert os.path.getsize(os.path.join(str(tmp_path), key)) > 0
 
@@ -276,7 +281,7 @@ def test_the_derived_files_are_referenced_where_they_were_written(broker, writte
     assert stored.squeezed_datafile.filename == "squeezed.nc"
     assert stored.kind == "topography-map"
     assert sorted(stored.processing_steps.values_list("name", "version")) == [
-        ("deepzoom", "1"),
+        ("deepzoom", "2"),
         ("squeezed", "1"),
         ("thumbnail", "1"),
     ]
