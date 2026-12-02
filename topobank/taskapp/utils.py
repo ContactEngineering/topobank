@@ -368,9 +368,9 @@ def delete_tolerating_restrict(
     known = _load_protected(model, ttl)
 
     pks = list(queryset.order_by("pk").values_list("pk", flat=True).distinct())
-    # Forget rows that left the queryset (restored, or deleted elsewhere).
-    present = set(pks)
-    known = {pk: seen for pk, seen in known.items() if pk in present}
+    # The cache is per model and shared by all querysets on it (e.g. the
+    # deprecated and the soft-deleted analyses), so entries outside this
+    # queryset are kept; `_load_protected` drops them once they expire.
     candidates = [pk for pk in pks if pk not in known]
 
     outcome = DeleteOutcome(known_protected=len(pks) - len(candidates))

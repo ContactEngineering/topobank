@@ -90,6 +90,24 @@ def test_known_protected_rows_are_not_probed_again():
 
 
 @pytest.mark.django_db
+def test_disjoint_purges_keep_each_others_protected_rows():
+    # The custodians purge disjoint querysets of one model in turn (e.g.
+    # deprecated and soft-deleted analyses); they share the cache.
+    a, b = _surfaces(2)
+    only_a = Surface.all_objects.filter(pk=a.pk)
+    only_b = Surface.all_objects.filter(pk=b.pk)
+    probes = []
+    with restricted(a.pk, b.pk, probes=probes):
+        delete_tolerating_restrict(only_a, "datasets")
+        delete_tolerating_restrict(only_b, "datasets")
+        probes_after_first = len(probes)
+        first = delete_tolerating_restrict(only_a, "datasets")
+        second = delete_tolerating_restrict(only_b, "datasets")
+    assert first.known_protected == second.known_protected == 1
+    assert len(probes) == probes_after_first  # neither row probed again
+
+
+@pytest.mark.django_db
 def test_protected_rows_are_retried_after_the_ttl(settings):
     (a,) = _surfaces(1)
     with restricted(a.pk):
