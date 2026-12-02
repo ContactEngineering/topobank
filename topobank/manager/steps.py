@@ -59,6 +59,10 @@ SQUEEZED_FILENAME = f"squeezed.{CANONICAL_DATAFILE_FORMAT}"
 THUMBNAIL_STEM = "thumbnail"
 #: Name of the deep zoom images' descriptor in the derived folder
 DEEPZOOM_FILENAME = "dzi.json"
+#: Name of the height pyramid in the derived folder: the height values of a map
+#: in a single file, a zipped OME-Zarr that the interactive viewer reads with
+#: HTTP range requests
+PYRAMID_FILENAME = "pyramid.ozx"
 
 
 class SqueezedStep:
@@ -113,11 +117,13 @@ class ThumbnailStep:
 
 
 class DeepZoomStep:
-    """Deep zoom images (JPEG tiles and NetCDF tiles) of a map: `dzi.json`,
-    `dzi_files/...`, `dzi-nc.json` and `dzi-nc_files/...`."""
+    """Deep zoom images of a map: the JPEG tiles (`dzi.json`, `dzi_files/...`)
+    and the height values as a zoomable pyramid in a single file
+    (`pyramid.ozx`). The NetCDF tiles written before version 2 (`dzi-nc.json`,
+    `dzi-nc_files/...`) are still owned, so that a rerun removes them."""
 
     name = "deepzoom"
-    version = "1"
+    version = "2"
     required = True
 
     def applies_to(self, adapter):
@@ -127,6 +133,7 @@ class DeepZoomStep:
         return filename.split("/", 1)[0] in (
             "dzi.json",
             "dzi_files",
+            PYRAMID_FILENAME,
             "dzi-nc.json",
             "dzi-nc_files",
         )

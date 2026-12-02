@@ -18,6 +18,7 @@ from SurfaceTopography.Support.UnitConversion import (
 # The helpers that inspect a data file live in `processing`, which imports no
 # Django; they are imported here too, where they used to be defined.
 from .processing import (  # noqa: F401
+    PYRAMID_FILENAME,
     detrend_parameters,
     get_topography_reader,
     undefined_data_fraction,
@@ -324,6 +325,10 @@ def body_for_mailto_link_for_reporting_an_error(info, err_msg, traceback) -> str
     return body
 
 
+# Zoomable height pyramid (zipped OME-Zarr) next to the JPG pyramid in the
+# deepzoom folder of a topography
+
+
 def render_deepzoom(
     data,
     folder,
@@ -333,7 +338,7 @@ def render_deepzoom(
     colorbar_title=None,
     cmap=None,
     storage_prefix="",
-    generate_netcdf=True,
+    generate_pyramid=True,
 ):
     """
     Make JPG Deep Zoom Image (DZI) files given data on a two-dimensional grid.
@@ -342,7 +347,9 @@ def render_deepzoom(
         1. A JSON file containing structural information on the file
         2. A set of image files at different zoom levels
 
-    Optionally also generates NetCDF tiles for the interactive Three.js viewer.
+    Optionally also writes the height values as a zoomable pyramid in a
+    single file, `PYRAMID_FILENAME`: a zipped OME-Zarr that the interactive
+    viewer reads with HTTP range requests.
 
     Parameters
     ----------
@@ -368,9 +375,9 @@ def render_deepzoom(
         (Default: None)
     storage_prefix : str, optional
         Prefix to attach in front of the DZI filenames. (Default: '')
-    generate_netcdf : bool, optional
-        If True, also generate NetCDF tiles alongside JPG tiles for the
-        interactive Three.js viewer. (Default: True)
+    generate_pyramid : bool, optional
+        If True, also write the height pyramid for the interactive viewer.
+        (Default: True)
     """
 
     def save(filename, path):
@@ -387,5 +394,5 @@ def render_deepzoom(
         colorbar_title=colorbar_title,
         cmap=cmap,
         storage_prefix=storage_prefix,
-        generate_netcdf=generate_netcdf,
+        generate_pyramid=generate_pyramid,
     )

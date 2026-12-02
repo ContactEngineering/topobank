@@ -28,6 +28,7 @@ from SurfaceTopography import open_topography
 from SurfaceTopography.Exceptions import UndefinedDataError
 from SurfaceTopography.IO import ReaderBase
 from SurfaceTopography.IO.DZI import write_dzi
+from SurfaceTopography.IO.ZarrPyramid import write_zarr_pyramid
 from SurfaceTopography.Metadata import InstrumentParametersModel
 from SurfaceTopography.Support.UnitConversion import get_unit_conversion_factor
 
@@ -39,7 +40,13 @@ from .kinds import (
     get_adapter,
     infer_kind,
 )
-from .steps import DEFAULT_STEPS, resolve_step, resolve_steps, step_version
+from .steps import (  # noqa: F401
+    DEFAULT_STEPS,
+    PYRAMID_FILENAME,
+    resolve_step,
+    resolve_steps,
+    step_version,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -688,7 +695,7 @@ def write_deepzoom(
     colorbar_title=None,
     cmap=None,
     storage_prefix="",
-    generate_netcdf=True,
+    generate_pyramid=True,
 ):
     """
     Make JPG Deep Zoom Image (DZI) files given data on a two-dimensional grid,
@@ -732,36 +739,25 @@ def write_deepzoom(
                 filename,
             )
 
-        # Generate NetCDF tiles for interactive viewer
-        if generate_netcdf:
-            try:
+        # Height pyramid for the interactive viewer, in a single file
+        if generate_pyramid:
+            filename = os.path.join(tmpdirname, PYRAMID_FILENAME)
+            # Decide by type rather than by catching AttributeError, which
+            # would hide an error raised inside the topography's writer
+            if hasattr(data, "to_zarr_pyramid"):
                 # This is a Topography
-                nc_filenames = data.to_dzi(
-                    "dzi-nc",
-                    root_directory=tmpdirname,
-                    meta_format="json",
-                    format="nc",
-                )
-            except AttributeError:
-                # This is likely just a numpy array
-                if physical_sizes is not None and unit is not None:
-                    nc_filenames = write_dzi(
-                        data,
-                        "dzi-nc",
-                        physical_sizes,
-                        unit,
-                        root_directory=tmpdirname,
-                        meta_format="json",
-                        format="nc",
-                    )
-                else:
-                    nc_filenames = []
-            for filename in nc_filenames:
-                # Strip tmp directory
-                save(
-                    os.path.join(storage_prefix, filename[len(tmpdirname) + 1:]),
+                data.to_zarr_pyramid(filename)
+            else:
+                # A numpy array; the sizes and unit were checked above. The
+                # colormap is a property of the JPG pyramid, not of the heights.
+                write_zarr_pyramid(
+                    data,
                     filename,
+                    physical_sizes,
+                    unit,
+                    colorbar_title=colorbar_title,
                 )
+            save(os.path.join(storage_prefix, PYRAMID_FILENAME), filename)
 
 
 #: The longest name of a derived file (as `Manifest.filename` holds it)
