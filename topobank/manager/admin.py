@@ -140,6 +140,7 @@ class TopographyAdmin(TagFieldAdminMixin, admin.ModelAdmin):
         "task_traceback",
         "task_memory",
         "task_timer",
+        "derived",
         "squeezed_datafile",
         "thumbnail",
         "deepzoom",

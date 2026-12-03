@@ -363,6 +363,22 @@ def written():
             id="absolute file name",
         ),
         pytest.param(
+            lambda r: _thumbnail(r).update(filename="./thumbnail.jpeg"),
+            id="file name with a . segment",
+        ),
+        pytest.param(
+            lambda r: _thumbnail(r).update(filename="."),
+            id="file name .",
+        ),
+        pytest.param(
+            lambda r: _thumbnail(r).update(filename="dzi_files\\0\\0_0.jpg"),
+            id="file name with backslashes",
+        ),
+        pytest.param(
+            lambda r: _thumbnail(r).update(filename="dzi_files//0_0.jpg"),
+            id="file name with an empty segment",
+        ),
+        pytest.param(
             lambda r: r.derived["thumbnail"].update(error="both"),
             id="files and an error",
         ),

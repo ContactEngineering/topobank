@@ -48,6 +48,7 @@ from ..authorization.models import (
 from ..exceptions import TaskBackendError
 from ..files.missing import missing_file_guard, report_missing_file
 from ..files.models import Manifest, ManifestSet
+from ..files.utils import is_folder_filename
 from ..settings import defaults
 from ..taskapp.models import TaskStateModel
 from ..taskapp.utils import in_celery_worker_process, run_task
@@ -191,10 +192,11 @@ def _validate_inspection_result(result, prefix):
             if not (
                 isinstance(item, dict)
                 and isinstance(item.get("key"), str)
-                and isinstance(item.get("filename"), str)
-                and 0 < len(item["filename"]) <= MAX_FILENAME_LENGTH
-                and not item["filename"].startswith("/")
-                and ".." not in item["filename"].split("/")
+                # A relative path as a folder names its files (no `.`, `..` or
+                # empty segment, no backslash), as `register_stored_files`
+                # requires: the folder's files are looked up by these names
+                and is_folder_filename(item.get("filename"))
+                and len(item["filename"]) <= MAX_FILENAME_LENGTH
                 and (
                     item.get("size") is None
                     or (isinstance(item["size"], int) and item["size"] >= 0)
