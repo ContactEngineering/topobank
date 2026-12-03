@@ -1,7 +1,7 @@
 import logging
 
 from django.core.exceptions import PermissionDenied
-from django.db.models import Q
+from django.db.models import F, Q
 from django.http import Http404
 
 from topobank.analysis.models import Workflow, WorkflowResult
@@ -125,13 +125,17 @@ class AnalysisController:
     @property
     def unique_kwargs(self):
         if self._unique_kwargs is None:
-            self._unique_kwargs, self._has_nonunique_kwargs = self._get_unique_kwargs()
+            self._unique_kwargs, self._has_nonunique_kwargs = self._get_unique_kwargs(
+                self._parameter_source()
+            )
         return self._unique_kwargs
 
     @property
     def has_nonunique_kwargs(self):
         if self._has_nonunique_kwargs is None:
-            self._unique_kwargs, self._has_nonunique_kwargs = self._get_unique_kwargs()
+            self._unique_kwargs, self._has_nonunique_kwargs = self._get_unique_kwargs(
+                self._parameter_source()
+            )
         return self._has_nonunique_kwargs
 
     @property
@@ -198,9 +202,16 @@ class AnalysisController:
     def __len__(self):
         return len(self._analyses)
 
-    def _get_latest_analyses(self):
+    def _get_latest_analyses(self, include_deprecated=False, latest_first=None):
         """
         Get the latest analyses.
+
+        Deprecated results (computed from data that has changed since) are
+        left out unless `include_deprecated` is set: without them, their
+        subjects count as missing and are computed again.
+
+        `latest_first` is the ordering that decides which analysis of a
+        subject is the latest one; by default the one started last.
 
         The returned queryset comprises only the latest analyses, so for each
         subject there should be at most one result. Only analyses for the
@@ -221,6 +232,8 @@ class AnalysisController:
         query = Q(permissions__user_permissions__user=self._user) & Q(
             workflow_name=self._workflow.name
         )
+        if not include_deprecated:
+            query &= Q(deprecation_time__isnull=True)
 
         # Query for subjects
         if self._subjects is not None and len(self._subjects):
@@ -235,6 +248,9 @@ class AnalysisController:
         if self._kwargs is not None:
             query = Q(kwargs=self._kwargs) & query
 
+        if latest_first is None:
+            latest_first = ["-task_start_time"]
+
         # Find and return analyses
         qs = (
             self.queryset.filter(query)
@@ -242,7 +258,7 @@ class AnalysisController:
                 "subject_topography_id",
                 "subject_surface_id",
                 "subject_tag_id",
-                "-task_start_time",
+                *latest_first,
             )
             .distinct(
                 "subject_topography_id",
@@ -277,7 +293,29 @@ class AnalysisController:
             ]
         return subjects_without_analysis_results
 
-    def _get_unique_kwargs(self):
+    def _parameter_source(self):
+        """
+        Latest analyses whose keyword arguments are the user's last choice.
+
+        Deprecated results count too: a subject whose only result was
+        invalidated must be recomputed with the parameters chosen for it, not
+        with the defaults.
+
+        The latest analysis is the one submitted last, not the one started
+        last: a deprecated analysis that never ran has no start time, and
+        PostgreSQL sorts NULL first in descending order, so it would otherwise
+        override the parameters of a newer analysis.
+        """
+        return self._get_latest_analyses(
+            include_deprecated=True,
+            latest_first=[
+                F("task_submission_time").desc(nulls_last=True),
+                "-created_at",
+                "-id",
+            ],
+        )
+
+    def _get_unique_kwargs(self, analyses=None):
         """
         Collect all keyword arguments and return only those that are common to
         every analysis with an identical value.
@@ -289,7 +327,9 @@ class AnalysisController:
         """
         unique_kwargs = None
         has_nonunique_kwargs = False
-        for analysis in self._analyses:
+        if analyses is None:
+            analyses = self._analyses
+        for analysis in analyses:
             kwargs = analysis.kwargs
             if unique_kwargs is None:
                 unique_kwargs = dict(kwargs)  # copy: never alias analysis.kwargs
@@ -306,16 +346,27 @@ class AnalysisController:
         Automatically trigger analyses for missing subjects (tags,
         topographies or surfaces).
 
-        Save keyword arguments which should be used for missing analyses,
-        sorted by subject type.
+        A subject whose previous result was invalidated is recomputed with the
+        keyword arguments of that result; any other missing subject uses the
+        keyword arguments common to all selected subjects. Keyword arguments
+        given to the controller override both.
         """
-        kwargs = self.unique_kwargs
-        # Manually provided function kwargs override unique kwargs from prior analysis query
-        if self._kwargs is not None:
-            kwargs.update(self._kwargs)
+        # A subject whose result was invalidated is recomputed with the
+        # parameters of that result. Other missing subjects get the parameters
+        # common to all selected subjects.
+        previous_kwargs = [
+            (analysis.subject, analysis.kwargs) for analysis in self._parameter_source()
+        ]
 
         subjects_triggered = []
         for subject in self.subjects_without_analysis_results:
+            kwargs = next(
+                (dict(k) for s, k in previous_kwargs if s == subject),
+                dict(self.unique_kwargs),
+            )
+            # Manually provided function kwargs override those of prior analyses
+            if self._kwargs is not None:
+                kwargs.update(self._kwargs)
             if subject.is_shared(self._user):
                 try:
                     triggered_analysis = self._workflow.submit(

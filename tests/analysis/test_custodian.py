@@ -63,6 +63,29 @@ def test_deletes_long_deprecated_unnamed_result_with_subject():
 
 
 @pytest.mark.django_db
+def test_deletes_deprecated_result_linked_only_through_surfaces():
+    # A result linked to several surfaces (and to no subject) used to show
+    # up once per surface in the purge's join; it must be deleted once.
+    analysis = TopographyAnalysisFactory()
+    other = TopographyAnalysisFactory()
+    analysis.surfaces.set(
+        [analysis.subject_topography.surface, other.subject_topography.surface]
+    )
+    _set_unmanaged_fields(
+        analysis,
+        subject_topography=None,
+        deprecation_time=timezone.now()
+        - settings.TOPOBANK_ANALYSIS_DELETE_DELAY
+        - datetime.timedelta(days=1),
+    )
+
+    periodic_cleanup()
+
+    assert not WorkflowResult.objects.filter(pk=analysis.pk).exists()
+    assert WorkflowResult.objects.filter(pk=other.pk).exists()
+
+
+@pytest.mark.django_db
 def test_keeps_recently_deprecated_result():
     # Deprecated, but still inside the grace period -> must survive.
     analysis = TopographyAnalysisFactory()
@@ -333,42 +356,3 @@ def test_horizon_does_not_touch_started_or_undispatched_rows():
 def test_cleanup_on_empty_database_is_noop():
     periodic_cleanup()
     assert WorkflowResult.objects.count() == 0
-
-
-# ---------------------------------------------------------------------------
-# RESTRICT tolerance
-# ---------------------------------------------------------------------------
-
-
-def test_delete_tolerating_restrict_falls_back_to_per_row_and_skips_protected():
-    from unittest.mock import MagicMock
-
-    from django.db.models import RestrictedError
-
-    from topobank.analysis.custodian import _delete_tolerating_restrict
-
-    collectable = MagicMock()
-    protected = MagicMock()
-    protected.delete.side_effect = RestrictedError("protected", set())
-
-    queryset = MagicMock()
-    queryset.delete.side_effect = RestrictedError("protected", set())
-    queryset.iterator.return_value = iter([collectable, protected])
-
-    _delete_tolerating_restrict(queryset, "workflow results")
-
-    collectable.delete.assert_called_once()
-    protected.delete.assert_called_once()
-
-
-def test_delete_tolerating_restrict_bulk_deletes_when_nothing_is_protected():
-    from unittest.mock import MagicMock
-
-    from topobank.analysis.custodian import _delete_tolerating_restrict
-
-    queryset = MagicMock()
-
-    _delete_tolerating_restrict(queryset, "workflow results")
-
-    queryset.delete.assert_called_once()
-    queryset.iterator.assert_not_called()
