@@ -3,6 +3,7 @@ Basic models for the web app for handling topography data.
 """
 
 import itertools
+import json
 import logging
 import posixpath
 import re
@@ -78,6 +79,7 @@ from .steps import (
     BUILTIN_STEPS,
     DEEPZOOM_FILENAME,
     SQUEEZED_FILENAME,
+    SqueezedStep,
     THUMBNAIL_STEM,
     resolve_step,
     resolve_steps,
@@ -225,6 +227,16 @@ def _inspected_value(field, value):
         # A date the file gives with a time of day, as it came through JSON
         value = parse_datetime(value) or value
     return field.to_python(value)
+
+
+def _same_value(field, a, b):
+    """Whether two values of `field` are the same once stored: a JSON value
+    comes back from the database with lists for tuples."""
+    if isinstance(field, models.JSONField):
+        return json.dumps(a, sort_keys=True, default=str) == json.dumps(
+            b, sort_keys=True, default=str
+        )
+    return a == b
 
 
 def _snapshot(value):
@@ -1174,6 +1186,14 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     # determines; null until the data file has been inspected
     kind = models.TextField(null=True, blank=True, editable=False)
 
+    # Whether the data of the measurement may have changed without this having
+    # been announced (`post_refresh_cache`, which outdates its analyses): set
+    # where a user changes what the data is computed from (`save`), and for a new
+    # measurement; cleared where a recorded inspection announces it. Processing
+    # a measurement again whose data is unchanged, e.g. for the files of a new
+    # processing step, then leaves its analyses alone (see `_record_inspection`).
+    data_changed = models.BooleanField(default=True, editable=False)
+
     # The files the processing steps (`topobank.manager.steps`) derived from the
     # data file, all in one folder under names fixed by the steps: `squeezed.nc`,
     # `thumbnail.<format>`, `dzi.json` and `dzi_files/...`, and what else the
@@ -1243,9 +1263,14 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     # derived-file references, which `refresh_cache` writes. Both are written
     # with explicit `update_fields` by their owners, so an instance loaded
     # before a dispatch or a refresh cannot write a stale claim or a reference
-    # to a deleted file back over them. The other cache columns are not
+    # to a deleted file back over them. So is `data_changed`, which `save`
+    # writes only to set it. The other cache columns are not
     # protected: a stale full save may still revert what a refresh computed.
-    _OWNED_ELSEWHERE = _TASK_FIELDS | frozenset(_DERIVED_FIELDS)
+    _OWNED_ELSEWHERE = _TASK_FIELDS | frozenset(_DERIVED_FIELDS) | {"data_changed"}
+
+    # Whether the inspection recorded last on this instance changed the data of
+    # the measurement, so that it is to be announced (`post_refresh_cache`)
+    _inspection_changed_data = True
 
     #
     # Methods
@@ -1376,6 +1401,13 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                     _log.debug(
                         f"{name}: was '{getattr(old_obj, name)}', is now '{getattr(self, name)}'"
                     )
+
+        if refresh_dependent_data:
+            # What the data is computed from changed: the inspection this save
+            # dispatches, or one that is queued already, announces it
+            self.data_changed = True
+            if update_fields is not None and "data_changed" not in update_fields:
+                update_fields.append("data_changed")
 
         super().save(*args, **kwargs)
 
@@ -2110,7 +2142,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             )
             raise
 
-        if saved:
+        if saved and self._inspection_changed_data:
             # Send signal
             _log.debug(f"Sending `post_refresh_cache` signal from {self}...")
             post_refresh_cache.send(sender=Topography, instance=self)
@@ -2180,27 +2212,36 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         self._discard(result.written_keys(), prefix)
         if self._task_run is None:
             return False
-        return self._record(InspectionResult(fields=result.fields), prefix)
+        return self._record(
+            InspectionResult(fields=result.fields), prefix, failed=True
+        )
 
-    def _record(self, result, prefix, retired=None):
+    def _record(self, result, prefix, retired=None, failed=False):
         """Set the fields of a checked `result` and record it (see
-        `apply_inspection`)."""
+        `apply_inspection`); of a `failed` inspection, what it found."""
         changed = []
+        # Whether the inspection found something else than the one before. A
+        # value found for the first time says nothing: a measurement inspected
+        # before the field existed gets it without its data having changed, and
+        # a new measurement is announced anyway (`data_changed`).
+        altered = False
         for name, value in result.fields.items():
             field = self._meta.get_field(name)
             loaded = _snapshot(getattr(self, field.attname))
             setattr(self, field.attname, _inspected_value(field, value))
-            if (
-                name not in self._EDITABLE_INSPECTED_FIELDS
-                or getattr(self, field.attname) != loaded
-            ):
+            found = getattr(self, field.attname)
+            if name not in self._EDITABLE_INSPECTED_FIELDS or found != loaded:
                 changed.append(name)
+            if loaded is not None and not _same_value(field, found, loaded):
+                altered = True
 
         previous = {
             f"{name}_id": getattr(self, f"{name}_id") for name in self._DERIVED_FIELDS
         }
         try:
-            return self._record_inspection(result, prefix, changed, retired)
+            return self._record_inspection(
+                result, prefix, changed, retired, altered=altered, failed=failed
+            )
         except BaseException:
             # Back to the derived files the database still has: the ones this
             # result was attached as are gone with the rollback
@@ -2208,10 +2249,40 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 setattr(self, attname, pk)
             raise
 
-    def _record_inspection(self, result, prefix, changed, retired_to=None):
+    def _squeezed_replaced(self, result):
+        """Whether `result` holds a squeezed datafile of another version of its
+        step than the one recorded: `read` serves the data from that file, and a
+        new version of the step may write other values."""
+        entry = result.derived.get(SqueezedStep.name)
+        if not entry or "files" not in entry or self.pk is None:
+            # No squeezed datafile now: the data is read from the data file
+            return False
+        recorded = (
+            self.processing_steps.filter(name=SqueezedStep.name)
+            .values_list("version", flat=True)
+            .first()
+        )
+        return recorded is not None and recorded != entry["version"]
+
+    def _record_inspection(
+        self, result, prefix, changed, retired_to=None, altered=False, failed=False
+    ):
+        """Record `result` under the row lock (see `apply_inspection`).
+
+        Sets `_inspection_changed_data`, which tells the caller whether to
+        announce the change (`post_refresh_cache`): the data changed if a user
+        changed what it is computed from since the last announcement
+        (`data_changed`), if the inspection found something else than the one
+        before (`altered`), or if the squeezed datafile is of another version
+        of its step. Announcing clears `data_changed`. A `failed` inspection
+        announces nothing; if what it found is something else than before, the
+        announcement is left to the next one that succeeds.
+        """
         if self.pk is None:
             # A measurement inspected before it was ever saved: nothing can have
             # changed concurrently and nothing references the old files.
+            self._inspection_changed_data = not failed
+            self.data_changed = failed
             with transaction.atomic():
                 retired = self._attach_derived(result, row=None)
                 self._save_inspection()
@@ -2225,8 +2296,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             + (list(self._DERIVED_FIELDS) if result.derived else [])
             + [f.name for f in self._meta.concrete_fields if getattr(f, "auto_now", False)]
         )
+        self._inspection_changed_data = False
         with transaction.atomic():
-            row = self._lock_row(*(f"{name}_id" for name in self._DERIVED_FIELDS))
+            row = self._lock_row(
+                "data_changed", *(f"{name}_id" for name in self._DERIVED_FIELDS)
+            )
             if row is None:
                 _log.warning(
                     "refresh_cache: topography %s was deleted while it was being "
@@ -2257,8 +2331,20 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                     self.id,
                     ", ".join(missing),
                 )
+            if failed:
+                announce = False
+                pending = row["data_changed"] or altered
+            else:
+                announce = (
+                    row["data_changed"] or altered or self._squeezed_replaced(result)
+                )
+                pending = False
+            self.data_changed = pending
+            if pending != row["data_changed"]:
+                fields.append("data_changed")
             self._save_inspection(update_fields=fields)
             self._record_steps(result)
+            self._inspection_changed_data = announce
             if retired_to is not None:
                 # The caller deletes them (see `apply_backend_result`)
                 retired_to.extend(retired)
@@ -2388,11 +2474,12 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 transaction.on_commit(
                     lambda: (clean_up or _queue_clean_up_run)(work_left)
                 )
-            if failed is None and any(settled):
-                # The result is recorded, so the measurement has changed, as
-                # `refresh_cache` announces for a run of its own; like it, not
-                # for a failed run, even one whose partial result is, nor for a
-                # run whose end could not be recorded. Sent within the
+            if failed is None and any(settled) and self._inspection_changed_data:
+                # The result is recorded and the data of the measurement has
+                # changed (see `_record_inspection`), as `refresh_cache`
+                # announces for a run of its own; like it, not for a failed
+                # run, even one whose partial result is, nor for a run whose
+                # end could not be recorded. Sent within the
                 # transaction that records the end of the run, so that a
                 # receiver that fails rolls it back for the result to be
                 # delivered again (and leaves the caller's own transaction

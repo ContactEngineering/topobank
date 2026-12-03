@@ -189,6 +189,29 @@ def test_a_failed_step_is_retried_only_on_request(settings, marker):
 
 
 @pytest.mark.django_db
+def test_a_measurement_that_failed_to_process_is_retried_only_on_request(
+    settings, marker
+):
+    """An inspection that fails before any step runs records no step: without
+    this, the measurement would be dispatched by every `reprocess_outdated`."""
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    topo.processing_steps.all().delete()
+    assert list(outdated_topographies()) == [topo]
+
+    Topography.objects.filter(pk=topo.pk).update(task_state=Topography.FAILURE)
+
+    assert not outdated_topographies().exists()
+    assert list(outdated_topographies(retry_failed=True)) == [topo]
+    with mock.patch(
+        "topobank.manager.management.commands.reprocess_outdated.run_task"
+    ) as dispatched:
+        call_command("reprocess_outdated")
+        assert not dispatched.called
+        call_command("reprocess_outdated", "--retry-failed")
+        assert dispatched.call_count == 1
+
+
+@pytest.mark.django_db
 def test_a_measurement_without_a_kind_is_out_of_date():
     topo = Topography2DFactory(size_x=1, size_y=1)
     Topography.objects.filter(pk=topo.pk).update(kind=None)

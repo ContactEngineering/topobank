@@ -41,11 +41,15 @@ def outdated_topographies(retry_failed=False):
 
     Only measurements with complete metadata count: the others have no derived
     files at all until the user completes it. A step that failed with its current
-    version counts as up to date, unless `retry_failed`.
+    version counts as up to date, unless `retry_failed`. So does a measurement
+    whose last processing failed as a whole: one that fails before any step runs
+    records no step, and would be out of date for ever.
     """
     queryset = Topography.objects.filter(
         resolution_x__isnull=False, size_x__isnull=False, unit__isnull=False
     )
+    if not retry_failed:
+        queryset = queryset.exclude(task_state=Topography.FAILURE)
     adapters = get_adapters()
     outdated = Q(kind__isnull=True)
     for step, version in configured_steps():

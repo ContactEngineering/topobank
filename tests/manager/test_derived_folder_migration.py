@@ -47,8 +47,10 @@ def test_a_map_gets_its_deep_zoom_folder_as_derived_folder():
     # Nothing was copied in storage
     assert {topo.thumbnail.file.name, topo.squeezed_datafile.file.name} == keys
     assert topo.kind == "topography-map"
+    # The folder holds the height pyramid, which version 2 of the step writes
+    assert topo.derived.files.filter(filename="pyramid.ozx").exists()
     assert sorted(topo.processing_steps.values_list("name", "version")) == [
-        ("deepzoom", "1"),
+        ("deepzoom", "2"),
         ("squeezed", "1"),
         ("thumbnail", "1"),
     ]
@@ -96,3 +98,42 @@ def test_an_uninspected_measurement_keeps_no_kind():
     migration.backfill_kind(apps, None)
 
     assert Topography.objects.get(pk=topo.pk).kind is None
+
+
+@pytest.mark.django_db
+def test_a_deep_zoom_folder_without_the_height_pyramid_is_out_of_date(settings):
+    """Written before version 2 of the step: recorded as version 1, so that the
+    measurement gets its pyramid when it is processed again."""
+    from topobank.manager.reprocessing import outdated_topographies
+
+    settings.TOPOBANK_PROCESSING_STEPS = ["squeezed", "thumbnail", "deepzoom"]
+    with_pyramid = _make_legacy(Topography2DFactory(size_x=1, size_y=1))
+    without = _make_legacy(Topography2DFactory(size_x=1, size_y=1))
+    Manifest.objects.filter(folder_id=without.deepzoom_id, filename="pyramid.ozx").delete()
+
+    migration.backfill_kind(apps, None)
+    migration.move_into_derived_folder(apps, None)
+
+    def version(topo):
+        return topo.processing_steps.get(name="deepzoom").version
+
+    assert version(with_pyramid) == "2"
+    assert version(without) == "1"
+    assert list(outdated_topographies()) == [without]
+
+
+@pytest.mark.django_db
+def test_only_measurements_processed_successfully_start_as_announced():
+    flag = importlib.import_module(
+        "topobank.manager.migrations.0090_topography_data_changed"
+    )
+    done = Topography2DFactory(size_x=1, size_y=1)
+    failed = Topography2DFactory(size_x=1, size_y=1)
+    # As the column is added: unset everywhere
+    Topography.objects.update(data_changed=False)
+    Topography.objects.filter(pk=failed.pk).update(task_state=Topography.FAILURE)
+
+    flag.flag_unsettled(apps, None)
+
+    assert not Topography.objects.get(pk=done.pk).data_changed
+    assert Topography.objects.get(pk=failed.pk).data_changed

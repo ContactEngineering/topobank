@@ -11,7 +11,9 @@ class Command(BaseCommand):
     processing step (TOPOBANK_PROCESSING_STEPS) applies to, but whose files were
     not written by the step's current version and options -- e.g. after a step
     was added to the deployment. Each is dispatched like an upload, through the
-    processing backend; measurements whose processing is in flight are skipped.
+    processing backend; measurements whose processing is in flight are skipped,
+    and so are those whose last processing failed, unless --retry-failed.
+    Analyses of a measurement are kept unless processing it changed its data.
     """
 
     def add_arguments(self, parser):
@@ -29,7 +31,8 @@ class Command(BaseCommand):
         parser.add_argument(
             "--retry-failed",
             action="store_true",
-            help="Also process measurements whose current step failed.",
+            help="Also process measurements whose current step, or whose last "
+            "processing as a whole, failed.",
         )
 
     def handle(self, *args, dry_run=False, limit=None, retry_failed=False, **options):

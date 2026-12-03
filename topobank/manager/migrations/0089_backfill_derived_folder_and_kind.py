@@ -9,9 +9,12 @@ datafile are moved into it under the names the processing steps give them
 storage key does not depend on its folder or its name. The deprecated fields
 `thumbnail`, `squeezed_datafile` and `deepzoom` keep pointing at the same rows.
 
-Each derived file found is recorded as written by version 1 of its built-in step
+Each derived file found is recorded as written by its built-in step
 (`ProcessingStepRecord`), so that the files of a deployment that runs just the
-built-in steps count as up to date.
+built-in steps count as up to date. The thumbnail and the squeezed datafile are
+of version 1. A deep zoom folder is of version 2 if it holds the height pyramid
+(`pyramid.ozx`) and of version 1 otherwise, which leaves it out of date: such a
+measurement gets its pyramid when it is processed again.
 
 The kind follows from the columns for an inspected measurement: a map has a
 `resolution_y`; a line scan is nonuniform if the inspection made its periodicity
@@ -27,6 +30,7 @@ from django.db.models import Q
 BATCH_SIZE = 1000
 
 SQUEEZED_FILENAME = "squeezed.nc"
+PYRAMID_FILENAME = "pyramid.ozx"
 THUMBNAIL_STEM = "thumbnail"
 
 
@@ -81,12 +85,24 @@ def move_into_derived_folder(apps, schema_editor):
                 if pk is not None
             ]
         )
+        # Deep zoom folders that hold the height pyramid already
+        with_pyramid = set(
+            Manifest.objects.filter(
+                folder_id__in=[
+                    topography.deepzoom_id
+                    for topography in batch
+                    if topography.deepzoom_id is not None
+                ],
+                filename=PYRAMID_FILENAME,
+            ).values_list("folder_id", flat=True)
+        )
         moved = []
         records = []
         for topography in batch:
             if topography.deepzoom_id is not None:
                 folder_id = topography.deepzoom_id
-                records.append(("deepzoom", topography.id))
+                version = "2" if folder_id in with_pyramid else "1"
+                records.append(("deepzoom", topography.id, version))
             else:
                 folder_id = ManifestSet.objects.create(
                     permissions_id=topography.permissions_id
@@ -101,16 +117,19 @@ def move_into_derived_folder(apps, schema_editor):
                 manifest.folder_id = folder_id
                 manifest.filename = filename(manifest)
                 moved.append(manifest)
-                records.append((step, topography.id))
+                records.append((step, topography.id, "1"))
             topography.derived_id = folder_id
         Manifest.objects.bulk_update(moved, ["folder", "filename"])
         Topography._base_manager.bulk_update(batch, ["derived"])
         ProcessingStepRecord.objects.bulk_create(
             [
                 ProcessingStepRecord(
-                    topography_id=topography_id, name=name, version="1", succeeded=True
+                    topography_id=topography_id,
+                    name=name,
+                    version=version,
+                    succeeded=True,
                 )
-                for name, topography_id in records
+                for name, topography_id, version in records
             ],
             ignore_conflicts=True,
         )
