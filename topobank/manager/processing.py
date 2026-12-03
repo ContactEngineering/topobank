@@ -943,22 +943,27 @@ def _inspect(source, params, writer, timer, label, result):
 
     set_field("data_source", data_source)
 
-    # Data that is not heights cannot be imported by any of the built-in kinds;
-    # said here, before the kinds are asked, as it always has been
-    if isinstance(channel.unit, tuple):
-        raise NotImplementedError(
-            f"Data channel '{channel.name}' contains information that is not height."
-        )
-
-    # The kind of measurement, whose adapter reads what depends on it
-    if channel.dim not in (1, 2):
-        # This should not happen
-        raise NotImplementedError(
-            f"Cannot handle topographies of dimension {channel.dim}."
-        )
-    kind = infer_kind(channel)
+    # The kind of measurement, whose adapter reads what depends on it. The
+    # registered adapters decide which channels can be imported; a channel none
+    # of them claims is reported as before, when only heights were.
+    try:
+        kind = infer_kind(channel)
+    except UnsupportedChannelError:
+        if isinstance(channel.unit, tuple):
+            raise NotImplementedError(
+                f"Data channel '{channel.name}' contains information that is not "
+                "height."
+            ) from None
+        if channel.dim not in (1, 2):
+            raise NotImplementedError(
+                f"Cannot handle topographies of dimension {channel.dim}."
+            ) from None
+        raise
     adapter = get_adapter(kind)
     set_field("kind", kind)
+    # What follows about units, height scale and the read heights applies to
+    # the height measurements only
+    heights = adapter.yields_surface_topography
 
     #
     # Look for necessary metadata. The file's values override the measurement's.
@@ -968,7 +973,9 @@ def _inspect(source, params, writer, timer, label, result):
     fields.update(adapter.channel_fields(channel, params))
 
     # Unit
-    if channel.unit is None:
+    if not heights:
+        pass
+    elif channel.unit is None:
         # Data file *does not* provide unit information; the user must provide it
         set_field("unit_editable", True)
     else:
@@ -978,7 +985,9 @@ def _inspect(source, params, writer, timer, label, result):
         set_field("unit", channel.unit)
 
     # Height scale
-    if channel.height_scale_factor is None:
+    if not heights:
+        pass
+    elif channel.height_scale_factor is None:
         # Data file *does not* provide height scale information; the user must provide it
         set_field("height_scale_editable", True)
     else:
@@ -1030,7 +1039,7 @@ def _inspect(source, params, writer, timer, label, result):
     )
 
     # Read the file if metadata information is complete
-    if not current.is_metadata_complete:
+    if heights and not current.is_metadata_complete:
         return
 
     with timer("metadata is complete"):
@@ -1046,18 +1055,21 @@ def _inspect(source, params, writer, timer, label, result):
         # with filling enabled the pipeline reports no undefined data by
         # definition, which would erase the very information the fill
         # mode was chosen in response to.
-        fraction = undefined_data_fraction(st_topo)
-        set_field("undefined_data_fraction", fraction)
-        set_field("has_undefined_data", None if fraction is None else fraction > 0)
+        if heights:
+            fraction = undefined_data_fraction(st_topo)
+            set_field("undefined_data_fraction", fraction)
+            set_field(
+                "has_undefined_data", None if fraction is None else fraction > 0
+            )
 
-        # What the detrending actually removed. `st_topo` is the
-        # detrended topography, so this reads the fit it performed
-        # rather than repeating it.
-        set_field("detrend_parameters", detrend_parameters(st_topo))
+            # What the detrending actually removed. `st_topo` is the
+            # detrended topography, so this reads the fit it performed
+            # rather than repeating it.
+            set_field("detrend_parameters", detrend_parameters(st_topo))
 
-        # Refresh other cached quantities
-        with timer("refresh_bandwidth_cache"):
-            fields.update(bandwidth_fields(st_topo))
+            # Refresh other cached quantities
+            with timer("refresh_bandwidth_cache"):
+                fields.update(bandwidth_fields(st_topo))
 
         # The deployment's processing steps, each writing its derived files
         result.complete = True

@@ -7,6 +7,7 @@ so it survives JSON and is checked before anything of it is written.
 """
 
 import datetime
+import io
 import json
 import os
 import subprocess
@@ -140,6 +141,73 @@ def test_inspection_reads_through_the_adapter_of_the_kind(tmp_path):
 
     assert len(reads) == 1
     assert result.complete
+
+
+class _SpectrumChannel:
+    """A channel that holds no heights: zero-dimensional, with data in a unit
+    of its own."""
+
+    name = "spectrum"
+    index = 0
+    dim = 0
+    unit = ("eV", "counts")
+    physical_sizes = None
+    height_scale_factor = None
+    info = {}
+
+
+class _SpectrumReader:
+    channels = [_SpectrumChannel()]
+    default_channel = channels[0]
+
+    def format(self):
+        return "test-spectrum"
+
+
+def test_a_registered_adapter_decides_which_channels_are_imported(tmp_path):
+    """A kind for another modality is asked before the checks that only heights
+    pass; the height-specific fields are left alone for it."""
+    from topobank.manager import kinds
+
+    read = []
+
+    @kinds.register_adapter
+    class Spectrum(kinds.MeasurementAdapter):
+        class Meta:
+            name = "test-spectrum"
+
+        @classmethod
+        def claims_channel(cls, channel):
+            return channel.dim == 0
+
+        def read(self, reader, params, apply_filters=True, with_instrument_info=True):
+            read.append(params.kind)
+            return object()
+
+    try:
+        writer = LocalWriter(str(tmp_path))
+        with mock.patch.object(
+            processing, "get_topography_reader", return_value=_SpectrumReader()
+        ):
+            result = processing.inspect_datafile(
+                io.BytesIO(b""), _parameters(steps=()), writer
+            )
+    finally:
+        kinds.unregister_adapter("test-spectrum")
+
+    assert result.fields["kind"] == "test-spectrum"
+    assert read == ["test-spectrum"]
+    for name in ("unit", "unit_editable", "height_scale", "detrend_parameters"):
+        assert name not in result.fields
+
+
+def test_a_channel_no_adapter_claims_is_reported_as_before(tmp_path):
+    writer = LocalWriter(str(tmp_path))
+    with mock.patch.object(
+        processing, "get_topography_reader", return_value=_SpectrumReader()
+    ):
+        with pytest.raises(NotImplementedError, match="not height"):
+            processing.inspect_datafile(io.BytesIO(b""), _parameters(), writer)
 
 
 def test_inspection_needs_no_database(tmp_path):
