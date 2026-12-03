@@ -120,6 +120,28 @@ def _thumbnail(result):
 #
 
 
+def test_inspection_reads_through_the_adapter_of_the_kind(tmp_path):
+    """An adapter decides how its kind is read; the steps get what it read."""
+    from topobank.manager import kinds
+
+    adapter_class = type(kinds.get_adapter("topography-map"))
+    real_read = adapter_class.read
+    reads = []
+
+    def read(self, reader, params, **kwargs):
+        data = real_read(self, reader, params, **kwargs)
+        reads.append(data)
+        return data
+
+    writer = LocalWriter(str(tmp_path))
+    with mock.patch.object(adapter_class, "read", read):
+        with open(os.path.join(FIXTURE_DATA_DIR, "10x10.txt"), "rb") as source:
+            result = processing.inspect_datafile(source, _parameters(), writer)
+
+    assert len(reads) == 1
+    assert result.complete
+
+
 def test_inspection_needs_no_database(tmp_path):
     """No `django_db` mark: any query would fail the test."""
     writer = LocalWriter(str(tmp_path))
@@ -731,6 +753,35 @@ def test_a_result_delivered_twice_is_recorded_once(broker, backend):
     assert again.squeezed_datafile_id == applied.squeezed_datafile_id
     assert again.task_end_time == applied.task_end_time
     assert all(default_storage.exists(key) for key in result.written_keys())
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_result_repeating_part_of_the_applied_one_is_refused(broker):
+    """Recorded as new, it would adopt a file the current folder holds, which
+    retiring that folder would delete."""
+    topo = Topography1DFactory()
+    result, writer = _inspect(Topography.objects.get(pk=topo.pk))
+    assert Topography.objects.get(pk=topo.pk).apply_inspection(
+        result, prefix=writer.prefix
+    )
+    applied = Topography.objects.get(pk=topo.pk)
+
+    # The thumbnail written again under another key, the rest as applied
+    key = default_storage.save(
+        f"{writer.prefix}/retried/thumbnail.jpeg", ContentFile(b"retried")
+    )
+    _thumbnail(result)["key"] = key
+    with pytest.raises(ValueError, match="repeats only some"):
+        Topography.objects.get(pk=topo.pk).apply_inspection(
+            result, prefix=writer.prefix
+        )
+
+    stored = Topography.objects.get(pk=topo.pk)
+    assert stored.derived_id == applied.derived_id
+    assert stored.thumbnail_id == applied.thumbnail_id
+    assert all(
+        default_storage.exists(m.file.name) for m in stored.derived.files.all()
+    )
 
 
 @pytest.mark.django_db(transaction=True)

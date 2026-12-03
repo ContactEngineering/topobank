@@ -1036,7 +1036,9 @@ def _inspect(source, params, writer, timer, label, result):
     with timer("metadata is complete"):
         _log.info(f"Metadata of {label} is complete. Generating images.")
         with timer("_read"):
-            st_topo = read_topography(reader, current)
+            # Through the adapter of the measurement's kind, which may read
+            # its kind in its own way
+            st_topo = adapter.read(reader, current)
 
         # How much of the original data file is undefined. Both values
         # describe the *measured* data, which is why they are taken from

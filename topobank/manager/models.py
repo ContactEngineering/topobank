@@ -2507,12 +2507,21 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         }
         old_id = ids["derived"]
         files = result.written_files()
-        if old_id is not None and files and self._references(old_id, files):
+        held = self._held_keys(old_id, files) if old_id is not None else set()
+        if held and held == {item["key"] for item in files}:
             # This result was applied before (a redelivery): keep its files,
             # whose objects a replacement would delete
             for field, pk in ids.items():
                 setattr(self, f"{field}_id", pk)
             return []
+        if held:
+            # Part of it was applied before: recorded as new, it would adopt
+            # files the current folder holds, and retiring that folder would
+            # delete them
+            raise ValueError(
+                "An inspection result repeats only some of the derived files of "
+                "the one applied before."
+            )
 
         now = timezone.now()
         new = ManifestSet.objects.create(permissions=self.permissions)
@@ -2606,10 +2615,15 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 return step
         return BUILTIN_STEPS.get(name)
 
-    def _references(self, folder_id, files):
-        """Whether the derived folder `folder_id` holds the written `files`."""
+    def _held_keys(self, folder_id, files):
+        """The storage keys of the written `files` that the derived folder
+        `folder_id` holds already."""
         keys = {item["key"] for item in files}
-        return Manifest.objects.filter(folder_id=folder_id, file__in=keys).exists()
+        return set(
+            Manifest.objects.filter(folder_id=folder_id, file__in=keys).values_list(
+                "file", flat=True
+            )
+        )
 
     def _record_steps(self, result):
         """Record which version of each processing step the derived files are of
