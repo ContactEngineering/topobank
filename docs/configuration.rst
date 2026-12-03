@@ -169,9 +169,9 @@ Task processing
         lost only once it is this old (past it no worker holds the run, and a processing backend
         has had as long to end it); without a hard time limit the custodian relies on the workers
         alone, and a lost Celery run's files are kept until it is past the hard time limit
-        (indefinitely without one), as it may still record its result. A task message expires
-        this long after its dispatch, so a row still pending then has no message to wait for:
-        it reads as failed and may be dispatched again.
+        (indefinitely without one), as it may still record its result. A row still pending this
+        long after its dispatch reads as failed and may be dispatched again; its message, if it
+        is delivered later, does not run and fails the row.
 
 
 Workflows

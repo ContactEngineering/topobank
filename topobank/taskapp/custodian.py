@@ -61,20 +61,21 @@ refused once the run has been failed (``TaskStateModel.complete_task``). A
 Celery run may still record its result after it has been given up, as the
 workers can be wrong about it, so its files go only once it is older than the
 hard time limit, past which no worker runs it: at once if it already is, else
-on a later pass (``clean_up_lost_runs``). Without a hard time limit nothing
-bounds a Celery run, and its files are kept.
+on a later pass (``clean_up_lost_runs``), which finds the run in ``LostRun``
+even if the row has been dispatched again meanwhile. Without a hard time limit
+nothing bounds a Celery run, and its files are kept.
 """
 
 import logging
 from datetime import timedelta
 
 from django.apps import apps
+from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
-from django.db.models import F
 from django.utils import timezone
 
 from .celeryapp import app
-from .models import TaskStateModel
+from .models import LostRun, TaskStateModel
 from .utils import reclaim_after, task_dispatch
 
 _log = logging.getLogger(__name__)
@@ -86,11 +87,6 @@ DEFAULT_MIN_AGE = timedelta(minutes=15)
 #: this (cache eviction, Redis restart) costs one extra pass, nothing more.
 SUSPECT_CACHE_KEY = "taskapp-custodian-lost-task-candidates"
 SUSPECT_CACHE_SECONDS = 3600
-
-#: How long past the hard time limit `clean_up_lost_runs` still looks for the
-#: files of a Celery run that was failed as lost before the limit. The pass
-#: runs every few minutes, so a missed pass is caught up well within it.
-LOST_RUN_CLEANUP_WINDOW = timedelta(days=1)
 
 #: Seconds to wait for workers to answer the broadcast. Generous on purpose:
 #: a false "nobody knows this task" is what we are trying hard to avoid, and
@@ -241,13 +237,17 @@ def _may_still_record(obj, now):
     return obj.task_start_time >= now - timedelta(seconds=limit)
 
 
-def _clean_up(obj):
+def _clean_up(obj, task_id=None):
+    """Clean up after the lost run `task_id` of `obj`. Returns whether that
+    went through."""
     try:
-        obj.task_lost()
+        obj.task_lost(task_id=task_id)
     except Exception:  # cleanup; the run is failed either way
         _log.exception(
             "Custodian: cleaning up after lost %s %s failed.", type(obj).__name__, obj.pk
         )
+        return False
+    return True
 
 
 def mark_lost(obj, error=LOST_TASK_ERROR):
@@ -285,6 +285,13 @@ def mark_lost(obj, error=LOST_TASK_ERROR):
             obj.pk,
             obj.task_id,
         )
+        if obj.task_start_time is not None:
+            LostRun.objects.get_or_create(
+                content_type=ContentType.objects.get_for_model(type(obj)),
+                object_id=obj.pk,
+                task_id=obj.task_id,
+                defaults={"started_at": obj.task_start_time},
+            )
     else:
         _clean_up(obj)
     return True
@@ -293,29 +300,29 @@ def mark_lost(obj, error=LOST_TASK_ERROR):
 def clean_up_lost_runs(now=None):
     """Clean up after the Celery runs failed as lost before the hard time
     limit, now that they are past it and can no longer record (see module
-    docstring). Looks back `LOST_RUN_CLEANUP_WINDOW` past the limit; a run
-    that recorded its result after all is no longer failed and is left alone.
-    Returns how many rows were cleaned up."""
+    docstring). The runs are remembered in `LostRun`, so a row dispatched again
+    in the meantime does not hide its lost run. A run that recorded its result
+    after all keeps what it recorded (`task_lost` deletes only files nothing
+    references). Returns how many runs were cleaned up."""
     limit = reclaim_after(task_dispatch)
     if limit is None:
         return 0
     now = now or timezone.now()
-    limit = timedelta(seconds=limit)
     cleaned = 0
-    for model in task_state_models():
-        if _has_backend(model):
-            continue  # cleaned up when failed
-        queryset = model.all_objects.filter(
-            task_state=model.FAILURE,
-            task_error=LOST_TASK_ERROR,
-            task_start_time__lt=now - limit,
-            task_start_time__gte=now - limit - LOST_RUN_CLEANUP_WINDOW,
-            # Failed before the limit, so its files were kept
-            task_end_time__lt=F("task_start_time") + limit,
-        ).exclude(task_id=None)
-        for obj in queryset.iterator():
-            _clean_up(obj)
-            cleaned += 1
+    due = LostRun.objects.filter(
+        started_at__lt=now - timedelta(seconds=limit)
+    ).select_related("content_type")
+    for record in due.iterator():
+        model = record.content_type.model_class()
+        obj = (
+            None
+            if model is None
+            else model.all_objects.filter(pk=record.object_id).first()
+        )
+        # A deleted row took its files along
+        if obj is None or _clean_up(obj, task_id=record.task_id):
+            record.delete()
+            cleaned += obj is not None
     return cleaned
 
 

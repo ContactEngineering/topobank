@@ -849,22 +849,14 @@ def test_a_run_superseded_after_it_started_is_not_handed_to_the_backend(
 
 
 @pytest.mark.django_db(transaction=True)
-def test_a_queued_message_expires_when_its_claim_may_be_taken_over(settings):
-    """A hard time limit bounds a run, not its wait in the queue: the message
-    expires at the moment `claim_pending` would let a new dispatch take the row
-    over, so the two never both run."""
+def test_a_message_carries_no_expiry(settings):
+    """A crashed run's message is redelivered after the run's hard time limit;
+    an expiry at the same distance from its dispatch would revoke it before
+    `task_dispatch` could take the run over. A message that waited too long in
+    the queue is refused by the worker instead (see `claim_started`)."""
     settings.TOPOBANK_PROCESSING_BACKEND = None
     settings.TOPOBANK_TASK_RECLAIM_AFTER = 600
     topo = Topography1DFactory()
-    with mock.patch.object(task_dispatch, "apply_async") as apply_async:
-        assert run_task(Topography.objects.get(pk=topo.pk), force=True)
-
-    stored = Topography.objects.get(pk=topo.pk)
-    assert apply_async.call_args.kwargs["expires"] == (
-        stored.task_submission_time + datetime.timedelta(seconds=600)
-    )
-
-    settings.TOPOBANK_TASK_RECLAIM_AFTER = None
     with mock.patch.object(task_dispatch, "apply_async") as apply_async:
         assert run_task(Topography.objects.get(pk=topo.pk), force=True)
     assert "expires" not in apply_async.call_args.kwargs
@@ -1170,6 +1162,32 @@ def test_a_lost_celery_run_keeps_its_files_until_past_the_hard_time_limit(
     later = stored.task_start_time + datetime.timedelta(seconds=3601)
     assert custodian.clean_up_lost_runs(now=later) == 1
     assert _run_folder(topo, task_id) == []
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_recompute_does_not_orphan_the_files_of_a_lost_celery_run(
+    broker, settings
+):
+    """The user recomputes before the deferred cleanup: the row gets a new task
+    id, but the lost run's files are still cleaned up once it is past the
+    limit."""
+    settings.TOPOBANK_PROCESSING_BACKEND = None
+    settings.TOPOBANK_TASK_RECLAIM_AFTER = 3600
+    topo = Topography1DFactory()
+    task_id = _killed_celery_run(topo)
+    with mock.patch.object(custodian, "live_task_ids", return_value=set()):
+        custodian.reap_lost_tasks(min_age_minutes=0, require_confirmation=False)
+    started_at = Topography.objects.get(pk=topo.pk).task_start_time
+
+    assert run_task(Topography.objects.get(pk=topo.pk))
+    assert str(Topography.objects.get(pk=topo.pk).task_id) != str(task_id)
+    assert _run_folder(topo, task_id)
+
+    later = started_at + datetime.timedelta(seconds=3601)
+    assert custodian.clean_up_lost_runs(now=later) == 1
+    assert _run_folder(topo, task_id) == []
+    # Done once
+    assert custodian.clean_up_lost_runs(now=later) == 0
 
 
 @pytest.mark.django_db(transaction=True)

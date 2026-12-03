@@ -319,7 +319,7 @@ class Manifest(PermissionMixin, models.Model):
     def url(self):
         return self.file.url
 
-    def confirm_upload(self, *, raise_storage_errors=False) -> bool:
+    def confirm_upload(self, *, raise_storage_errors=False, processed_by=None) -> bool:
         """Record the uploaded file on this manifest, once it has arrived.
 
         A manifest created ahead of a direct-to-storage upload has no file until
@@ -334,6 +334,10 @@ class Manifest(PermissionMixin, models.Model):
         (unreachable, or refusing) leaves the upload unconfirmed, as a missing
         file does, unless `raise_storage_errors` is set: then the storage's
         error is raised, for a caller that must tell the two apart.
+
+        `processed_by` is the id of a measurement that confirms its own data file
+        while processing it; the confirmation does not start its processing a
+        second time (it is handed to `upload_confirmed`).
         """
         if self.file:
             return True
@@ -400,7 +404,9 @@ class Manifest(PermissionMixin, models.Model):
                     # commits with its confirmation, so no reader that confirms
                     # it, nor a process that dies after confirming, can leave it
                     # confirmed but never started
-                    upload_confirmed.send(sender=Manifest, manifest=self)
+                    upload_confirmed.send(
+                        sender=Manifest, manifest=self, processed_by=processed_by
+                    )
         except BaseException:
             self.file, self.size_bytes, self.confirmed_at = previous
             raise

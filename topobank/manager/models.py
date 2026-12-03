@@ -2067,8 +2067,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
 
         with timer("confirm_upload"):
             # First check if we have a datafile, confirming its upload if it has
-            # arrived
-            if not self.datafile.confirm_upload():
+            # arrived. This is its processing, so the confirmation must not
+            # start another one.
+            if not self.datafile.confirm_upload(processed_by=self.pk):
                 raise RuntimeError(
                     f"Topography {self.id} does not appear to have a data file. Cannot "
                     f"refresh cached data."
@@ -2458,7 +2459,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 return
             self._discard(keys, prefix, row)
 
-    def task_lost(self):
+    def task_lost(self, task_id=None):
         """Clean up the files of a run the custodian has failed as lost.
 
         The run left its files behind, and nothing else deletes them. The
@@ -2467,8 +2468,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         Celery run once it is past the task's hard time limit. Files the row
         references are kept (`discard_run`).
         """
-        if self.task_id is not None:
-            self.discard_run(self.task_id)
+        task_id = self.task_id if task_id is None else task_id
+        if task_id is not None:
+            self.discard_run(task_id)
 
     def _save_inspection(self, update_fields=None):
         """Save what an inspection found, without dispatching another.

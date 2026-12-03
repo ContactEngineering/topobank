@@ -769,6 +769,45 @@ def test_a_message_that_turns_up_after_its_claim_was_given_up_is_ignored(
 
 
 @pytest.mark.django_db(transaction=True)
+def test_a_message_delivered_after_its_claim_could_be_given_up_fails_the_row(
+    broker, settings
+):
+    """A message that waited in the queue past the window, with nobody having
+    claimed the row again: it does not run on a row that already reads as
+    failed, and records the failure."""
+    settings.TOPOBANK_TASK_RECLAIM_AFTER = 600
+    topo = _topography()
+    assert run_task(topo)
+    ((_, task_id),) = broker
+    _backdate_claim(topo, 601)
+
+    with mock.patch.object(
+        Topography, "refresh_cache", autospec=True
+    ) as refresh_cache:
+        assert _deliver(topo, task_id) is None
+    refresh_cache.assert_not_called()
+
+    stored = Topography.objects.get(pk=topo.pk)
+    assert stored.task_state == TaskStateModel.FAILURE
+    assert "waited in the queue" in stored.task_error
+    # ...and a new dispatch claims it
+    assert run_task(stored)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_message_delivered_within_the_window_runs(broker, settings):
+    settings.TOPOBANK_TASK_RECLAIM_AFTER = 600
+    topo = _topography()
+    assert run_task(topo)
+    ((_, task_id),) = broker
+    _backdate_claim(topo, 599)
+
+    with mock.patch.object(Topography, "refresh_cache", autospec=True):
+        assert _deliver(topo, task_id) is True
+    assert Topography.objects.get(pk=topo.pk).task_state == TaskStateModel.SUCCESS
+
+
+@pytest.mark.django_db(transaction=True)
 def test_without_a_hard_time_limit_a_claim_is_never_given_up(broker, settings):
     settings.TOPOBANK_TASK_RECLAIM_AFTER = None
     topo = _topography()

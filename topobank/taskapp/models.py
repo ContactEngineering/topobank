@@ -310,11 +310,11 @@ class TaskStateModel(models.Model):
             # once the claiming transaction commits (see `taskapp.utils`).
             # Celery reports an id it has never seen as pending, so a message
             # that was never sent (the process died before the on-commit hook
-            # ran) can only be told by the claim's age: a sent message expires
-            # at the task's hard time limit (`submit_on_commit`), and one that
-            # expired in the queue is revoked, which fails the row. A claim
-            # still pending past the limit has no message. `claim_pending`
-            # then lets the row be dispatched again.
+            # ran) can only be told by the claim's age. A message delivered
+            # past the task's hard time limit does not run (`claim_started`)
+            # and fails the row, so a claim still pending past the limit has
+            # no message that will run it. `claim_pending` then lets the row
+            # be dispatched again.
             from .utils import reclaim_after, task_dispatch
 
             limit = reclaim_after(task_dispatch)
@@ -716,13 +716,15 @@ class TaskStateModel(models.Model):
         """
         return None
 
-    def task_lost(self):
-        """Called once the custodian has failed this instance's run as lost, to
-        clean up after it. Does nothing by default.
+    def task_lost(self, task_id=None):
+        """Called once the custodian has failed this instance's run `task_id`
+        (by default the row's current one) as lost, to clean up after it. Does
+        nothing by default.
 
         It runs in the custodian after the row has been moved to ``FAILURE``,
         outside any transaction: an implementation may touch storage, but cannot
-        roll the row back.
+        roll the row back. A cleanup the custodian deferred (see `LostRun`)
+        passes the lost run's id, which the row may no longer carry.
         """
 
     def task_save_fields(self):
@@ -787,6 +789,39 @@ class TaskStateModel(models.Model):
                 # reaper that gave the run up for lost, say) changed it meanwhile
                 self.save(update_fields=list(fields))
         return True
+
+
+class LostRun(models.Model):
+    """A run the custodian failed as lost but could not clean up after yet.
+
+    A Celery run given up before its hard time limit may still record its
+    result, so its files are kept until it is past the limit (see
+    `taskapp.custodian`). The run is remembered here, not through its row: a
+    recompute gives the row a new task id meanwhile, after which nothing on the
+    row names the lost run any more.
+    """
+
+    content_type = models.ForeignKey(
+        "contenttypes.ContentType", on_delete=models.CASCADE
+    )
+    object_id = models.PositiveBigIntegerField()
+    task_id = models.UUIDField()
+    #: When the lost run started; it is cleaned up once older than the hard
+    #: time limit
+    started_at = models.DateTimeField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["content_type", "object_id", "task_id"],
+                name="taskapp_lostrun_unique_run",
+            )
+        ]
+        indexes = [models.Index(fields=["started_at"])]
+
+    def __str__(self):
+        return f"Lost run {self.task_id} of {self.content_type} {self.object_id}"
 
 
 class Dependency(models.Model):
