@@ -115,6 +115,28 @@ def test_reading_an_arrived_upload_confirms_it_and_starts_processing(broker):
 
 
 @pytest.mark.django_db(transaction=True)
+def test_processing_that_confirms_its_own_upload_does_not_start_another(broker):
+    """A processing outside a task (the `refresh_cache` command, say) confirms
+    the data file it is about to read; that confirmation must not queue a
+    second processing of the same measurement. Another measurement of the same
+    file is still started."""
+    topo = _unprocessed_measurement()
+    other = Topography1DFactory(surface=topo.surface)
+    Topography.objects.filter(pk=other.pk).update(
+        datafile=topo.datafile, task_state=TaskStateModel.NOTRUN, task_id=None
+    )
+    broker.clear()
+
+    Topography.objects.get(pk=topo.pk).refresh_cache()
+
+    assert Manifest.objects.get(pk=topo.datafile_id).confirmed_at is not None
+    assert Topography.objects.get(pk=topo.pk).task_id is None
+    stored_other = Topography.objects.get(pk=other.pk)
+    assert stored_other.task_state == TaskStateModel.PENDING
+    assert [task_id for _, task_id in broker] == [str(stored_other.task_id)]
+
+
+@pytest.mark.django_db(transaction=True)
 def test_a_confirmation_whose_dispatch_fails_is_rolled_back(broker):
     """Confirmation and dispatch commit together: a process that fails between
     them leaves the upload unconfirmed, for the next reader or sweep."""

@@ -235,6 +235,11 @@ def claim_started(model, obj_id, task_id, reclaim_after=None):
     the worker could not finish, whereas a younger run is alive and the message
     is a duplicate.
 
+    A claim still ``PENDING`` more than ``reclaim_after`` seconds after its
+    dispatch is not claimed: it reads as failed by then and may already have
+    been claimed again (see `claim_pending`), so its message must not run.
+    `task_dispatch` fails such a row (`fail_expired_claim`).
+
     The update is a single conditional statement, so of several deliveries of the
     same message exactly one claims the row. Returns the start time recorded for
     the run if this call claimed it, else None.
@@ -242,9 +247,13 @@ def claim_started(model, obj_id, task_id, reclaim_after=None):
     now = timezone.now()
     claimable = Q(task_state__in=(TaskStateModel.PENDING, TaskStateModel.NOTRUN))
     if reclaim_after is not None:
+        cutoff = now - timedelta(seconds=reclaim_after)
+        claimable &= ~Q(
+            task_state=TaskStateModel.PENDING, task_submission_time__lt=cutoff
+        )
         claimable |= Q(task_state=TaskStateModel.STARTED) & (
             Q(task_start_time__isnull=True)
-            | Q(task_start_time__lt=now - timedelta(seconds=reclaim_after))
+            | Q(task_start_time__lt=cutoff)
         )
     claimed = model.all_objects.filter(
         claimable, pk=obj_id, task_id=task_id
@@ -259,6 +268,36 @@ def claim_started(model, obj_id, task_id, reclaim_after=None):
 # TODO(SD-1154): remove once no pre-claim dispatcher is deployed
 CLAIM_RETRIES = 5
 CLAIM_RETRY_DELAY = 1.0
+
+
+def fail_expired_claim(model, obj_id, task_id, reclaim_after):
+    """Fail the row if it is still ``PENDING`` under ``task_id`` more than
+    ``reclaim_after`` seconds after its dispatch.
+
+    That is a message that waited in the queue past the time its claim may be
+    taken over. The row already reads as failed (see
+    `TaskStateModel.get_task_state`); this records it, unless a newer dispatch
+    has claimed the row meanwhile. Returns whether the row was failed.
+    """
+    if reclaim_after is None:
+        return False
+    now = timezone.now()
+    return (
+        model.all_objects.filter(
+            pk=obj_id,
+            task_id=task_id,
+            task_state=TaskStateModel.PENDING,
+            task_submission_time__lt=now - timedelta(seconds=reclaim_after),
+        ).update(
+            task_state=TaskStateModel.FAILURE,
+            task_end_time=now,
+            task_error=(
+                f"The task waited in the queue for more than {reclaim_after} "
+                "seconds and was not run."
+            ),
+        )
+        == 1
+    )
 
 
 def _claim_delivery(model, obj_id, task_id, reclaim_after):
@@ -290,8 +329,18 @@ def task_dispatch(celery_task, cls_id, obj_id, *args, **kwargs):
     ct = ContentType.objects.get_for_id(cls_id)
     model = ct.model_class()
     task_id = celery_task.request.id
-    started_at = _claim_delivery(model, obj_id, task_id, reclaim_after(celery_task))
+    limit = reclaim_after(celery_task)
+    started_at = _claim_delivery(model, obj_id, task_id, limit)
     if started_at is None:
+        if fail_expired_claim(model, obj_id, task_id, limit):
+            _log.warning(
+                "task_dispatch: task %s for %s id=%s waited in the queue past "
+                "the time its claim may be taken over; failed it.",
+                task_id,
+                model.__name__,
+                obj_id,
+            )
+            raise Ignore()
         # Duplicate delivery of a run that is already under way or finished, or a
         # message superseded by a newer dispatch of the same object, or the object
         # is gone. Either way another delivery owns the work. Ignored rather than
@@ -332,9 +381,9 @@ def claim_pending(
     the caller's transaction, so a rollback releases the claim.
 
     A claim still ``PENDING`` past the task's hard time limit is not in flight:
-    its message expires then (see ``submit_on_commit``), or was never sent
-    (see ``TaskStateModel.get_task_state``), so the row may be claimed again.
-    A queued message is never overtaken: it is in flight until it expires.
+    its message was never sent (see ``TaskStateModel.get_task_state``), or no
+    longer runs when it is delivered (see `claim_started`), so the row may be
+    claimed again.
 
     On success the instance carries the persisted pending state and the new task
     id is returned. Otherwise the instance's task state is reloaded from the
@@ -400,18 +449,6 @@ def submit_on_commit(
     content_type_id = ContentType.objects.get_for_model(model_instance).id
     obj_id = model_instance.pk
     model = type(model_instance)
-
-    # The message expires once the claim may be taken over (see
-    # `claim_pending`): a message still queued then is revoked by the worker
-    # that receives it, which fails the row (`celeryapp`'s revoke handler),
-    # rather than running alongside the dispatch that has taken the row over.
-    # A hard time limit bounds a run, not its wait in the queue, so without
-    # this a long queue would let `claim_pending` reclaim work still queued.
-    limit = reclaim_after(task_dispatch)
-    if limit is not None and model_instance.task_submission_time is not None:
-        celery_kwargs["expires"] = model_instance.task_submission_time + timedelta(
-            seconds=limit
-        )
 
     def submit_task_to_celery():
         try:

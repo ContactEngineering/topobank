@@ -30,22 +30,23 @@ from .models import Topography
 _log = logging.getLogger(__name__)
 
 
-def dispatch_processing(manifest: Manifest) -> List[Topography]:
+def dispatch_processing(manifest: Manifest, exclude=()) -> List[Topography]:
     """Start processing the measurements whose data file is `manifest`.
 
     Only measurements that were never processed are dispatched; a measurement
     whose processing is queued, under way or done is left alone, and so is one
     whose processing failed, even for want of the file (an edit of a
     significant field before the upload arrived dispatches a run that fails
-    that way; the user's next edit or recompute reprocesses it). Returns the
-    measurements dispatched, each carrying the task id of its dispatch.
+    that way; the user's next edit or recompute reprocesses it). Measurements
+    whose ids are in `exclude` are left alone too. Returns the measurements
+    dispatched, each carrying the task id of its dispatch.
     """
     if manifest.kind != "raw" or not manifest.file:
         return []
     dispatched = []
     for topography in Topography.objects.filter(
         datafile=manifest, task_state=TaskStateModel.NOTRUN
-    ):
+    ).exclude(pk__in=exclude):
         if run_task(topography, from_states=(TaskStateModel.NOTRUN,)):
             dispatched.append(topography)
             _log.info(

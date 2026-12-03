@@ -119,10 +119,15 @@ def post_delete_zip_container(sender, instance, **kwargs):
 
 
 @receiver(upload_confirmed, sender=Manifest)
-def process_confirmed_upload(sender, manifest, **kwargs):
+def process_confirmed_upload(sender, manifest, processed_by=None, **kwargs):
     """Start processing the measurements of a data file whose upload was just
     confirmed, in the confirming transaction (see `uploads`). What was
-    dispatched is left on the instance, for `confirm_and_dispatch`."""
+    dispatched is left on the instance, for `confirm_and_dispatch`.
+
+    A measurement that confirmed the file while processing it
+    (`processed_by`) is not dispatched: that would process the file twice."""
     from .uploads import dispatch_processing
 
-    manifest.dispatched_on_confirmation = dispatch_processing(manifest)
+    manifest.dispatched_on_confirmation = dispatch_processing(
+        manifest, exclude=() if processed_by is None else (processed_by,)
+    )
