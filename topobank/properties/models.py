@@ -5,6 +5,7 @@ from django.db import models
 
 from ..authorization.mixins import PermissionMixin
 from ..manager.models import Surface
+from .categories import category_key
 
 _ureg = pint.UnitRegistry()
 
@@ -18,6 +19,20 @@ class Property(PermissionMixin, models.Model):
             models.Index(fields=['surface'], name='property_surface_idx'),
             # Composite index for property lookups by surface and name
             models.Index(fields=['surface', 'name'], name='property_lookup_idx'),
+        ]
+        constraints = [
+            # A categorical value has a category key and nothing else does.
+            # This catches a row written without save() (bulk_create, raw
+            # SQL), which would otherwise have no key.
+            models.CheckConstraint(
+                condition=(
+                    models.Q(value_categorical__isnull=True, category_key__isnull=True)
+                    | models.Q(
+                        value_categorical__isnull=False, category_key__isnull=False
+                    )
+                ),
+                name="property_category_key_iff_categorical",
+            ),
         ]
 
     #
@@ -36,6 +51,10 @@ class Property(PermissionMixin, models.Model):
     #
     name = models.TextField(default="prop")
     value_categorical = models.CharField(blank=True, null=True)
+    # The category of ``value_categorical`` (see ``categories.category_key``):
+    # values that differ only in case or in whitespace at the ends share it.
+    # Set by ``save()``; never assign it.
+    category_key = models.CharField(blank=True, null=True, editable=False)
     value_numerical = models.FloatField(blank=True, null=True)
     unit = models.TextField(null=True, blank=True)
 
@@ -113,6 +132,20 @@ class Property(PermissionMixin, models.Model):
 
     def save(self, *args, **kwargs):
         self.validate()
+        # The key follows the value on every save, also where update_fields
+        # names only the value. Writes that bypass save() (bulk_create,
+        # bulk_update, QuerySet.update) do not keep it in sync and must not
+        # touch value_categorical.
+        # str(): a number assigned to value_categorical directly is stored as
+        # its text by the CharField, and the key is that text's.
+        self.category_key = (
+            None
+            if self.value_categorical is None
+            else category_key(str(self.value_categorical))
+        )
+        update_fields = kwargs.get("update_fields")
+        if update_fields is not None and "value_categorical" in update_fields:
+            kwargs["update_fields"] = {*update_fields, "category_key"}
         created = self.pk is None
         if created:
             self.permissions = self.surface.permissions
