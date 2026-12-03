@@ -2,11 +2,11 @@ import logging
 from datetime import timedelta
 
 from django.conf import settings
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from ..taskapp.celeryapp import app
-from ..taskapp.utils import delete_tolerating_restrict
+from ..taskapp.utils import custodian_deadline, delete_tolerating_restrict
 from .models import WorkflowResult
 from .zip_model import ResultZipContainer
 
@@ -37,34 +37,33 @@ def periodic_cleanup():
     analysis_delay = getattr(
         settings, "TOPOBANK_ANALYSIS_DELETE_DELAY", settings.TOPOBANK_DELETE_DELAY
     )
-    # Resolve distinct PKs first: including the surfaces M2M in the filter
-    # introduces a join that can return a row more than once, and ``.delete()``
-    # cannot follow ``.distinct()``.
-    deprecated_pks = list(
-        WorkflowResult.objects.filter(
-            deprecation_time__lt=timezone.now() - analysis_delay,
-            name__isnull=True,
-            # Soft-deleted rows belong to the retention clause below; they stay
-            # restorable until their window closes.
-            deleted_at__isnull=True,
-        )
-        .filter(
-            Q(subject_topography__isnull=False)
-            | Q(subject_surface__isnull=False)
-            | Q(subject_tag__isnull=False)
-            | Q(surfaces__isnull=False)
-        )
-        .values_list("pk", flat=True)
-        .distinct()
+    # Shared by the two purges below; the bookkeeping steps after them always run.
+    deadline = custodian_deadline()
+    # The surfaces M2M goes through an EXISTS subquery rather than a join, so
+    # the queryset holds each row once and can be handed to the purge as it
+    # is (a snapshot of its pks would be repeated in every batch query).
+    linked_to_surface = Exists(
+        WorkflowResult.surfaces.through.objects.filter(workflowresult=OuterRef("pk"))
     )
-    if deprecated_pks:
+    deprecated = WorkflowResult.objects.filter(
+        Q(subject_topography__isnull=False)
+        | Q(subject_surface__isnull=False)
+        | Q(subject_tag__isnull=False)
+        | linked_to_surface,
+        deprecation_time__lt=timezone.now() - analysis_delay,
+        name__isnull=True,
+        # Soft-deleted rows belong to the retention clause below; they stay
+        # restorable until their window closes.
+        deleted_at__isnull=True,
+    )
+    count = deprecated.count()
+    if count:
         _log.info(
-            f"Custodian: Deleting {len(deprecated_pks)} workflow results because "
+            f"Custodian: Deleting {count} workflow results because "
             "they were marked as deprecated."
         )
         delete_tolerating_restrict(
-            WorkflowResult.objects.filter(pk__in=deprecated_pks),
-            "deprecated workflow results",
+            deprecated, "deprecated workflow results", deadline=deadline
         )
 
     # Delete all workflow results that were soft-deleted longer than the retention
@@ -83,7 +82,9 @@ def periodic_cleanup():
             count,
             settings.TOPOBANK_DELETE_DELAY,
         )
-        delete_tolerating_restrict(soft_deleted, "soft-deleted workflow results")
+        delete_tolerating_restrict(
+            soft_deleted, "soft-deleted workflow results", deadline=deadline
+        )
 
     # Delete all ZIP containers of workflow results (they are just temporary
     # download bundles and can be rebuilt at any time)
