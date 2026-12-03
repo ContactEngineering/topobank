@@ -136,10 +136,12 @@ class Property(PermissionMixin, models.Model):
         # names only the value. Writes that bypass save() (bulk_create,
         # bulk_update, QuerySet.update) do not keep it in sync and must not
         # touch value_categorical.
+        # str(): a number assigned to value_categorical directly is stored as
+        # its text by the CharField, and the key is that text's.
         self.category_key = (
             None
             if self.value_categorical is None
-            else category_key(self.value_categorical)
+            else category_key(str(self.value_categorical))
         )
         update_fields = kwargs.get("update_fields")
         if update_fields is not None and "value_categorical" in update_fields:

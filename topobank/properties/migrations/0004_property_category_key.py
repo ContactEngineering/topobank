@@ -12,19 +12,23 @@ def _category_key(value):
 
 
 def fill_category_keys(apps, schema_editor):
-    Property = apps.get_model("properties", "Property")
+    # Every query on the database being migrated, which need not be the
+    # default one.
+    properties = apps.get_model("properties", "Property").objects.using(
+        schema_editor.connection.alias
+    )
     batch = []
-    rows = Property.objects.filter(value_categorical__isnull=False).only(
+    rows = properties.filter(value_categorical__isnull=False).only(
         "pk", "value_categorical"
     )
     for prop in rows.iterator(chunk_size=BATCH_SIZE):
         prop.category_key = _category_key(prop.value_categorical)
         batch.append(prop)
         if len(batch) >= BATCH_SIZE:
-            Property.objects.bulk_update(batch, ["category_key"])
+            properties.bulk_update(batch, ["category_key"])
             batch = []
     if batch:
-        Property.objects.bulk_update(batch, ["category_key"])
+        properties.bulk_update(batch, ["category_key"])
 
 
 class Migration(migrations.Migration):

@@ -3,7 +3,7 @@ from django.core.management.base import BaseCommand, CommandError
 from topobank.properties.categories import category_key
 from topobank.properties.models import Property
 
-BATCH_SIZE = 2000
+CHUNK_SIZE = 2000
 
 
 class Command(BaseCommand):
@@ -23,15 +23,11 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         check = options["check"]
-        stale = 0
-        batch = []
+        stale = repaired = 0
         rows = Property.objects.only("pk", "value_categorical", "category_key")
-        for prop in rows.iterator(chunk_size=BATCH_SIZE):
-            key = (
-                None
-                if prop.value_categorical is None
-                else category_key(prop.value_categorical)
-            )
+        for prop in rows.iterator(chunk_size=CHUNK_SIZE):
+            value = prop.value_categorical
+            key = None if value is None else category_key(value)
             if prop.category_key == key:
                 continue
             stale += 1
@@ -41,18 +37,26 @@ class Command(BaseCommand):
                     f"should be {key!r}"
                 )
                 continue
-            prop.category_key = key
-            batch.append(prop)
-            if len(batch) >= BATCH_SIZE:
-                Property.objects.bulk_update(batch, ["category_key"])
-                batch = []
-        if batch:
-            Property.objects.bulk_update(batch, ["category_key"])
+            # Only where the value is still the one the key was computed
+            # from: a save() in between has already written the right key for
+            # its new value, and must not be overwritten with this one.
+            unchanged = (
+                Property.objects.filter(pk=prop.pk, value_categorical__isnull=True)
+                if value is None
+                else Property.objects.filter(pk=prop.pk, value_categorical=value)
+            )
+            repaired += unchanged.update(category_key=key)
 
-        if check and stale:
-            raise CommandError(f"{stale} stale category key(s).")
-        self.stdout.write(
-            "No stale category keys."
-            if not stale
-            else f"Repaired {stale} stale category key(s)."
-        )
+        if check:
+            if stale:
+                raise CommandError(f"{stale} stale category key(s).")
+            self.stdout.write("No stale category keys.")
+        elif not stale:
+            self.stdout.write("No stale category keys.")
+        else:
+            self.stdout.write(f"Repaired {repaired} stale category key(s).")
+            if repaired < stale:
+                self.stdout.write(
+                    f"{stale - repaired} changed while this ran and were left "
+                    "to the save that changed them."
+                )
