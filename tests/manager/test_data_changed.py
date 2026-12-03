@@ -181,3 +181,105 @@ def test_only_another_version_of_the_squeezed_step_changes_the_data(
         _fresh(topo).refresh_cache()
 
     assert announced == ([topo.pk] if is_announced else [])
+
+
+#
+# A change that could not be announced, or whose file could not be written, is
+# announced later
+#
+
+
+def _refuse(sender, instance, **kwargs):
+    raise RuntimeError("analyses cannot be invalidated")
+
+
+@pytest.mark.django_db(transaction=True)
+def test_an_inspection_whose_change_cannot_be_announced_is_not_recorded():
+    """Recording and announcing are one transaction: a receiver that fails
+    leaves the change to be announced by the next inspection."""
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    Topography.objects.filter(pk=topo.pk).update(data_changed=True)
+    old = _fresh(topo)
+
+    post_refresh_cache.connect(_refuse, sender=Topography)
+    try:
+        with pytest.raises(RuntimeError, match="cannot be invalidated"):
+            _fresh(topo).refresh_cache()
+    finally:
+        post_refresh_cache.disconnect(_refuse, sender=Topography)
+
+    stored = _fresh(topo)
+    assert stored.data_changed
+    assert (stored.derived_id, stored.squeezed_datafile_id) == (
+        old.derived_id,
+        old.squeezed_datafile_id,
+    )
+    assert stored.squeezed_datafile.file.storage.exists(
+        stored.squeezed_datafile.file.name
+    )
+
+    with _announcements() as announced:
+        _fresh(topo).refresh_cache()
+    assert announced == [topo.pk]
+    assert not _fresh(topo).data_changed
+
+
+@pytest.mark.django_db(transaction=True)
+def test_what_a_run_found_but_could_not_announce_is_announced_by_the_next():
+    """Within a run, what the inspection found is recorded although the run
+    fails: the next inspection finds nothing else, and announces all the same."""
+    from topobank.taskapp.utils import run_task, task_dispatch
+
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    # The file is read differently than when it was inspected before
+    Topography.objects.filter(pk=topo.pk).update(resolution_x=topo.resolution_x + 1)
+    messages = []
+
+    def apply_async(args=None, kwargs=None, task_id=None, **options):
+        messages.append((list(args), task_id))
+
+    with mock.patch.object(task_dispatch, "apply_async", side_effect=apply_async):
+        assert run_task(_fresh(topo), force=True)
+    (args, task_id), = messages
+
+    post_refresh_cache.connect(_refuse, sender=Topography)
+    try:
+        task_dispatch.apply(args=args, task_id=task_id)
+    finally:
+        post_refresh_cache.disconnect(_refuse, sender=Topography)
+
+    stored = _fresh(topo)
+    assert stored.task_state == Topography.FAILURE
+    assert stored.resolution_x == topo.resolution_x
+    assert stored.data_changed
+
+    with _announcements() as announced:
+        _fresh(topo).refresh_cache()
+    assert announced == [topo.pk]
+
+
+@pytest.mark.django_db
+def test_another_version_of_the_squeezed_step_that_failed_is_announced_with_its_file():
+    """The failed step's record replaces the one of the version before, so the
+    run that writes the file would find nothing to compare with."""
+    from topobank.manager import steps
+
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    topo.processing_steps.filter(name="squeezed").update(version="0")
+
+    def fail(*args, **kwargs):
+        raise OSError("storage unavailable")
+
+    with _announcements() as announced:
+        with mock.patch.object(steps.BUILTIN_STEPS["squeezed"], "write", fail):
+            _fresh(topo).refresh_cache()
+        assert announced == []
+        record = topo.processing_steps.get(name="squeezed")
+        assert (record.version, record.succeeded) == ("1", False)
+        assert _fresh(topo).data_changed
+
+        _fresh(topo).refresh_cache()
+
+    assert announced == [topo.pk]
+    assert topo.processing_steps.get(name="squeezed").succeeded
+    assert not _fresh(topo).data_changed

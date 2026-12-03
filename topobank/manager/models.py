@@ -1272,6 +1272,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     # the measurement, so that it is to be announced (`post_refresh_cache`)
     _inspection_changed_data = True
 
+    # Whether an announcement of this instance failed: what the inspection
+    # found is recorded as that of a failed one, which then keeps the note that
+    # the change is yet to be announced (see `refresh_cache`)
+    _announcement_owed = False
+
     #
     # Methods
     #
@@ -2131,21 +2136,41 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                     label=self.id,
                     result=result,
                 )
-            saved = self.apply_inspection(result, prefix=writer.prefix)
+            # The result and the signal that announces the change are one
+            # transaction, as in `apply_backend_result`: a receiver that fails
+            # (the analyses of the measurement not invalidated) rolls the
+            # recording back, and with it the note that the change is yet to
+            # be announced (`data_changed`)
+            derived = {
+                f"{name}_id": getattr(self, f"{name}_id")
+                for name in self._DERIVED_FIELDS
+            }
+            try:
+                with transaction.atomic():
+                    saved = self.apply_inspection(result, prefix=writer.prefix)
+                    if saved and self._inspection_changed_data:
+                        self._announcement_owed = True
+                        _log.debug(
+                            f"Sending `post_refresh_cache` signal from {self}..."
+                        )
+                        post_refresh_cache.send(sender=Topography, instance=self)
+                        self._announcement_owed = False
+            except BaseException:
+                # Back to the derived files the database still has
+                for attname, pk in derived.items():
+                    setattr(self, attname, pk)
+                raise
         except Exception:
-            # Whether the inspection or recording it failed, the files it wrote
-            # are referenced by nothing and must go. What it found is still
-            # recorded, without them.
+            # Whether the inspection, recording it or announcing it failed, the
+            # files it wrote are referenced by nothing and must go. What it
+            # found is still recorded, without them.
             writer.delete()
             self._record_failed_inspection_safely(
                 InspectionResult(fields=result.fields), writer.prefix
             )
             raise
-
-        if saved and self._inspection_changed_data:
-            # Send signal
-            _log.debug(f"Sending `post_refresh_cache` signal from {self}...")
-            post_refresh_cache.send(sender=Topography, instance=self)
+        finally:
+            self._announcement_owed = False
 
     def _record_failed_inspection_safely(self, result, prefix):
         """`record_failed_inspection`, without masking the inspection's error.
@@ -2250,19 +2275,24 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             raise
 
     def _squeezed_replaced(self, result):
-        """Whether `result` holds a squeezed datafile of another version of its
-        step than the one recorded: `read` serves the data from that file, and a
-        new version of the step may write other values."""
+        """Whether `result` is of another version of the squeezed step than the
+        one recorded, and whether it holds the squeezed datafile.
+
+        `read` serves the data from that file, and a new version of the step may
+        write other values: the data changes once the file of the new version
+        is there. A step that failed with the new version wrote no file, and its
+        record replaces the one of the version before (`_record_steps`), so
+        that the change must be noted for the run that writes the file.
+        """
         entry = result.derived.get(SqueezedStep.name)
-        if not entry or "files" not in entry or self.pk is None:
-            # No squeezed datafile now: the data is read from the data file
-            return False
+        if not entry or self.pk is None:
+            return False, False
         recorded = (
             self.processing_steps.filter(name=SqueezedStep.name)
             .values_list("version", flat=True)
             .first()
         )
-        return recorded is not None and recorded != entry["version"]
+        return recorded is not None and recorded != entry["version"], "files" in entry
 
     def _record_inspection(
         self, result, prefix, changed, retired_to=None, altered=False, failed=False
@@ -2276,7 +2306,8 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         before (`altered`), or if the squeezed datafile is of another version
         of its step. Announcing clears `data_changed`. A `failed` inspection
         announces nothing; if what it found is something else than before, the
-        announcement is left to the next one that succeeds.
+        announcement is left to the next one that succeeds. So it is if another
+        version of the squeezed step failed to write its file.
         """
         if self.pk is None:
             # A measurement inspected before it was ever saved: nothing can have
@@ -2333,12 +2364,13 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 )
             if failed:
                 announce = False
-                pending = row["data_changed"] or altered
+                pending = row["data_changed"] or altered or self._announcement_owed
             else:
-                announce = (
-                    row["data_changed"] or altered or self._squeezed_replaced(result)
-                )
-                pending = False
+                replaced, written = self._squeezed_replaced(result)
+                announce = row["data_changed"] or altered or (replaced and written)
+                # Another version of the squeezed step that failed: the change
+                # comes with the file, which a later run writes
+                pending = replaced and not written
             self.data_changed = pending
             if pending != row["data_changed"]:
                 fields.append("data_changed")
