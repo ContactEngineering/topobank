@@ -2275,24 +2275,30 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             raise
 
     def _squeezed_replaced(self, result):
-        """Whether `result` is of another version of the squeezed step than the
-        one recorded, and whether it holds the squeezed datafile.
+        """What `result` means for the squeezed datafile, as three flags:
+        whether it is of another version of the squeezed step than the one
+        recorded, whether it holds the file, and whether the step is recorded
+        as having failed before.
 
         `read` serves the data from that file, and a new version of the step may
         write other values: the data changes once the file of the new version
         is there. A step that failed with the new version wrote no file, and its
         record replaces the one of the version before (`_record_steps`), so
-        that the change must be noted for the run that writes the file.
+        that the change must be noted for the run that writes the file, however
+        often the step fails before.
         """
         entry = result.derived.get(SqueezedStep.name)
         if not entry or self.pk is None:
-            return False, False
+            return False, False, False
         recorded = (
             self.processing_steps.filter(name=SqueezedStep.name)
-            .values_list("version", flat=True)
+            .values_list("version", "succeeded")
             .first()
         )
-        return recorded is not None and recorded != entry["version"], "files" in entry
+        if recorded is None:
+            return False, "files" in entry, False
+        version, succeeded = recorded
+        return version != entry["version"], "files" in entry, not succeeded
 
     def _record_inspection(
         self, result, prefix, changed, retired_to=None, altered=False, failed=False
@@ -2366,11 +2372,17 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 announce = False
                 pending = row["data_changed"] or altered or self._announcement_owed
             else:
-                replaced, written = self._squeezed_replaced(result)
+                replaced, written, failed_before = self._squeezed_replaced(result)
                 announce = row["data_changed"] or altered or (replaced and written)
                 # Another version of the squeezed step that failed: the change
-                # comes with the file, which a later run writes
-                pending = replaced and not written
+                # comes with the file, which a later run writes. A step that
+                # fails again leaves a change noted before for that run: the
+                # version it failed with first is no longer recorded, so a note
+                # that waits for the file cannot be told from any other, and
+                # all are kept (and announced again with the file).
+                pending = not written and (
+                    replaced or (failed_before and row["data_changed"])
+                )
             self.data_changed = pending
             if pending != row["data_changed"]:
                 fields.append("data_changed")

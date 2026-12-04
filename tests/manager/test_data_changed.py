@@ -283,3 +283,61 @@ def test_another_version_of_the_squeezed_step_that_failed_is_announced_with_its_
     assert announced == [topo.pk]
     assert topo.processing_steps.get(name="squeezed").succeeded
     assert not _fresh(topo).data_changed
+
+
+@pytest.mark.django_db
+def test_a_squeezed_step_that_fails_again_leaves_the_change_for_its_file(analysis_of):
+    """Failure, failure, success: analyses made in between are outdated by the
+    run that writes the file of the new version."""
+    from topobank.manager import steps
+
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    topo.processing_steps.filter(name="squeezed").update(version="0")
+
+    def fail(*args, **kwargs):
+        raise OSError("storage unavailable")
+
+    with mock.patch.object(steps.BUILTIN_STEPS["squeezed"], "write", fail):
+        _fresh(topo).refresh_cache()
+        assert _fresh(topo).data_changed
+        _fresh(topo).refresh_cache()
+        assert _fresh(topo).data_changed
+    analysis = analysis_of(topo)
+
+    with _announcements() as announced:
+        _fresh(topo).refresh_cache()
+
+    assert announced == [topo.pk]
+    assert not _fresh(topo).data_changed
+    assert WorkflowResult.objects.get(pk=analysis.pk).deprecation_time is not None
+
+
+@pytest.mark.django_db
+def test_while_the_squeezed_step_keeps_failing_a_noted_change_stays_noted():
+    """A change noted while the step is failing cannot be told from one that
+    waits for the step's file, so it is announced at once and stays noted until
+    the file is written. The measurement's analyses are outdated once more
+    than needed, rather than once too few."""
+    from topobank.manager import steps
+
+    topo = Topography2DFactory(size_x=1, size_y=1)
+
+    def fail(*args, **kwargs):
+        raise OSError("storage unavailable")
+
+    with _announcements() as announced:
+        with mock.patch.object(steps.BUILTIN_STEPS["squeezed"], "write", fail):
+            _fresh(topo).refresh_cache()
+            assert announced == []
+            # A user changes what the data is computed from
+            Topography.objects.filter(pk=topo.pk).update(data_changed=True)
+            _fresh(topo).refresh_cache()
+            assert announced == [topo.pk]
+            assert _fresh(topo).data_changed
+
+        _fresh(topo).refresh_cache()
+        assert announced == [topo.pk, topo.pk]
+        assert not _fresh(topo).data_changed
+
+        _fresh(topo).refresh_cache()
+    assert announced == [topo.pk, topo.pk]
