@@ -52,10 +52,10 @@ TOPOBANK_VISUALIZATION_DETREND_MODE = None
 TOPOBANK_THUMBNAIL_FORMAT = "jpeg"
 
 #: Storage prefix under which the processing of a measurement writes its derived
-#: files (squeezed datafile, thumbnail, deep zoom images), one folder per
-#: measurement and run.
-#: The manifests created for them reference the files where they were written.
-TOPOBANK_PROCESSING_STORAGE_PREFIX = "data-lake/processing"
+#: files, one folder per measurement and run. This is where they stay: the
+#: manifests created for them reference the files where they were written, so
+#: that changing the prefix affects only the files written from then on.
+TOPOBANK_PROCESSING_STORAGE_PREFIX = "derived"
 
 #: Dotted path of a callable ``backend(topography, task_id)`` that runs the
 #: claimed processing of a measurement instead of the Celery task, or ``None``
@@ -64,8 +64,8 @@ TOPOBANK_PROCESSING_STORAGE_PREFIX = "data-lake/processing"
 #: measurement as it is then; it only hands the run off (an asynchronous
 #: invocation, say) and returns, and an exception it raises fails the run. The
 #: backend takes what it needs at that point
-#: (``Topography.inspection_parameters``), inspects the data file with
-#: ``topobank_file_processing.inspection.inspect_datafile``, writing the derived files
+#: (``Topography.processing_request``), processes the data file with
+#: ``topobank_file_processing.handler.run``, writing the derived files
 #: in a folder of its own for each attempt within
 #: ``Topography.processing_folder(task_id)``, so that a retried attempt cannot
 #: touch the files of one that was recorded, and ends the run with
@@ -81,10 +81,13 @@ TOPOBANK_PROCESSING_STORAGE_PREFIX = "data-lake/processing"
 TOPOBANK_PROCESSING_BACKEND = None
 
 # The processing steps that derive files from each measurement's data file
-# (`topobank_file_processing.steps`), by the name of a built-in step ("squeezed",
-# "thumbnail", "deepzoom") or the import path of a step. "squeezed" always runs.
+# (`topobank_file_processing.steps`), by the name of a shipped step ("squeezed",
+# "thumbnail", "pyramid") or the import path of a step. "squeezed" always runs,
+# and is all that runs by default: which images a measurement needs is for the
+# deployment's frontend to say. JPEG deep zoom images are a step of the deployment
+# that shows them.
 # The files go into the measurement's `derived` folder.
-TOPOBANK_PROCESSING_STEPS = ["squeezed", "thumbnail", "deepzoom"]
+TOPOBANK_PROCESSING_STEPS = ["squeezed"]
 
 # Options handed to the processing steps, by step name. Part of the version a
 # step's files are recorded with, so changing them makes measurements out of

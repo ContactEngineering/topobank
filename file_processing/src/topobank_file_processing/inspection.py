@@ -2,13 +2,13 @@
 
 `inspect_datafile` is the compute half of processing a measurement: it reads the
 raw file with the measurement's parameters, runs the deployment's processing
-steps (`steps`: squeezed NetCDF file, thumbnail, deep zoom images, and whatever
-else is configured), which write the derived files through a writer, and returns
+steps (`steps`: squeezed NetCDF file, and whatever else is configured: thumbnail,
+height pyramid, a deployment's own), which write the derived files through a writer, and returns
 what it found as an `InspectionResult`. It touches no database and no Django
-model, so it can run wherever the file and the writer are reachable: in the
-Celery worker, as `Topography.refresh_cache` does, or in a separate process that
-hands its result back. `Topography.apply_inspection` is the other half, which
-records a result.
+model, so it can run wherever the file and the writer are reachable.
+`handler.run` wraps it for a runtime: it fetches the file from a storage, hands
+in a writer into the run's folder, and reports. topobank's
+`Topography.apply_inspection` is the other half, which records a result.
 """
 
 import contextlib
@@ -18,6 +18,7 @@ import posixpath
 from typing import Any, Dict, List, Optional, Protocol
 
 from .exceptions import IncompleteMetadataError
+from .files import RUN_FILENAMES
 from .kinds import UnsupportedChannelError, adapter_of_data, get_adapter, infer_kind
 from .metadata import bandwidth_fields, detrend_parameters, undefined_data_fraction
 from .readers import get_topography_reader
@@ -72,6 +73,10 @@ def run_step(step, data, adapter, params, writer):
         filename = posixpath.normpath(str(filename).replace("\\", "/"))
         if filename.startswith(("/", "../")) or filename in (".", ".."):
             raise ValueError(f"Step '{step.name}' wrote a file outside its folder.")
+        if filename in RUN_FILENAMES:
+            raise ValueError(
+                f"Step '{step.name}' wrote '{filename}', which is a file of the run."
+            )
         if not step.owns(filename):
             raise ValueError(
                 f"Step '{step.name}' wrote '{filename}', which is not one of its files."
@@ -326,6 +331,8 @@ def _inspect(source, params, writer, timer, label, result, reraise=()):
             if name in fields
         },
     )
+
+    result.parameters_digest = current.digest()
 
     # Read the file if metadata information is complete
     if heights and not current.is_metadata_complete:

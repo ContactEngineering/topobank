@@ -177,6 +177,7 @@ def test_the_derived_files_are_referenced_where_they_were_written(broker, writte
     assert stored.kind == "topography-map"
     assert sorted(stored.processing_steps.values_list("name", "version")) == [
         ("deepzoom", "2"),
+        ("pyramid", "1"),
         ("squeezed", "1"),
         ("thumbnail", "1"),
     ]
@@ -188,14 +189,14 @@ def test_the_derived_files_are_referenced_where_they_were_written(broker, writte
 @pytest.fixture
 def written():
     keys = []
-    real_save = processing.StorageWriter.save
+    real_save = processing.FolderWriter.save
 
     def save(self, name, path):
         info = real_save(self, name, path)
         keys.append(info["key"])
         return info
 
-    with mock.patch.object(processing.StorageWriter, "save", save):
+    with mock.patch.object(processing.FolderWriter, "save", save):
         yield keys
 
 
@@ -378,7 +379,17 @@ def test_a_result_that_went_through_json_applies_like_one_that_did_not(
     assert a.instrument_name == "Dimension Icon"
     for name in processing.INSPECTED_FIELDS:
         assert getattr(a, name) == getattr(b, name), name
-    assert len(b.deepzoom) == len(a.deepzoom) > 0
+    # The same files, but for the index and the report of the run, which an
+    # inspection outside of `run` does not write
+
+    def names(topo):
+        return set(
+            topo.deepzoom.files.exclude(
+                filename__in=processing.RUN_FILENAMES
+            ).values_list("filename", flat=True)
+        )
+
+    assert names(b) == names(a) != set()
     assert b.thumbnail.file.read() == a.thumbnail.file.read()
 
 

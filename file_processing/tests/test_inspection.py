@@ -15,7 +15,7 @@ from unittest import mock
 
 import pytest
 
-from topobank_file_processing import inspection, kinds, schemas
+from topobank_file_processing import inspection, kinds, schemas, steps
 
 from fp_helpers import FIXTURE_DATA_DIR, LocalWriter
 from fp_helpers import parameters as _parameters
@@ -118,8 +118,6 @@ def test_a_channel_no_adapter_claims_is_reported_as_before(tmp_path):
 
 def test_inspection_needs_no_database(tmp_path):
     """No `django_db` mark: any query would fail the test."""
-    # The deep zoom step writes the height pyramid, which needs the extra
-    pytest.importorskip("zarr")
     writer = LocalWriter(str(tmp_path))
     with open(os.path.join(FIXTURE_DATA_DIR, "10x10.txt"), "rb") as source:
         result = inspection.inspect_datafile(source, _parameters(), writer)
@@ -131,7 +129,8 @@ def test_inspection_needs_no_database(tmp_path):
     assert _files(result, "thumbnail") == ["thumbnail.jpeg"]
     assert _files(result, "squeezed") == ["squeezed.nc"]
     assert "dzi.json" in _files(result, "deepzoom")
-    assert "pyramid.ozx" in _files(result, "deepzoom")
+    # The JPEG images only: the heights are the pyramid step's
+    assert "pyramid.ozx" not in _files(result, "deepzoom")
     assert {name: entry["version"] for name, entry in result.derived.items()} == {
         "deepzoom": "2",
         "squeezed": "1",
@@ -139,6 +138,68 @@ def test_inspection_needs_no_database(tmp_path):
     }
     for key in result.written_keys():
         assert os.path.getsize(os.path.join(str(tmp_path), key)) > 0
+
+
+def test_only_the_squeezed_datafile_is_written_by_default(tmp_path):
+    """Which images a measurement gets is for the deployment to say."""
+    assert schemas.InspectionParameters.__dataclass_fields__["steps"].default == (
+        "squeezed",
+    )
+    writer = LocalWriter(str(tmp_path))
+    with open(os.path.join(FIXTURE_DATA_DIR, "10x10.txt"), "rb") as source:
+        result = inspection.inspect_datafile(
+            source, _parameters(steps=("squeezed",)), writer
+        )
+
+    assert list(result.derived) == ["squeezed"]
+    assert writer.keys == ["squeezed.nc"]
+
+
+def test_the_pyramid_step_writes_the_heights_in_one_file(tmp_path):
+    pytest.importorskip("zarr")
+    writer = LocalWriter(str(tmp_path))
+    with open(os.path.join(FIXTURE_DATA_DIR, "10x10.txt"), "rb") as source:
+        result = inspection.inspect_datafile(
+            source, _parameters(steps=("pyramid",)), writer
+        )
+
+    # The squeezed datafile is written whatever is listed
+    assert sorted(result.derived) == ["pyramid", "squeezed"]
+    assert _files(result, "pyramid") == ["pyramid.ozx"]
+    assert result.derived["pyramid"]["version"] == "1"
+    with open(os.path.join(str(tmp_path), "pyramid.ozx"), "rb") as fobj:
+        assert fobj.read(2) == b"PK"  # a ZIP
+
+
+def test_the_pyramid_step_names_the_extra_it_needs():
+    """Without zarr, listing the step fails before any file is read."""
+    step = steps.BUILTIN_STEPS["pyramid"]
+    steps._resolved.pop("pyramid", None)
+    with mock.patch.dict(sys.modules, {"zarr": None}):
+        with pytest.raises(ImportError, match=r"topobank-file-processing\[pyramid\]"):
+            steps.resolve_steps(["pyramid"])
+    assert "pyramid" not in steps._resolved
+    assert step.applies_to(kinds.get_adapter("topography-map"))
+    assert not step.applies_to(kinds.get_adapter("uniform-line-scan"))
+
+
+def test_a_step_may_not_write_a_file_of_the_run(tmp_path):
+    """`index.json` and `result.json` are the run's own."""
+
+    class Greedy:
+        name = "greedy"
+        version = "1"
+
+        def owns(self, filename):
+            return True
+
+        def write(self, data, adapter, params, options, save):
+            save("index.json", __file__)
+
+    with pytest.raises(ValueError, match="a file of the run"):
+        inspection.run_step(
+            Greedy(), None, None, _parameters(), LocalWriter(str(tmp_path))
+        )
 
 
 def test_a_line_scan_has_no_deep_zoom_images(tmp_path):
@@ -183,8 +244,6 @@ def test_a_failed_inspection_carries_what_it_found(tmp_path):
 
 def test_the_deep_zoom_images_share_one_folder(tmp_path):
     """The descriptor and its tiles keep their relative layout in storage."""
-    # The deep zoom step writes the height pyramid, which needs the extra
-    pytest.importorskip("zarr")
     writer = LocalWriter(str(tmp_path))
     with open(os.path.join(FIXTURE_DATA_DIR, "10x10.txt"), "rb") as source:
         result = inspection.inspect_datafile(source, _parameters(), writer)

@@ -82,7 +82,7 @@ def test_reprocessing_for_a_new_step_keeps_the_analyses(settings, analysis_of):
     settings.TOPOBANK_PROCESSING_STEPS = ["squeezed"]
     topo = Topography2DFactory(size_x=1, size_y=1)
     analysis = analysis_of(topo)
-    settings.TOPOBANK_PROCESSING_STEPS = ["squeezed", "thumbnail", "deepzoom"]
+    settings.TOPOBANK_PROCESSING_STEPS = ["squeezed", "thumbnail", "pyramid"]
 
     with _announcements() as announced:
         with mock.patch(
