@@ -9,6 +9,7 @@ from SurfaceTopography.Support.UnitConversion import get_unit_conversion_factor
 from topobank.manager import steps
 from topobank.manager.models import Topography
 from topobank.manager.utils import PYRAMID_FILENAME, render_deepzoom
+from topobank.testing.steps import DeepZoomStep
 from topobank.testing.factories import (
     ManifestFactory,
     ManifestSetFactory,
@@ -24,9 +25,7 @@ def test_deepzoom_creation_fails(mocker):
     # should have a deepzoom images
     assert topo.deepzoom is not None
 
-    mocker.patch.object(
-        steps.BUILTIN_STEPS["deepzoom"], "write", side_effect=Exception("Test")
-    )
+    mocker.patch.object(DeepZoomStep, "write", side_effect=Exception("Test"))
     topo.refresh_cache()
     # should have no deepzoom images
     assert topo.deepzoom is None
@@ -59,10 +58,12 @@ def test_missing_thumbnail_is_logged_but_not_fatal(mocker, caplog):
 
 @pytest.mark.django_db
 def test_deepzoom_writes_height_pyramid():
-    """The deepzoom folder holds the JPG pyramid and the heights in one .ozx"""
+    """The derived folder holds the JPG pyramid of the deployment's step and the
+    heights in one .ozx, of the step `pyramid`"""
     topo = Topography2DFactory(size_x=1, size_y=1)
     topo.refresh_cache()
-    names = set(topo.deepzoom.files.values_list("filename", flat=True))
+    assert topo.deepzoom == topo.derived
+    names = set(topo.derived.files.values_list("filename", flat=True))
     assert "dzi.json" in names
     assert PYRAMID_FILENAME in names
     # No NetCDF tiles any more

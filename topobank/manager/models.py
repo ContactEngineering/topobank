@@ -61,19 +61,22 @@ from .processing import (
     MAX_FILENAME_LENGTH,
     RESULT_VERSION,
     SQUEEZED_DATAFILE_FORMAT,
+    RUN_FILENAMES,
+    DjangoStorage,
+    FolderWriter,
     InspectionParameters,
     InspectionResult,
-    StorageWriter,
+    ProcessingRequest,
     bandwidth_fields,
     delete_keys,
     get_topography_reader,
-    inspect_datafile,
     instrument_info,
     list_keys,
     missing_derived_files,
     read_topography,
+    run,
+    run_step,
     visualization_topography,
-    write_derived,
 )
 from .steps import (
     BUILTIN_STEPS,
@@ -81,7 +84,6 @@ from .steps import (
     SQUEEZED_FILENAME,
     SqueezedStep,
     THUMBNAIL_STEM,
-    resolve_step,
     resolve_steps,
 )
 
@@ -129,7 +131,7 @@ def processing_storage_prefix():
     if not prefix or not _confined_key(f"{prefix}/x", prefix):
         raise ImproperlyConfigured(
             "TOPOBANK_PROCESSING_STORAGE_PREFIX must be a folder name such as "
-            "'data-lake/processing'."
+            "'derived'."
         )
     return prefix
 
@@ -207,6 +209,22 @@ def _validate_inspection_result(result, prefix):
                 raise ValueError(
                     f"An inspection result names a malformed file for {name}."
                 )
+            if item["filename"] in RUN_FILENAMES:
+                raise ValueError(
+                    f"An inspection result names a file of the run for {name}."
+                )
+    # The files of the run itself: its index and its report
+    if not isinstance(result.run_files, list) or not all(
+        isinstance(item, dict)
+        and isinstance(item.get("key"), str)
+        and item.get("filename") in RUN_FILENAMES
+        and (
+            item.get("size") is None
+            or (isinstance(item["size"], int) and item["size"] >= 0)
+        )
+        for item in result.run_files
+    ):
+        raise ValueError("An inspection result names malformed files of the run.")
     filenames = [item["filename"] for item in result.written_files()]
     if len(set(filenames)) < len(filenames):
         raise ValueError("An inspection result names a derived file twice.")
@@ -1829,6 +1847,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         """
         if st_topo is None:
             st_topo = self.read()
+        # Of the deployment's step of that name, if it has one
         return self._write_derived("deepzoom", st_topo)
 
     def _make_squeezed(self, st_topo=None):
@@ -1848,19 +1867,22 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         """Run the processing step `name` alone, as an inspection runs it, into a
         folder of its own. Returns the writer and the step's entry of
         `InspectionResult.derived` for `_attach_written`, or `(None, None)` if
-        the step does not apply to this kind of measurement; a failure leaves
-        nothing behind."""
+        the step does not apply to this kind of measurement or the deployment
+        has no step of that name; a failure leaves nothing behind."""
         adapter = self._adapter_of(st_topo)
-        if not resolve_step(name).applies_to(adapter):
+        step = self._configured_step(name)
+        if step is None or not step.applies_to(adapter):
             return None, None
-        writer = StorageWriter(default_storage, self.processing_folder(uuid4().hex))
+        writer = FolderWriter(
+            DjangoStorage(default_storage), self.processing_folder(uuid4().hex)
+        )
         try:
-            entry = write_derived(
-                name,
+            entry = run_step(
+                step,
                 st_topo,
+                adapter,
                 self.inspection_parameters(filename=self.datafile.filename),
                 writer,
-                adapter=adapter,
             )
         except BaseException:
             writer.delete()
@@ -1940,7 +1962,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         kept, and the step's old files deleted once that commits (see
         `_attach_written`).
         """
-        step = resolve_step(name)
+        step = self._configured_step(name)
+        if step is None:
+            return
         options = self.inspection_parameters().step_options.get(step.name)
         entry = {
             "version": processing.step_version(step, options),
@@ -1993,7 +2017,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         )
 
     def make_deepzoom(self, none_on_error=True, st_topo=None):
-        """Renew deep zoom image files (of a map; a line scan has none).
+        """Renew the files of the deployment's step `deepzoom` (of a map; a line
+        scan has none). Does nothing where no such step is configured: the JPEG
+        deep zoom images are a step of the deployment that shows them.
 
         Parameters
         ----------
@@ -2093,9 +2119,10 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         Inspect datafile and renew cached properties, in particular database entries on
         resolution, size etc. and the squeezed NetCDF representation of the data.
 
-        The two halves of processing, run here in turn: `processing.inspect_datafile`
-        reads the file and writes the derived files under a fresh storage prefix,
-        and `apply_inspection` records what it found.
+        The two halves of processing, run here in turn:
+        `topobank_file_processing.handler.run` reads the file and writes the
+        derived files into a fresh storage folder, and `apply_inspection`
+        records what it found.
         """
         if timer is None:
             timer = Timer("refresh_cache")
@@ -2117,27 +2144,28 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         # Within a run, under the run's folder, so that what the run leaves
         # behind is found by its task id; in a folder of its own for each
         # attempt, as a redelivered message runs again under the same task id
-        if self._task_run is None:
+        task_id = None if self._task_run is None else self._task_run.task_id
+        if task_id is None:
             folder = self.processing_folder(uuid4().hex)
         else:
-            folder = f"{self.processing_folder(self._task_run.task_id)}/{uuid4().hex}"
-        writer = StorageWriter(default_storage, folder)
-        # Filled in as the inspection goes, so that a failed one leaves what it
-        # found up to then
-        result = InspectionResult()
+            folder = f"{self.processing_folder(task_id)}/{uuid4().hex}"
+        storage = DjangoStorage(default_storage)
+        # The run reads the file and writes the derived files, the folder's
+        # index and its report. It raises nothing: what failed it is in the
+        # report, with what it found up to then, and its files are deleted.
+        report = run(
+            self.processing_request(folder, task_id=task_id),
+            storage,
+            timer=timer,
+            # The worker is out of time, which is no fault of the file
+            reraise=(SoftTimeLimitExceeded,),
+        )
+        result = report.result
         try:
-            # A data file missing in storage is reported to the admins
-            with missing_file_guard(self.datafile):
-                inspect_datafile(
-                    self.datafile.file,
-                    self.inspection_parameters(filename=self.datafile.filename),
-                    writer,
-                    timer=timer,
-                    label=self.id,
-                    result=result,
-                    # The worker is out of time, which is no fault of the file
-                    reraise=(SoftTimeLimitExceeded,),
-                )
+            if report.exception is not None:
+                # A data file missing in storage is reported to the admins
+                with missing_file_guard(self.datafile):
+                    raise report.exception
             # The result and the signal that announces the change are one
             # transaction, as in `apply_backend_result`: a receiver that fails
             # (the analyses of the measurement not invalidated) rolls the
@@ -2149,7 +2177,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             }
             try:
                 with transaction.atomic():
-                    saved = self.apply_inspection(result, prefix=writer.prefix)
+                    saved = self.apply_inspection(result, prefix=folder)
                     if saved and self._inspection_changed_data:
                         self._announcement_owed = True
                         _log.debug(
@@ -2162,17 +2190,33 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 for attname, pk in derived.items():
                     setattr(self, attname, pk)
                 raise
+            if saved and not result.derived:
+                # No step ran (the metadata is incomplete), so there is no
+                # folder to hold the run's report
+                storage.delete(result.written_keys())
         except Exception:
             # Whether the inspection, recording it or announcing it failed, the
             # files it wrote are referenced by nothing and must go. What it
             # found is still recorded, without them.
-            writer.delete()
+            storage.delete(result.written_keys())
             self._record_failed_inspection_safely(
-                InspectionResult(fields=result.fields), writer.prefix
+                InspectionResult(fields=result.fields), folder
             )
             raise
         finally:
             self._announcement_owed = False
+
+    def processing_request(self, folder, task_id=None):
+        """The request to process this measurement's data file, writing into
+        the storage folder `folder` (see `processing_folder`): what
+        `topobank_file_processing.handler.run` is given, here or elsewhere."""
+        return ProcessingRequest(
+            task_id=None if task_id is None else str(task_id),
+            measurement=self.pk,
+            source=self.datafile.file.name,
+            target=folder,
+            parameters=self.inspection_parameters(filename=self.datafile.filename),
+        )
 
     def _record_failed_inspection_safely(self, result, prefix):
         """`record_failed_inspection`, without masking the inspection's error.
@@ -2684,7 +2728,10 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 for pk, filename in Manifest.objects.filter(folder_id=old_id)
                 .exclude(filename__in=[item["filename"] for item in files])
                 .values_list("pk", "filename")
-                if not any(step.owns(filename) for step in rerun)
+                # The index and the report of the run that wrote the old folder
+                # describe a folder that is no more
+                if filename not in RUN_FILENAMES
+                and not any(step.owns(filename) for step in rerun)
             ]
             Manifest.objects.filter(pk__in=keep).update(folder=new)
 

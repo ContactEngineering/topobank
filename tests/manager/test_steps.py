@@ -14,6 +14,7 @@ from topobank.manager.reprocessing import outdated_topographies
 from topobank.testing.factories import Topography1DFactory, Topography2DFactory
 
 MARKER = "tests.manager.test_steps.MarkerStep"
+DEEPZOOM = "topobank.testing.steps.DeepZoomStep"
 
 
 class MarkerStep:
@@ -41,13 +42,23 @@ class MarkerStep:
 @pytest.fixture
 def marker(settings, tmp_path):
     MarkerStep.tmpdir = str(tmp_path)
-    settings.TOPOBANK_PROCESSING_STEPS = ["squeezed", "thumbnail", "deepzoom", MARKER]
+    settings.TOPOBANK_PROCESSING_STEPS = [
+        "squeezed",
+        "thumbnail",
+        "topobank.testing.steps.DeepZoomStep",
+        MARKER,
+    ]
     settings.TOPOBANK_PROCESSING_STEP_OPTIONS = {"marker": {"scales": [1, 2]}}
     yield
 
 
 def _names(topo):
-    return sorted(topo.derived.files.values_list("filename", flat=True))
+    """The files of the steps in the derived folder (without the run's own)."""
+    return sorted(
+        topo.derived.files.exclude(
+            filename__in=processing.RUN_FILENAMES
+        ).values_list("filename", flat=True)
+    )
 
 
 @pytest.mark.django_db
@@ -116,7 +127,7 @@ def test_rerunning_one_step_keeps_the_other_steps_files(
     kept = {
         name: key
         for name, key in old_folder.files.values_list("filename", "file")
-        if name != "thumbnail.jpeg"
+        if name != "thumbnail.jpeg" and name not in processing.RUN_FILENAMES
     }
     old_thumbnail = topo.thumbnail.file.name
 
@@ -129,6 +140,8 @@ def test_rerunning_one_step_keeps_the_other_steps_files(
     now = dict(topo.derived.files.values_list("filename", "file"))
     assert topo.thumbnail.file.name != old_thumbnail
     assert {name: now[name] for name in kept} == kept
+    # The index and the report described the folder that was replaced
+    assert not set(processing.RUN_FILENAMES) & set(now)
     assert topo.deepzoom == topo.derived
 
 
@@ -139,7 +152,7 @@ def test_a_new_inspection_drops_the_files_of_a_step_no_longer_configured(
     topo = Topography2DFactory(size_x=1, size_y=1)
     assert "marker/index.json" in _names(topo)
 
-    settings.TOPOBANK_PROCESSING_STEPS = ["squeezed", "thumbnail", "deepzoom"]
+    settings.TOPOBANK_PROCESSING_STEPS = ["squeezed", "thumbnail", DEEPZOOM]
     topo.refresh_cache()
 
     topo = Topography.objects.get(pk=topo.pk)
@@ -149,7 +162,7 @@ def test_a_new_inspection_drops_the_files_of_a_step_no_longer_configured(
 
 @pytest.mark.django_db
 def test_measurements_processed_without_a_new_step_are_out_of_date(settings, marker):
-    settings.TOPOBANK_PROCESSING_STEPS = ["squeezed", "thumbnail", "deepzoom"]
+    settings.TOPOBANK_PROCESSING_STEPS = ["squeezed", "thumbnail", DEEPZOOM]
     topo_map = Topography2DFactory(size_x=1, size_y=1)
     line_scan = Topography1DFactory()
     assert not outdated_topographies().exists()

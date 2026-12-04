@@ -15,6 +15,11 @@ migration = importlib.import_module(
 )
 
 
+pyramid_migration = importlib.import_module(
+    "topobank.manager.migrations.0091_pyramid_step_records"
+)
+
+
 def _make_legacy(topo):
     """Back to the state before the migration: thumbnail and squeezed file
     outside any folder, under their old names, the deep zoom folder on its own,
@@ -106,7 +111,6 @@ def test_a_deep_zoom_folder_without_the_height_pyramid_is_out_of_date(settings):
     measurement gets its pyramid when it is processed again."""
     from topobank.manager.reprocessing import outdated_topographies
 
-    settings.TOPOBANK_PROCESSING_STEPS = ["squeezed", "thumbnail", "deepzoom"]
     with_pyramid = _make_legacy(Topography2DFactory(size_x=1, size_y=1))
     without = _make_legacy(Topography2DFactory(size_x=1, size_y=1))
     Manifest.objects.filter(folder_id=without.deepzoom_id, filename="pyramid.ozx").delete()
@@ -119,6 +123,19 @@ def test_a_deep_zoom_folder_without_the_height_pyramid_is_out_of_date(settings):
 
     assert version(with_pyramid) == "2"
     assert version(without) == "1"
+
+    # The pyramid became a step of its own, whose version 1 writes the file
+    # that version 2 of the deep zoom step wrote
+    settings.TOPOBANK_PROCESSING_STEPS = ["squeezed", "thumbnail", "pyramid"]
+    assert set(outdated_topographies()) == {with_pyramid, without}
+    pyramid_migration.record_pyramids(apps, None)
+    pyramid_migration.record_pyramids(apps, None)  # again: no duplicates
+    assert with_pyramid.processing_steps.get(name="pyramid").version == "1"
+    assert not without.processing_steps.filter(name="pyramid").exists()
+    assert list(outdated_topographies()) == [without]
+
+    # A deployment that keeps the JPEG images lists a step of the old name
+    settings.TOPOBANK_PROCESSING_STEPS += ["topobank.testing.steps.DeepZoomStep"]
     assert list(outdated_topographies()) == [without]
 
 

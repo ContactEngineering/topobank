@@ -132,17 +132,24 @@ Task processing
       - :code:`None`
       - Dotted path of a callable ``backend(topography, task_id)`` that runs the processing of a
         measurement instead of the Celery task, e.g. on a serverless function. The backend runs
-        ``topobank_file_processing.inspection.inspect_datafile``, writes the derived files under
-        ``Topography.processing_folder(task_id)`` and ends the run through
+        ``topobank_file_processing.handler.run`` with the request ``Topography.processing_request``
+        builds, which writes the derived files into a folder within
+        ``Topography.processing_folder(task_id)``, and ends the run through
         ``Topography.apply_backend_result``. ``None`` processes in the Celery worker.
     * - :code:`TOPOBANK_PROCESSING_STEPS`
       - list
-      - :code:`['squeezed', 'thumbnail', 'deepzoom']`
+      - :code:`['squeezed']`
       - The processing steps that derive files from each measurement's data file
-        (``topobank_file_processing.steps``), by the name of a built-in step or the import path of a step
-        provided by another package. ``squeezed`` always runs. The files of all steps go into the
-        measurement's ``derived`` folder under names fixed by the steps. A step applies to the kinds of
-        measurement it chooses (``deepzoom`` to maps only). After a step is added, or its version or
+        (``topobank_file_processing.steps``), by the name of a shipped step (``squeezed``,
+        ``thumbnail``, ``pyramid``) or the import path of a step provided by another package.
+        ``squeezed`` always runs, and is all that runs by default: a deployment lists the images its
+        frontend shows. ``thumbnail`` writes ``thumbnail.<format>``, ``pyramid`` the height values of a
+        map at every zoom level in one file (``pyramid.ozx``). JPEG deep zoom images (``dzi.json``),
+        which fill the deprecated field ``deepzoom``, are a step of the deployment that shows them.
+        The files of all steps go into the measurement's ``derived`` folder under names fixed by the
+        steps, next to the folder's ``index.json`` and the ``result.json`` of the run that wrote it.
+        A step applies to the kinds of
+        measurement it chooses (``pyramid`` to maps only). After a step is added, or its version or
         options change, ``manage.py reprocess_outdated`` processes the measurements again whose files
         are out of date.
     * - :code:`TOPOBANK_PROCESSING_STEP_OPTIONS`
@@ -152,11 +159,11 @@ Task processing
         files are recorded with, so changing them makes the measurements out of date.
     * - :code:`TOPOBANK_PROCESSING_STORAGE_PREFIX`
       - str
-      - :code:`'data-lake/processing'`
-      - Storage folder under which the processing of a measurement writes its derived files
-        (squeezed datafile, thumbnail, deep zoom images), in a folder per measurement and run.
-        The manifests created for them reference the files where they were written. A plain
-        folder name, without a leading slash or ``..``.
+      - :code:`'derived'`
+      - Storage folder under which the processing of a measurement writes its derived files, in a
+        folder per measurement and run. This is where the files stay: the manifests created for
+        them reference the files where they were written, so changing the prefix affects only the
+        files written from then on. A plain folder name, without a leading slash or ``..``.
     * - :code:`TOPOBANK_TASK_RECLAIM_AFTER`
       - int
       - :code:`None`

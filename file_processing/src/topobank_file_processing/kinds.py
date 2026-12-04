@@ -344,7 +344,8 @@ class TopographyMapAdapter(SurfaceTopographyAdapter):
     def write_deepzoom(self, data, save):
         from .rendering import write_deepzoom
 
-        write_deepzoom(data, save)
+        # The JPEG images only: the heights are the pyramid step's
+        write_deepzoom(data, save, generate_pyramid=False)
 
 
 @register_adapter
