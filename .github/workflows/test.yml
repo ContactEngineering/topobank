@@ -147,7 +147,9 @@ jobs:
       run: |
         pip install "./file_processing[dev]"
 
+    # Not from the repository root, where `topobank` is importable as a folder
     - name: Check that neither Django nor topobank is installed
+      working-directory: file_processing
       run: |
         python - <<'EOF'
         import importlib.util
