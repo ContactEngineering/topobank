@@ -18,9 +18,11 @@ from django.contrib.contenttypes.models import ContentType
 from django.core.files.storage import default_storage
 from django.db import transaction
 from django.db.models import JSONField
+from topobank_file_processing import inspection
 
 from topobank.files.models import Manifest, ManifestSet
 from topobank.manager import processing, steps
+from topobank.manager import storage as derived_storage
 from topobank.manager.models import Topography, processing_storage_prefix
 from topobank.taskapp.models import TaskRun, TaskStateModel
 from topobank.taskapp.utils import run_task, task_dispatch
@@ -174,13 +176,13 @@ def test_failed_refresh_keeps_the_previous_derived_files(broker, written):
     topo = Topography2DFactory(size_x=1, size_y=1)
     old_ids = _derived_ids(topo)
     written.clear()
-    real_inspect = processing._inspect
+    real_inspect = inspection._inspect
 
     def inspect_then_fail(*args):
         real_inspect(*args)
         raise RuntimeError("worker lost")
 
-    with mock.patch.object(processing, "_inspect", inspect_then_fail):
+    with mock.patch.object(inspection, "_inspect", inspect_then_fail):
         with pytest.raises(RuntimeError):
             topo.refresh_cache()
 
@@ -485,8 +487,8 @@ def test_a_run_whose_results_fail_to_save_still_records_what_it_found(broker):
 def test_a_failed_refresh_deletes_each_of_its_files_once(broker, written):
     topo = Topography2DFactory(size_x=1, size_y=1)
     written.clear()
-    real_inspect = processing._inspect
-    real_delete_keys = processing.delete_keys
+    real_inspect = inspection._inspect
+    real_delete_keys = derived_storage.delete_keys
     deleted = []
 
     def inspect_then_fail(*args):
@@ -500,8 +502,8 @@ def test_a_failed_refresh_deletes_each_of_its_files_once(broker, written):
 
     # Whichever path deletes (the writer, or `_discard`), and on whichever
     # storage (one key at a time, or a batch)
-    with mock.patch.object(processing, "_inspect", inspect_then_fail), \
-            mock.patch.object(processing, "delete_keys", delete_keys), \
+    with mock.patch.object(inspection, "_inspect", inspect_then_fail), \
+            mock.patch.object(derived_storage, "delete_keys", delete_keys), \
             mock.patch("topobank.manager.models.delete_keys", delete_keys):
         with pytest.raises(RuntimeError):
             topo.refresh_cache()

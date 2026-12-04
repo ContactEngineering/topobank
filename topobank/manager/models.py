@@ -2135,6 +2135,8 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                     timer=timer,
                     label=self.id,
                     result=result,
+                    # The worker is out of time, which is no fault of the file
+                    reraise=(SoftTimeLimitExceeded,),
                 )
             # The result and the signal that announces the change are one
             # transaction, as in `apply_backend_result`: a receiver that fails
