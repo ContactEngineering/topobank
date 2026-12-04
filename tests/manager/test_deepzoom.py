@@ -6,7 +6,7 @@ import pytest
 import zarr
 from SurfaceTopography.Support.UnitConversion import get_unit_conversion_factor
 
-from topobank.manager import processing
+from topobank.manager import steps
 from topobank.manager.models import Topography
 from topobank.manager.utils import PYRAMID_FILENAME, render_deepzoom
 from topobank.testing.factories import (
@@ -24,9 +24,8 @@ def test_deepzoom_creation_fails(mocker):
     # should have a deepzoom images
     assert topo.deepzoom is not None
 
-    mocker.patch.dict(
-        processing._DERIVED_WRITERS,
-        {"deepzoom": ("deep zoom images", mocker.Mock(side_effect=Exception("Test")))},
+    mocker.patch.object(
+        steps.BUILTIN_STEPS["deepzoom"], "write", side_effect=Exception("Test")
     )
     topo.refresh_cache()
     # should have no deepzoom images
@@ -38,12 +37,11 @@ def test_missing_thumbnail_is_logged_but_not_fatal(mocker, caplog):
     """A failed thumbnail stays non-fatal but is surfaced via an ERROR log."""
     topo = Topography2DFactory(size_x=1, size_y=1)
 
-    mocker.patch.dict(
-        processing._DERIVED_WRITERS,
-        {"thumbnail": ("thumbnail", mocker.Mock(side_effect=Exception("Test")))},
+    mocker.patch.object(
+        steps.BUILTIN_STEPS["thumbnail"], "write", side_effect=Exception("Test")
     )
 
-    with caplog.at_level(logging.ERROR, logger="topobank.manager.models"):
+    with caplog.at_level(logging.ERROR, logger="topobank.manager"):
         topo.refresh_cache()  # must not raise
 
     # Generation stayed resilient: thumbnail cleared, no exception propagated.

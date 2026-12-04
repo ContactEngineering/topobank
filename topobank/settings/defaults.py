@@ -80,6 +80,17 @@ TOPOBANK_PROCESSING_STORAGE_PREFIX = "data-lake/processing"
 #: its result.
 TOPOBANK_PROCESSING_BACKEND = None
 
+# The processing steps that derive files from each measurement's data file
+# (`topobank.manager.steps`), by the name of a built-in step ("squeezed",
+# "thumbnail", "deepzoom") or the import path of a step. "squeezed" always runs.
+# The files go into the measurement's `derived` folder.
+TOPOBANK_PROCESSING_STEPS = ["squeezed", "thumbnail", "deepzoom"]
+
+# Options handed to the processing steps, by step name. Part of the version a
+# step's files are recorded with, so changing them makes measurements out of
+# date (see the management command `reprocess_outdated`).
+TOPOBANK_PROCESSING_STEP_OPTIONS = {}
+
 #: Dotted path of a callable ``dispatcher(analysis, force_submit)`` that hands a
 #: workflow result just set pending to whatever runs it, or ``None`` (the
 #: default) for the Celery task (``submit_analysis_task_to_celery``). It is

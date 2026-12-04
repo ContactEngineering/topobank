@@ -7,6 +7,7 @@ so it survives JSON and is checked before anything of it is written.
 """
 
 import datetime
+import io
 import json
 import os
 import subprocess
@@ -105,9 +106,108 @@ def _inspect(topo, run=None):
     return result, writer
 
 
+def _files(result, step):
+    """The names of the files `step` wrote, as an inspection `result` holds them."""
+    return [item["filename"] for item in result.derived[step]["files"]]
+
+
+def _thumbnail(result):
+    (item,) = result.derived["thumbnail"]["files"]
+    return item
+
+
 #
 # The compute half
 #
+
+
+def test_inspection_reads_through_the_adapter_of_the_kind(tmp_path):
+    """An adapter decides how its kind is read; the steps get what it read."""
+    from topobank.manager import kinds
+
+    adapter_class = type(kinds.get_adapter("topography-map"))
+    real_read = adapter_class.read
+    reads = []
+
+    def read(self, reader, params, **kwargs):
+        data = real_read(self, reader, params, **kwargs)
+        reads.append(data)
+        return data
+
+    writer = LocalWriter(str(tmp_path))
+    with mock.patch.object(adapter_class, "read", read):
+        with open(os.path.join(FIXTURE_DATA_DIR, "10x10.txt"), "rb") as source:
+            result = processing.inspect_datafile(source, _parameters(), writer)
+
+    assert len(reads) == 1
+    assert result.complete
+
+
+class _SpectrumChannel:
+    """A channel that holds no heights: zero-dimensional, with data in a unit
+    of its own."""
+
+    name = "spectrum"
+    index = 0
+    dim = 0
+    unit = ("eV", "counts")
+    physical_sizes = None
+    height_scale_factor = None
+    info = {}
+
+
+class _SpectrumReader:
+    channels = [_SpectrumChannel()]
+    default_channel = channels[0]
+
+    def format(self):
+        return "test-spectrum"
+
+
+def test_a_registered_adapter_decides_which_channels_are_imported(tmp_path):
+    """A kind for another modality is asked before the checks that only heights
+    pass; the height-specific fields are left alone for it."""
+    from topobank.manager import kinds
+
+    read = []
+
+    @kinds.register_adapter
+    class Spectrum(kinds.MeasurementAdapter):
+        class Meta:
+            name = "test-spectrum"
+
+        @classmethod
+        def claims_channel(cls, channel):
+            return channel.dim == 0
+
+        def read(self, reader, params, apply_filters=True, with_instrument_info=True):
+            read.append(params.kind)
+            return object()
+
+    try:
+        writer = LocalWriter(str(tmp_path))
+        with mock.patch.object(
+            processing, "get_topography_reader", return_value=_SpectrumReader()
+        ):
+            result = processing.inspect_datafile(
+                io.BytesIO(b""), _parameters(steps=()), writer
+            )
+    finally:
+        kinds.unregister_adapter("test-spectrum")
+
+    assert result.fields["kind"] == "test-spectrum"
+    assert read == ["test-spectrum"]
+    for name in ("unit", "unit_editable", "height_scale", "detrend_parameters"):
+        assert name not in result.fields
+
+
+def test_a_channel_no_adapter_claims_is_reported_as_before(tmp_path):
+    writer = LocalWriter(str(tmp_path))
+    with mock.patch.object(
+        processing, "get_topography_reader", return_value=_SpectrumReader()
+    ):
+        with pytest.raises(NotImplementedError, match="not height"):
+            processing.inspect_datafile(io.BytesIO(b""), _parameters(), writer)
 
 
 def test_inspection_needs_no_database(tmp_path):
@@ -118,9 +218,17 @@ def test_inspection_needs_no_database(tmp_path):
 
     assert result.fields["resolution_x"] == 10
     assert result.fields["resolution_y"] == 10
-    assert result.derived["thumbnail"]["filename"] == "thumbnail.jpeg"
-    assert result.derived["squeezed_datafile"]["filename"] == "10x10-squeezed.nc"
-    assert any(f["filename"] == "dzi.json" for f in result.derived["deepzoom"])
+    assert result.fields["kind"] == "topography-map"
+    assert result.complete
+    assert _files(result, "thumbnail") == ["thumbnail.jpeg"]
+    assert _files(result, "squeezed") == ["squeezed.nc"]
+    assert "dzi.json" in _files(result, "deepzoom")
+    assert "pyramid.ozx" in _files(result, "deepzoom")
+    assert {name: entry["version"] for name, entry in result.derived.items()} == {
+        "deepzoom": "2",
+        "squeezed": "1",
+        "thumbnail": "1",
+    }
     for key in result.written_keys():
         assert os.path.getsize(os.path.join(str(tmp_path), key)) > 0
 
@@ -134,6 +242,8 @@ def test_a_line_scan_has_no_deep_zoom_images(tmp_path):
 
     assert "deepzoom" not in result.derived
     assert result.fields["resolution_y"] is None
+    # The fixture's positions are given explicitly
+    assert result.fields["kind"] == "nonuniform-line-scan"
 
 
 def test_incomplete_metadata_writes_no_derived_files(tmp_path):
@@ -169,8 +279,8 @@ def test_the_deep_zoom_images_share_one_folder(tmp_path):
     with open(os.path.join(FIXTURE_DATA_DIR, "10x10.txt"), "rb") as source:
         result = processing.inspect_datafile(source, _parameters(), writer)
 
-    for item in result.derived["deepzoom"]:
-        assert item["key"] == f"deepzoom/{item['filename']}"
+    for item in result.derived["deepzoom"]["files"]:
+        assert item["key"] == item["filename"]
 
 
 def test_parameters_survive_json():
@@ -251,9 +361,20 @@ def test_the_derived_files_are_referenced_where_they_were_written(broker, writte
 
     stored = Topography.objects.get(pk=topo.pk)
     prefix = processing_storage_prefix()
-    names = [stored.thumbnail.file.name, stored.squeezed_datafile.file.name]
-    names += [m.file.name for m in stored.deepzoom.files.all()]
+    names = [m.file.name for m in stored.derived.files.all()]
     assert sorted(names) == sorted(written)
+    # The deprecated fields point into the derived folder
+    assert stored.thumbnail.folder == stored.derived
+    assert stored.squeezed_datafile.folder == stored.derived
+    assert stored.deepzoom == stored.derived
+    assert stored.thumbnail.filename == "thumbnail.jpeg"
+    assert stored.squeezed_datafile.filename == "squeezed.nc"
+    assert stored.kind == "topography-map"
+    assert sorted(stored.processing_steps.values_list("name", "version")) == [
+        ("deepzoom", "2"),
+        ("squeezed", "1"),
+        ("thumbnail", "1"),
+    ]
     assert all(name.startswith(f"{prefix}/") for name in names)
     assert stored.squeezed_datafile.size_bytes == stored.squeezed_datafile.file.size
     assert stored.thumbnail.confirmed_at is not None
@@ -277,53 +398,85 @@ def written():
 @pytest.mark.parametrize(
     "tamper",
     [
-        pytest.param(lambda r: setattr(r, "version", 2), id="version"),
+        pytest.param(lambda r: setattr(r, "version", 1), id="version"),
         pytest.param(lambda r: r.fields.update(task_state="su"), id="task field"),
         pytest.param(lambda r: r.fields.update(name="renamed"), id="user field"),
         pytest.param(
             lambda r: r.derived.update(attachments=None), id="unknown derived file"
         ),
         pytest.param(
-            lambda r: r.derived["thumbnail"].update(key="uploads/1/raw.txt"),
+            lambda r: _thumbnail(r).update(key="uploads/1/raw.txt"),
             id="key outside the prefix",
         ),
         pytest.param(
-            lambda r: r.derived["thumbnail"].update(
-                key=r.derived["thumbnail"]["key"].rsplit("/thumbnail/", 1)[0]
-                + "/../../uploads/1/raw.txt"
+            lambda r: _thumbnail(r).update(
+                key=_thumbnail(r)["key"].rsplit("/", 1)[0] + "/../../uploads/1/raw.txt"
             ),
             id="key escaping the prefix",
         ),
         pytest.param(
-            lambda r: r.derived["thumbnail"].update(
-                key=r.derived["thumbnail"]["key"].rsplit("/thumbnail/", 1)[0]
+            lambda r: _thumbnail(r).update(
+                key=_thumbnail(r)["key"].rsplit("/", 1)[0]
                 + "/..\\..\\..\\uploads/1/raw.txt"
             ),
             id="key escaping the prefix with backslashes",
         ),
         pytest.param(
-            lambda r: r.derived["thumbnail"].update(
-                key=r.derived["thumbnail"]["key"].replace("/thumbnail/", "//thumbnail/")
+            lambda r: _thumbnail(r).update(
+                key=_thumbnail(r)["key"].replace("/thumbnail.", "//thumbnail.")
             ),
             id="key that storage would normalize",
         ),
         pytest.param(
-            lambda r: r.derived["squeezed_datafile"].update(
-                key=r.derived["thumbnail"]["key"]
+            lambda r: r.derived["squeezed"]["files"][0].update(
+                key=_thumbnail(r)["key"]
             ),
             id="one key for two files",
         ),
         pytest.param(
-            lambda r: r.derived.update(thumbnail={"filename": "thumbnail.jpeg"}),
+            lambda r: r.derived.update(
+                thumbnail={"version": "1", "files": [{"filename": "thumbnail.jpeg"}]}
+            ),
             id="file without a key",
         ),
         pytest.param(
-            lambda r: r.derived["thumbnail"].update(filename="t" * 256),
+            lambda r: _thumbnail(r).update(filename="t" * 256),
             id="file name too long",
         ),
+        pytest.param(lambda r: _thumbnail(r).update(size=-1), id="negative size"),
         pytest.param(
-            lambda r: r.derived["thumbnail"].update(size=-1), id="negative size"
+            lambda r: _thumbnail(r).update(filename="squeezed.nc"),
+            id="one name for two files",
         ),
+        pytest.param(
+            lambda r: _thumbnail(r).update(filename="/thumbnail.jpeg"),
+            id="absolute file name",
+        ),
+        pytest.param(
+            lambda r: _thumbnail(r).update(filename="./thumbnail.jpeg"),
+            id="file name with a . segment",
+        ),
+        pytest.param(
+            lambda r: _thumbnail(r).update(filename="."),
+            id="file name .",
+        ),
+        pytest.param(
+            lambda r: _thumbnail(r).update(filename="dzi_files\\0\\0_0.jpg"),
+            id="file name with backslashes",
+        ),
+        pytest.param(
+            lambda r: _thumbnail(r).update(filename="dzi_files//0_0.jpg"),
+            id="file name with an empty segment",
+        ),
+        pytest.param(
+            lambda r: r.derived["thumbnail"].update(error="both"),
+            id="files and an error",
+        ),
+        pytest.param(
+            lambda r: r.derived.update({"Not A Step": r.derived.pop("thumbnail")}),
+            id="malformed step name",
+        ),
+
     ],
 )
 def test_a_result_is_checked_before_anything_is_written(broker, tamper):
@@ -427,8 +580,12 @@ def test_a_result_that_went_through_json_applies_like_one_that_did_not(
 @pytest.mark.django_db(transaction=True)
 def test_a_backend_result_ends_the_run(broker, backend):
     topo = Topography1DFactory()
-    # A first inspection, which sets significant fields (`data_source`)
-    Topography.objects.filter(pk=topo.pk).update(data_source=None, resolution_x=None)
+    # A first inspection, which sets significant fields (`data_source`); a
+    # measurement that was never inspected is one whose data is yet to be
+    # announced
+    Topography.objects.filter(pk=topo.pk).update(
+        data_source=None, resolution_x=None, data_changed=True
+    )
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
     refreshed = []
@@ -455,6 +612,70 @@ def test_a_backend_result_ends_the_run(broker, backend):
     assert broker == []
 
 
+@pytest.mark.django_db(transaction=True)
+def test_a_backend_result_for_unchanged_data_announces_no_change(broker, backend):
+    """Processed again, e.g. for the files of a new step: the analyses stay."""
+    topo = Topography1DFactory()
+    task_id = _start(topo)
+    result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
+    refreshed = []
+
+    def receiver(sender, instance, **kwargs):
+        refreshed.append(instance.pk)
+
+    post_refresh_cache.connect(receiver, sender=Topography)
+    try:
+        assert Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+    finally:
+        post_refresh_cache.disconnect(receiver, sender=Topography)
+
+    stored = Topography.objects.get(pk=topo.pk)
+    assert stored.task_state == TaskStateModel.SUCCESS
+    assert stored.thumbnail.file.name in result.written_keys()
+    assert refreshed == []
+
+
+@pytest.mark.django_db(transaction=True)
+def test_what_a_failed_run_found_is_announced_by_the_next_that_succeeds(
+    broker, backend
+):
+    topo = Topography1DFactory()
+    # The file is read differently than when it was inspected before
+    Topography.objects.filter(pk=topo.pk).update(resolution_x=topo.resolution_x + 1)
+    refreshed = []
+
+    def receiver(sender, instance, **kwargs):
+        refreshed.append(instance.pk)
+
+    post_refresh_cache.connect(receiver, sender=Topography)
+    try:
+        task_id = _start(topo)
+        result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
+        assert Topography.objects.get(pk=topo.pk).apply_backend_result(
+            task_id, result, error="out of memory"
+        )
+        stored = Topography.objects.get(pk=topo.pk)
+        assert stored.resolution_x == topo.resolution_x
+        assert refreshed == []
+        assert stored.data_changed
+
+        # The next run finds what the row holds by now
+        task_id = _start(topo)
+        result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
+        assert Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+    finally:
+        post_refresh_cache.disconnect(receiver, sender=Topography)
+
+    assert refreshed == [topo.pk]
+    assert not Topography.objects.get(pk=topo.pk).data_changed
+
+
+def _edited(topo):
+    """As after a user changed what the data of `topo` is computed from: the
+    next recorded inspection announces the change (`post_refresh_cache`)."""
+    Topography.objects.filter(pk=topo.pk).update(data_changed=True)
+
+
 def _refuse_in_the_database(sender, instance, **kwargs):
     """A `post_refresh_cache` receiver whose statement the database refuses."""
     with connection.cursor() as cursor:
@@ -464,6 +685,7 @@ def _refuse_in_the_database(sender, instance, **kwargs):
 @pytest.mark.django_db(transaction=True)
 def test_a_run_whose_analyses_cannot_be_invalidated_is_not_recorded(broker, backend):
     topo = Topography1DFactory()
+    _edited(topo)
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
     cleaned_up = []
@@ -501,6 +723,7 @@ def test_a_run_recorded_outside_a_transaction_is_not_recorded_either_if_the_rece
     that the result can be delivered again, rather than recorded without its
     analyses ever being invalidated."""
     topo = Topography1DFactory()
+    _edited(topo)
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
     cleaned_up = []
@@ -526,7 +749,7 @@ def test_a_run_recorded_outside_a_transaction_is_not_recorded_either_if_the_rece
     )
     assert Topography.objects.get(pk=topo.pk).task_state == TaskStateModel.SUCCESS
     (work_left,) = cleaned_up
-    assert topo.thumbnail_id in work_left["manifests"]
+    assert topo.derived_id in work_left["folders"]
 
 
 @pytest.mark.django_db(transaction=True)
@@ -668,6 +891,35 @@ def test_a_result_delivered_twice_is_recorded_once(broker, backend):
     assert again.squeezed_datafile_id == applied.squeezed_datafile_id
     assert again.task_end_time == applied.task_end_time
     assert all(default_storage.exists(key) for key in result.written_keys())
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_result_repeating_part_of_the_applied_one_is_refused(broker):
+    """Recorded as new, it would adopt a file the current folder holds, which
+    retiring that folder would delete."""
+    topo = Topography1DFactory()
+    result, writer = _inspect(Topography.objects.get(pk=topo.pk))
+    assert Topography.objects.get(pk=topo.pk).apply_inspection(
+        result, prefix=writer.prefix
+    )
+    applied = Topography.objects.get(pk=topo.pk)
+
+    # The thumbnail written again under another key, the rest as applied
+    key = default_storage.save(
+        f"{writer.prefix}/retried/thumbnail.jpeg", ContentFile(b"retried")
+    )
+    _thumbnail(result)["key"] = key
+    with pytest.raises(ValueError, match="repeats only some"):
+        Topography.objects.get(pk=topo.pk).apply_inspection(
+            result, prefix=writer.prefix
+        )
+
+    stored = Topography.objects.get(pk=topo.pk)
+    assert stored.derived_id == applied.derived_id
+    assert stored.thumbnail_id == applied.thumbnail_id
+    assert all(
+        default_storage.exists(m.file.name) for m in stored.derived.files.all()
+    )
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1010,9 +1262,8 @@ def test_a_result_is_refused_with_a_folder_that_is_not_the_measurements(
         "other measurement": other.processing_folder(writer.prefix.rsplit("/", 1)[1]),
         "backslash": writer.prefix.replace("/", "\\", 1),
     }[folder]
-    for name, written in result.derived.items():
-        for item in written if isinstance(written, list) else [written]:
-            item["key"] = item["key"].replace(writer.prefix, prefix, 1)
+    for item in result.written_files():
+        item["key"] = item["key"].replace(writer.prefix, prefix, 1)
 
     for record in (
         Topography.objects.get(pk=topo.pk).apply_inspection,
@@ -1390,7 +1641,7 @@ def test_a_malformed_tile_fails_the_run_and_leaves_no_files(broker, backend):
     topo = Topography2DFactory(size_x=1, size_y=1)
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
-    result.derived["deepzoom"].append({"filename": "dzi_files/0/9_9.jpg"})
+    result.derived["deepzoom"]["files"].append({"filename": "dzi_files/0/9_9.jpg"})
 
     with pytest.raises(ValueError):
         Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
@@ -1605,6 +1856,7 @@ def test_a_result_recorded_twice_in_one_run_keeps_its_files(broker, backend):
 def test_a_recorded_result_invalidates_analyses_however_the_run_ends(broker, backend):
     """The custodian fails the run between recording its result and its end."""
     topo = Topography1DFactory()
+    _edited(topo)
     old_thumbnail = topo.thumbnail_id
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
@@ -1823,16 +2075,14 @@ def test_a_retried_attempt_cannot_touch_the_files_of_the_one_recorded(
     assert sorted(_run_folder(topo, task_id)) == sorted(first.written_keys())
 
 
-def test_a_long_file_name_gets_a_squeezed_file_with_a_name_that_fits(tmp_path):
+def test_the_squeezed_file_has_a_fixed_name_whatever_the_data_file(tmp_path):
     writer = LocalWriter(str(tmp_path))
     with open(os.path.join(FIXTURE_DATA_DIR, "10x10.txt"), "rb") as source:
         result = processing.inspect_datafile(
             source, _parameters(filename="m" * 250 + ".txt"), writer
         )
 
-    name = result.derived["squeezed_datafile"]["filename"]
-    assert len(name) == processing.MAX_FILENAME_LENGTH
-    assert name.endswith("-squeezed.nc")
+    assert _files(result, "squeezed") == ["squeezed.nc"]
 
 
 @pytest.mark.django_db(transaction=True)
