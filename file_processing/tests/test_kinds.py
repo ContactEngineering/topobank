@@ -1,4 +1,4 @@
-"""The measurement adapters (`topobank.manager.kinds`)."""
+"""The measurement adapters (`topobank_file_processing.kinds`)."""
 
 import types
 
@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from SurfaceTopography import NonuniformLineScan, Topography, UniformLineScan
 
-from topobank.manager import kinds
+from topobank_file_processing import kinds
 
 
 def _channel(dim, unit="um", is_uniform=True):

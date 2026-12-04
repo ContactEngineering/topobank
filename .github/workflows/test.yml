@@ -123,4 +123,52 @@ jobs:
 
     - name: Test
       run: |
-        pytest -v --cov=topobank --cov-config=.coveragerc --cov-report=term-missing --cov-report=xml --cov-fail-under=80
+        pytest -v --cov=topobank --cov=topobank_file_processing --cov-config=.coveragerc --cov-report=term-missing --cov-report=xml --cov-fail-under=80
+
+  # `topobank_file_processing` is the processing code a runtime without Django
+  # installs alone. This job installs just that distribution, without its
+  # extras, and checks that it imports and runs with nothing of topobank.
+  file-processing:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+
+    steps:
+    - name: Checkout source code
+      uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.11'
+
+    - name: Install the distribution alone
+      run: |
+        pip install "./file_processing[dev]"
+
+    # Not from the repository root, where `topobank` is importable as a folder
+    - name: Check that neither Django nor topobank is installed
+      working-directory: file_processing
+      run: |
+        python - <<'EOF'
+        import importlib.util
+
+        present = [
+            name
+            for name in ("django", "celery", "topobank")
+            if importlib.util.find_spec(name) is not None
+        ]
+        if present:
+            raise SystemExit(f"Installed along with the package: {present}")
+        EOF
+
+    - name: Check the imports of the package
+      working-directory: file_processing
+      run: |
+        lint-imports
+
+    - name: Test
+      working-directory: file_processing
+      run: |
+        pytest -v
