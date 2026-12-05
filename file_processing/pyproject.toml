@@ -29,8 +29,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Writing the zoomable height pyramid (`pyramid.ozx`) of the deep zoom step
+# The step `pyramid`, which writes the zoomable height pyramid (`pyramid.ozx`)
 pyramid = ["SurfaceTopography[zarr]>=1.29.0"]
+# `S3Storage`
+s3 = ["boto3"]
 dev = ["pytest", "import-linter"]
 
 [project.urls]
@@ -58,6 +60,7 @@ include_external_packages = true
 
 [[tool.importlinter.contracts]]
 name = "The processing code imports no Django, no task queue and no topobank"
+# boto3 is imported by `s3.S3Storage` alone, and only when it is given no client
 type = "forbidden"
 source_modules = ["topobank_file_processing"]
-forbidden_modules = ["django", "celery", "ray", "topobank", "storages", "boto3"]
+forbidden_modules = ["django", "celery", "ray", "topobank", "storages"]

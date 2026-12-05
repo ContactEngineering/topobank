@@ -1,40 +1,54 @@
 """Derived files in Django's file storage: writing, listing and deleting them.
 
-`StorageWriter` is the writer `Topography.refresh_cache` hands to
-`topobank_file_processing.inspection.inspect_datafile`. Listing and batch
-deletion are what cleaning up after a processing run needs.
+`DjangoStorage` is the storage `Topography.refresh_cache` hands to
+`topobank_file_processing.handler.run`. Listing and batch deletion are what
+cleaning up after a processing run needs; a run itself does neither.
 """
 
 import logging
 import os
 import posixpath
+import shutil
 
 _log = logging.getLogger(__name__)
 
 
-class StorageWriter:
-    """Writes derived files under a prefix of a Django storage backend."""
+class DjangoStorage:
+    """A Django storage backend as the storage of a processing run
+    (`topobank_file_processing.storage.Storage`)."""
 
-    def __init__(self, storage, prefix):
+    def __init__(self, storage):
         self.storage = storage
-        self.prefix = prefix.rstrip("/")
-        self.keys = []
 
-    def save(self, name, path):
-        # Cleaned as a file field cleans the names of uploads
-        key = self.storage.generate_filename(f"{self.prefix}/{name}")
+    def download(self, key, path):
+        try:
+            with self.storage.open(key, "rb") as source, open(path, "wb") as target:
+                shutil.copyfileobj(source, target)
+        except FileNotFoundError:
+            raise
+        except Exception as exc:
+            # An object store reports a missing object only once it is read,
+            # with an error of its client (botocore's `ClientError`)
+            response = getattr(exc, "response", None)
+            error = response.get("Error", {}) if isinstance(response, dict) else {}
+            if str(error.get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
+                raise FileNotFoundError(key) from exc
+            raise
+
+    def upload(self, path, key):
         with open(path, "rb") as fobj:
-            key = self.storage.save(key, fobj)
-        self.keys.append(key)
-        return {"key": key, "size": os.path.getsize(path)}
+            stored = self.storage.save(key, fobj)
+        if stored != key:
+            # The backend stored it under another name: the key is taken, or
+            # not one the backend accepts as it is. A run writes into a folder
+            # of its own, under names cleaned before, so neither should happen.
+            delete_keys(self.storage, [stored])
+            raise OSError(f"The storage did not store '{key}' under its key.")
+        return os.path.getsize(path)
 
-    def delete(self, keys=None):
-        """Delete `keys` (by default all) that were stored; failures are logged,
-        never raised."""
-        keys = list(self.keys if keys is None else keys)
+    def delete(self, keys):
+        """Delete `keys`; failures are logged, never raised."""
         delete_keys(self.storage, keys)
-        deleted = set(keys)
-        self.keys = [key for key in self.keys if key not in deleted]
 
 
 # The most keys an object store deletes in one request
