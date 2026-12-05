@@ -7,8 +7,9 @@ import numpy as np
 import pytest
 from SurfaceTopography import Topography as STTopography
 from SurfaceTopography import UniformLineScan
+from topobank_file_processing import rendering
 
-from topobank.manager import kinds, processing
+from topobank.manager import kinds
 from topobank.manager.models import Topography
 from topobank.testing.factories import Topography2DFactory
 
@@ -85,7 +86,8 @@ def test_refresh_cache_renders_images_but_not_data_detrended(settings, mocker):
     settings.TOPOBANK_VISUALIZATION_DETREND_MODE = "height"
     adapter = kinds.get_adapter("topography-map")
     render_thumbnail = mocker.spy(adapter, "render_thumbnail")
-    render_deepzoom = mocker.patch.object(processing, "write_deepzoom")
+    # Patched where it is defined: the adapter imports it from there
+    render_deepzoom = mocker.patch.object(rendering, "write_deepzoom")
 
     topo = Topography2DFactory(size_x=1, size_y=1, detrend_mode="center")
 

@@ -132,14 +132,14 @@ Task processing
       - :code:`None`
       - Dotted path of a callable ``backend(topography, task_id)`` that runs the processing of a
         measurement instead of the Celery task, e.g. on a serverless function. The backend runs
-        ``topobank.manager.processing.inspect_datafile``, writes the derived files under
+        ``topobank_file_processing.inspection.inspect_datafile``, writes the derived files under
         ``Topography.processing_folder(task_id)`` and ends the run through
         ``Topography.apply_backend_result``. ``None`` processes in the Celery worker.
     * - :code:`TOPOBANK_PROCESSING_STEPS`
       - list
       - :code:`['squeezed', 'thumbnail', 'deepzoom']`
       - The processing steps that derive files from each measurement's data file
-        (``topobank.manager.steps``), by the name of a built-in step or the import path of a step
+        (``topobank_file_processing.steps``), by the name of a built-in step or the import path of a step
         provided by another package. ``squeezed`` always runs. The files of all steps go into the
         measurement's ``derived`` folder under names fixed by the steps. A step applies to the kinds of
         measurement it chooses (``deepzoom`` to maps only). After a step is added, or its version or

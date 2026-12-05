@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[project]
+dynamic = ["version"]
+name = "topobank-file-processing"
+description = "Processing of topography data files for topobank, without Django"
+requires-python = ">=3.11.0"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [
+    { name = "Gunner Clary", email = "gunner.clary@surface.design" },
+    { name = "Lars Pastewka", email = "lars.pastewka@imtek.uni-freiburg.de" },
+]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "numpy",
+    "SurfaceTopography>=1.29.0",
+    "matplotlib",
+    "Pillow",
+]
+
+[project.optional-dependencies]
+# Writing the zoomable height pyramid (`pyramid.ozx`) of the deep zoom step
+pyramid = ["SurfaceTopography[zarr]>=1.29.0"]
+dev = ["pytest", "import-linter"]
+
+[project.urls]
+repository = "https://github.com/ContactEngineering/topobank"
+
+# The version is the one of topobank: both are built from the same tag
+[tool.hatch.version]
+source = "vcs"
+raw-options = { root = ".." }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/topobank_file_processing"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "README.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+# `lint-imports` (run in this folder) keeps the package free of what a
+# processing runtime does not have
+[tool.importlinter]
+root_package = "topobank_file_processing"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "The processing code imports no Django, no task queue and no topobank"
+type = "forbidden"
+source_modules = ["topobank_file_processing"]
+forbidden_modules = ["django", "celery", "ray", "topobank", "storages", "boto3"]

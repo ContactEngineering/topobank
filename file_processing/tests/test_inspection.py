@@ -1,0 +1,245 @@
+"""`inspect_datafile`: the compute half of processing a measurement.
+
+It reads a data file and writes the derived files through a writer, without a
+database and without Django. What it returns survives JSON, since the half that
+records it (`Topography.apply_inspection`, in topobank) may run in another
+process.
+"""
+
+import io
+import json
+import os
+import subprocess
+import sys
+from unittest import mock
+
+import pytest
+
+from topobank_file_processing import inspection, kinds, schemas
+
+from fp_helpers import FIXTURE_DATA_DIR, LocalWriter
+from fp_helpers import parameters as _parameters
+
+
+def _files(result, step):
+    """The names of the files `step` wrote, as an inspection `result` holds them."""
+    return [item["filename"] for item in result.derived[step]["files"]]
+
+
+def _thumbnail(result):
+    (item,) = result.derived["thumbnail"]["files"]
+    return item
+
+
+def test_inspection_reads_through_the_adapter_of_the_kind(tmp_path):
+    """An adapter decides how its kind is read; the steps get what it read."""
+    adapter_class = type(kinds.get_adapter("topography-map"))
+    real_read = adapter_class.read
+    reads = []
+
+    def read(self, reader, params, **kwargs):
+        data = real_read(self, reader, params, **kwargs)
+        reads.append(data)
+        return data
+
+    writer = LocalWriter(str(tmp_path))
+    with mock.patch.object(adapter_class, "read", read):
+        with open(os.path.join(FIXTURE_DATA_DIR, "10x10.txt"), "rb") as source:
+            result = inspection.inspect_datafile(source, _parameters(), writer)
+
+    assert len(reads) == 1
+    assert result.complete
+
+
+class _SpectrumChannel:
+    """A channel that holds no heights: zero-dimensional, with data in a unit
+    of its own."""
+
+    name = "spectrum"
+    index = 0
+    dim = 0
+    unit = ("eV", "counts")
+    physical_sizes = None
+    height_scale_factor = None
+    info = {}
+
+
+class _SpectrumReader:
+    channels = [_SpectrumChannel()]
+    default_channel = channels[0]
+
+    def format(self):
+        return "test-spectrum"
+
+
+def test_a_registered_adapter_decides_which_channels_are_imported(tmp_path):
+    """A kind for another modality is asked before the checks that only heights
+    pass; the height-specific fields are left alone for it."""
+    read = []
+
+    @kinds.register_adapter
+    class Spectrum(kinds.MeasurementAdapter):
+        class Meta:
+            name = "test-spectrum"
+
+        @classmethod
+        def claims_channel(cls, channel):
+            return channel.dim == 0
+
+        def read(self, reader, params, apply_filters=True, with_instrument_info=True):
+            read.append(params.kind)
+            return object()
+
+    try:
+        writer = LocalWriter(str(tmp_path))
+        with mock.patch.object(
+            inspection, "get_topography_reader", return_value=_SpectrumReader()
+        ):
+            result = inspection.inspect_datafile(
+                io.BytesIO(b""), _parameters(steps=()), writer
+            )
+    finally:
+        kinds.unregister_adapter("test-spectrum")
+
+    assert result.fields["kind"] == "test-spectrum"
+    assert read == ["test-spectrum"]
+    for name in ("unit", "unit_editable", "height_scale", "detrend_parameters"):
+        assert name not in result.fields
+
+
+def test_a_channel_no_adapter_claims_is_reported_as_before(tmp_path):
+    writer = LocalWriter(str(tmp_path))
+    with mock.patch.object(
+        inspection, "get_topography_reader", return_value=_SpectrumReader()
+    ):
+        with pytest.raises(NotImplementedError, match="not height"):
+            inspection.inspect_datafile(io.BytesIO(b""), _parameters(), writer)
+
+
+def test_inspection_needs_no_database(tmp_path):
+    """No `django_db` mark: any query would fail the test."""
+    # The deep zoom step writes the height pyramid, which needs the extra
+    pytest.importorskip("zarr")
+    writer = LocalWriter(str(tmp_path))
+    with open(os.path.join(FIXTURE_DATA_DIR, "10x10.txt"), "rb") as source:
+        result = inspection.inspect_datafile(source, _parameters(), writer)
+
+    assert result.fields["resolution_x"] == 10
+    assert result.fields["resolution_y"] == 10
+    assert result.fields["kind"] == "topography-map"
+    assert result.complete
+    assert _files(result, "thumbnail") == ["thumbnail.jpeg"]
+    assert _files(result, "squeezed") == ["squeezed.nc"]
+    assert "dzi.json" in _files(result, "deepzoom")
+    assert "pyramid.ozx" in _files(result, "deepzoom")
+    assert {name: entry["version"] for name, entry in result.derived.items()} == {
+        "deepzoom": "2",
+        "squeezed": "1",
+        "thumbnail": "1",
+    }
+    for key in result.written_keys():
+        assert os.path.getsize(os.path.join(str(tmp_path), key)) > 0
+
+
+def test_a_line_scan_has_no_deep_zoom_images(tmp_path):
+    writer = LocalWriter(str(tmp_path))
+    with open(os.path.join(FIXTURE_DATA_DIR, "line_scan_1.asc"), "rb") as source:
+        result = inspection.inspect_datafile(
+            source, _parameters(filename="line_scan_1.asc", size_y=None), writer
+        )
+
+    assert "deepzoom" not in result.derived
+    assert result.fields["resolution_y"] is None
+    # The fixture's positions are given explicitly
+    assert result.fields["kind"] == "nonuniform-line-scan"
+
+
+def test_incomplete_metadata_writes_no_derived_files(tmp_path):
+    writer = LocalWriter(str(tmp_path))
+    with open(os.path.join(FIXTURE_DATA_DIR, "10x10.txt"), "rb") as source:
+        result = inspection.inspect_datafile(
+            source, _parameters(size_x=None, size_y=None), writer
+        )
+
+    assert result.derived == {}
+    assert writer.keys == []
+    assert result.fields["size_editable"] is True
+
+
+def test_a_failed_inspection_carries_what_it_found(tmp_path):
+    writer = LocalWriter(str(tmp_path))
+    result = schemas.InspectionResult()
+    with mock.patch.object(
+        inspection, "undefined_data_fraction", side_effect=RuntimeError("broken")
+    ):
+        with open(os.path.join(FIXTURE_DATA_DIR, "10x10.txt"), "rb") as source:
+            with pytest.raises(RuntimeError, match="broken"):
+                inspection.inspect_datafile(
+                    source, _parameters(), writer, result=result
+                )
+
+    assert result.fields["resolution_x"] == 10
+
+
+def test_the_deep_zoom_images_share_one_folder(tmp_path):
+    """The descriptor and its tiles keep their relative layout in storage."""
+    # The deep zoom step writes the height pyramid, which needs the extra
+    pytest.importorskip("zarr")
+    writer = LocalWriter(str(tmp_path))
+    with open(os.path.join(FIXTURE_DATA_DIR, "10x10.txt"), "rb") as source:
+        result = inspection.inspect_datafile(source, _parameters(), writer)
+
+    for item in result.derived["deepzoom"]["files"]:
+        assert item["key"] == item["filename"]
+
+
+def test_parameters_survive_json():
+    params = _parameters(visualization_detrend_mode="height")
+
+    restored = schemas.InspectionParameters.from_dict(
+        json.loads(json.dumps(params.to_dict()))
+    )
+
+    assert restored == params
+
+
+def test_the_package_imports_neither_django_nor_topobank():
+    env = {k: v for k, v in os.environ.items() if k != "DJANGO_SETTINGS_MODULE"}
+    loaded = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, topobank_file_processing.inspection; "
+            "print(sorted(m for m in ('celery', 'django', 'topobank') "
+            "if m in sys.modules))",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert loaded.stdout.strip() == "[]"
+
+
+def test_a_first_inspection_reads_with_the_instrument_of_the_file(tmp_path):
+    """The tip radius the file gives determines the reliability cutoff."""
+    writer = LocalWriter(str(tmp_path))
+    params = _parameters(
+        filename="dektak-1.csv", data_source=None, size_x=None, size_y=None,
+        unit=None,
+    )
+    with open(os.path.join(FIXTURE_DATA_DIR, "dektak-1.csv"), "rb") as source:
+        result = inspection.inspect_datafile(source, params, writer)
+
+    assert result.fields["instrument_type"] == "contact-based"
+    assert result.fields["short_reliability_cutoff"] is not None
+
+
+def test_a_stream_that_was_read_already_is_read_from_the_start(tmp_path):
+    writer = LocalWriter(str(tmp_path))
+    with open(os.path.join(FIXTURE_DATA_DIR, "10x10.txt"), "rb") as source:
+        source.read()
+        result = inspection.inspect_datafile(source, _parameters(), writer)
+
+    assert result.fields["resolution_x"] == 10

@@ -65,7 +65,7 @@ TOPOBANK_PROCESSING_STORAGE_PREFIX = "data-lake/processing"
 #: invocation, say) and returns, and an exception it raises fails the run. The
 #: backend takes what it needs at that point
 #: (``Topography.inspection_parameters``), inspects the data file with
-#: ``topobank.manager.processing.inspect_datafile``, writing the derived files
+#: ``topobank_file_processing.inspection.inspect_datafile``, writing the derived files
 #: in a folder of its own for each attempt within
 #: ``Topography.processing_folder(task_id)``, so that a retried attempt cannot
 #: touch the files of one that was recorded, and ends the run with
@@ -81,7 +81,7 @@ TOPOBANK_PROCESSING_STORAGE_PREFIX = "data-lake/processing"
 TOPOBANK_PROCESSING_BACKEND = None
 
 # The processing steps that derive files from each measurement's data file
-# (`topobank.manager.steps`), by the name of a built-in step ("squeezed",
+# (`topobank_file_processing.steps`), by the name of a built-in step ("squeezed",
 # "thumbnail", "deepzoom") or the import path of a step. "squeezed" always runs.
 # The files go into the measurement's `derived` folder.
 TOPOBANK_PROCESSING_STEPS = ["squeezed", "thumbnail", "deepzoom"]

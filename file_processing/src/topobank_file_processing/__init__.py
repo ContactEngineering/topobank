@@ -1,0 +1,22 @@
+"""Processing a measurement's data file, without Django.
+
+Given the data file of a measurement and the parameters its user set, this
+package finds the file's metadata and writes its derived files (squeezed
+datafile, thumbnail, deep zoom images, and whatever steps a deployment adds).
+It is the code a processing runtime needs: a Celery worker, or a container
+elsewhere that holds no Django, no database and nothing of topobank.
+
+It imports only the standard library, NumPy, Pillow, Matplotlib and
+SurfaceTopography. topobank decides where processing runs and records what it
+finds; `topobank.manager.processing`, `.kinds` and `.steps` re-export this
+package under the names it had there.
+
+- `schemas`: `InspectionParameters`, `InspectionResult`
+- `files`: names of the derived files
+- `readers`: opening and reading a data file
+- `kinds`: measurement kinds and their adapters
+- `metadata`: bandwidth, detrending, undefined data
+- `rendering`: thumbnail and deep zoom writers
+- `steps`: the processing steps that write derived files
+- `inspection`: `inspect_datafile`, the whole of it
+"""
