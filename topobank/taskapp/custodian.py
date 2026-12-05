@@ -342,6 +342,21 @@ def reap_lost_tasks(
         else timedelta(minutes=int(min_age_minutes))
     )
 
+    # Runs whose result is in storage, but was never recorded (its
+    # notification lost), are recorded rather than failed as lost
+    recorded = 0
+    if not dry_run:
+        for model in task_state_models():
+            try:
+                recorded += model.sweep_unrecorded_results() or 0
+            except Exception:
+                _log.exception(
+                    "Custodian: could not record the stored results of %s.",
+                    model.__name__,
+                )
+        if recorded:
+            _log.info("Custodian: recorded %d stored result(s).", recorded)
+
     live = live_task_ids()
     if live is None:
         _log.warning(
@@ -421,4 +436,5 @@ def reap_lost_tasks(
         "candidates": len(candidates),
         "failed": failed,
         "abandoned_waiters": abandoned,
+        "recorded": recorded,
     }

@@ -7,6 +7,7 @@ import json
 import logging
 import posixpath
 import re
+import warnings
 from collections import defaultdict
 from copy import deepcopy
 from typing import List
@@ -33,11 +34,11 @@ from django.db import models, transaction
 from django.db.models import Q, Value
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
-from django.utils.module_loading import import_string
 from SurfaceTopography.Container.SurfaceContainer import SurfaceContainer
 from SurfaceTopography.IO import ReaderBase
 from SurfaceTopography.Metadata import InstrumentParametersModel
 from SurfaceTopography.Support.UnitConversion import length_units
+from topobank_file_processing.schemas import RunReport, validate_report
 
 from ..authorization import get_permission_model
 from ..authorization.mixins import PermissionMixin
@@ -267,7 +268,7 @@ def _validate_inspected_values(result):
 
     For a result from another process: each value must be one its field accepts.
     The measurement's channel must be one of the channels found. Checked where
-    such a result comes in (`Topography.apply_backend_result`); what an
+    such a result comes in (`Topography.record_report`); what an
     inspection in this process found is recorded as the reader reported it.
     """
     for name, value in result.fields.items():
@@ -337,7 +338,7 @@ def _processing_folder(owner, run):
 def _queue_clean_up_run(work_left):
     """Queue `Topography.clean_up_run` for `work_left` as a Celery task.
 
-    The default `clean_up` of `Topography.apply_backend_result`. Cleans up right
+    The default `clean_up` of `Topography.record_report`. Cleans up right
     here instead if the task cannot be queued, rather than leave the files.
     """
     from .tasks import clean_up_processing_run
@@ -1302,14 +1303,18 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         # `refresh_cache` saves the fields it changed itself
         return TaskStateModel.TASK_RESULT_FIELDS
 
+    @classmethod
+    def sweep_unrecorded_results(cls):
+        # Where runs report by storing `result.json` (see `backends`)
+        from .backends import sweep_unrecorded_results
+
+        return sweep_unrecorded_results()
+
     def task_backend(self):
         # `TOPOBANK_PROCESSING_BACKEND` runs the processing elsewhere
-        path = getattr(
-            settings,
-            "TOPOBANK_PROCESSING_BACKEND",
-            defaults.TOPOBANK_PROCESSING_BACKEND,
-        )
-        return None if path is None else import_string(path)
+        from .backends import configured_backend
+
+        return configured_backend()
 
     def save(self, *args, **kwargs):
         """Save the measurement, and process it again if that is called for.
@@ -2168,23 +2173,30 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             reraise=(SoftTimeLimitExceeded,),
         )
         result = report.result
-        try:
-            if report.exception is not None:
-                # A data file missing in storage is reported to the admins
+        if report.failed:
+            try:
+                # Records what the run found, without its files, and raises
+                # the error that failed it; a data file missing in storage is
+                # reported to the admins
                 with missing_file_guard(self.datafile):
-                    raise report.exception
+                    self._record_report(report, folder)
+            finally:
+                # The run deleted the files of its steps; its report is
+                # referenced by nothing
+                storage.delete(result.written_keys())
+        try:
             # The result and the signal that announces the change are one
-            # transaction, as in `apply_backend_result`: a receiver that fails
-            # (the analyses of the measurement not invalidated) rolls the
-            # recording back, and with it the note that the change is yet to
-            # be announced (`data_changed`)
+            # transaction, as in `record_report`: a receiver that fails (the
+            # analyses of the measurement not invalidated) rolls the recording
+            # back, and with it the note that the change is yet to be
+            # announced (`data_changed`)
             derived = {
                 f"{name}_id": getattr(self, f"{name}_id")
                 for name in self._DERIVED_FIELDS
             }
             try:
                 with transaction.atomic():
-                    saved = self.apply_inspection(result, prefix=folder)
+                    saved = self._record_report(report, folder)
                     if saved and self._inspection_changed_data:
                         self._announcement_owed = True
                         _log.debug(
@@ -2202,13 +2214,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 # folder to hold the run's report
                 storage.delete(result.written_keys())
         except Exception:
-            # Whether the inspection, recording it or announcing it failed, the
-            # files it wrote are referenced by nothing and must go. What it
-            # found is still recorded, without them.
+            # Whether recording or announcing failed, the files the run wrote
+            # are referenced by nothing and must go. What it found is still
+            # recorded, without them.
             storage.delete(result.written_keys())
-            self._record_failed_inspection_safely(
-                InspectionResult(fields=result.fields), folder
-            )
+            self._record_partial(result, folder)
             raise
         finally:
             self._announcement_owed = False
@@ -2225,20 +2235,55 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             parameters=self.inspection_parameters(filename=self.datafile.filename),
         )
 
-    def _record_failed_inspection_safely(self, result, prefix):
-        """`record_failed_inspection`, without masking the inspection's error.
+    def _record_report(self, report, prefix, retired=None, checked=False):
+        """Record the run `report` describes, whose files are in the run folder
+        `prefix`: the one recording path of every run, in this process
+        (`refresh_cache`) or elsewhere (`record_report`).
 
-        The error is the task's result, so nothing here may replace it: a failure
-        of this itself (e.g. a database transaction the error has already broken)
-        is only logged.
+        A run that failed has what it found recorded, without files (see
+        `_record_partial`), and its error raised: the error itself, for a run
+        in this process (`RunReport.exception`), else a `TaskBackendError`
+        with the run's message and traceback. A run that succeeded is recorded
+        in a savepoint (`apply_inspection`), its replaced files added to
+        `retired` if given; returns whether it was. The values of a `checked`
+        report, from another process, are checked first (a ValueError).
         """
+        result = report.result
+        if report.failed:
+            self._record_partial(result, prefix, checked=checked)
+            if report.exception is not None:
+                raise report.exception
+            raise TaskBackendError(
+                report.error.get("message") or "The processing failed.",
+                report.error.get("traceback"),
+            )
+        if result is None:
+            raise ValueError("A run that did not fail hands back its result.")
+        if checked:
+            _validate_inspected_values(result)
+        with transaction.atomic():
+            return self.apply_inspection(result, prefix=prefix, retired=retired)
+
+    def _record_partial(self, result, prefix, checked=False):
+        """Record the fields a run that failed found (`record_failed_inspection`),
+        in a savepoint, without masking the run's error: a failure of this
+        itself (a value refused, a transaction the error has broken) is only
+        logged. Values of a `checked` result, from another process, are
+        checked first."""
+        if result is None:
+            return
+        found = InspectionResult(fields=result.fields, version=result.version)
         try:
-            self.record_failed_inspection(result, prefix=prefix)
-        except Exception:
-            _log.exception(
-                "refresh_cache: recording the failed inspection of topography %s "
-                "failed as well",
+            if checked:
+                _validate_inspected_values(found)
+            with transaction.atomic():
+                self.record_failed_inspection(found, prefix=prefix)
+        except Exception as exc:
+            # The run's error is what matters, not this one
+            _log.warning(
+                "Not recording what the failed run of topography %s found: %s",
                 self.id,
+                exc,
             )
 
     def _own_run_folder(self, prefix):
@@ -2443,7 +2488,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             self._record_steps(result)
             self._inspection_changed_data = announce
             if retired_to is not None:
-                # The caller deletes them (see `apply_backend_result`)
+                # The caller deletes them (see `record_report`)
                 retired_to.extend(retired)
             else:
                 transaction.on_commit(lambda: _delete_all(retired))
@@ -2483,69 +2528,101 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             )
         transaction.on_commit(lambda: delete_keys(default_storage, sorted(keys)))
 
-    def apply_backend_result(
-        self, task_id, result=None, error=None, traceback=None, clean_up=None
-    ):
-        """End the run `task_id` that the processing backend carried out.
+    def record_report(self, report, clean_up=None):
+        """End the run that `report` (a `RunReport`, or its dict) describes,
+        carried out by the processing backend: the run `report.task_id` of
+        this measurement, its files in a folder of their own for each attempt
+        within `processing_folder(task_id)`.
 
-        `result` is the `InspectionResult` the backend found, with its files in
-        `processing_folder(task_id)` (in a folder of their own for each
-        attempt). `error` is the message of an inspection that failed, and
-        `traceback` the backend's account of it; what its `result` (if any)
-        found is recorded all the same, without its files. A result for a run
-        that is no longer in progress (superseded by a newer dispatch, failed as
-        lost, or ended already) is discarded, and so are the files of a result
-        that cannot be recorded.
+        The report is checked first (`validate_report`, its folder within the
+        run's, its values): a report that is none fails the run, and the
+        ValueError is raised. A run that failed is recorded as failed, with
+        what it found but without its files. A report for a run that is no
+        longer in progress (superseded by a newer dispatch, failed as lost, or
+        ended already) is discarded, and so are the files of one that cannot be
+        recorded.
 
-        Recording does not touch storage: the result's files are confined to the
-        run's folder, and one that was never stored is found when it is read.
-        Cleaning up afterwards -- deleting the derived files the result replaces,
-        and whatever else the run stored -- may take a while: it is described by
-        a JSON-safe dict handed, once the transaction commits, to `clean_up`,
-        which runs `Topography.clean_up_run` with it. By default that is queued as
-        a Celery task (`tasks.clean_up_processing_run`).
+        Recording does not touch storage: the files are confined to the run's
+        folder, and one that was never stored is found when it is read.
+        Cleaning up afterwards -- deleting the derived files the report
+        replaces, and whatever else the run stored -- may take a while: it is
+        described by a JSON-safe dict handed, once the transaction commits, to
+        `clean_up`, which runs `Topography.clean_up_run` with it. By default
+        that is queued as a Celery task (`tasks.clean_up_processing_run`).
 
         The end of the run, its result and the signal that announces the change
         (`post_refresh_cache`) are one transaction: a receiver that fails (the
         analyses of the measurement not invalidated) fails the recording, which
         is rolled back, the run stays in progress, and the caller can deliver
-        the result again. Returns whether the end of the run was recorded here.
-        See `TOPOBANK_PROCESSING_BACKEND`.
+        the report again. Returns whether the end of the run was recorded here.
+        See `TOPOBANK_PROCESSING_BACKEND` and `topobank.manager.backends`.
         """
+        if isinstance(report, dict):
+            report = RunReport.from_dict(report)
+        task_id = _run_id(report.task_id)
+        if report.measurement != self.pk:
+            raise ValueError(
+                f"The report of measurement {report.measurement!r} is not one of "
+                f"topography {self.id}."
+            )
+
+        def check():
+            validate_report(report)
+            if not _confined_key(report.target, self.processing_folder(task_id)):
+                raise ValueError(
+                    f"The report names the folder '{report.target}', which is not "
+                    f"one of run {task_id}."
+                )
+
+        return self._end_backend_run(task_id, report, clean_up, check=check)
+
+    def apply_backend_result(
+        self, task_id, result=None, error=None, traceback=None, clean_up=None
+    ):
+        """End the run `task_id` with the `result` the backend found, or the
+        `error` (and `traceback`) that failed it.
+
+        Deprecated: a backend hands its report to `record_report`.
+        """
+        warnings.warn(
+            "Topography.apply_backend_result is deprecated; hand the run's report "
+            "to Topography.record_report.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         task_id = _run_id(task_id)
+        report = RunReport(
+            target=self.processing_folder(task_id),
+            result=result,
+            error=None
+            if error is None
+            else {
+                "exception_class_path": "",
+                "message": str(error),
+                "traceback": traceback or "",
+            },
+            task_id=task_id,
+            measurement=self.pk,
+        )
+        return self._end_backend_run(task_id, report, clean_up)
+
+    def _end_backend_run(self, task_id, report, clean_up=None, check=None):
+        """End the run `task_id` with `report` (see `record_report`), after
+        `check`, which raises a ValueError for a report that is none."""
         prefix = self.processing_folder(task_id)
         # Whether `apply_inspection` recorded the result
         settled = []
 
         def work():
-            # The result comes from another process: its values are checked
-            # here, as `apply_inspection` checks its fields and files. Each
-            # recording runs in a savepoint, so that a statement the database
-            # refuses leaves the transaction usable for recording the failure.
-            if error is not None:
-                if result is not None:
-                    found = InspectionResult(fields=result.fields, version=result.version)
-                    try:
-                        _validate_inspected_values(found)
-                        with transaction.atomic():
-                            self.record_failed_inspection(found, prefix=prefix)
-                    except Exception as exc:
-                        # The backend's error is the run's, not this one
-                        _log.warning(
-                            "Not recording the partial result of failed run %s of "
-                            "topography %s: %s",
-                            task_id,
-                            self.id,
-                            exc,
-                        )
-                raise TaskBackendError(error, traceback)
-            if result is None:
-                raise ValueError("A run that did not fail hands back its result.")
-            _validate_inspected_values(result)
-            with transaction.atomic():
-                settled.append(
-                    self.apply_inspection(result, prefix=prefix, retired=retired)
-                )
+            if check is not None:
+                check()
+            # The report comes from another process: its values are checked
+            # (`checked`). Each recording runs in a savepoint, so that a
+            # statement the database refuses leaves the transaction usable for
+            # recording the failure.
+            settled.append(
+                self._record_report(report, prefix, retired=retired, checked=True)
+            )
 
         # The files the result replaces, deleted once the end of the run is
         # recorded (see `clean_up_run`)
@@ -2588,7 +2665,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
 
     @staticmethod
     def clean_up_run(work_left):
-        """Clean up after a run that `apply_backend_result` ended.
+        """Clean up after a run that `record_report` ended.
 
         Deletes the derived manifests and folders the run's result replaced, and
         whatever the run stored that its measurement does not reference (see

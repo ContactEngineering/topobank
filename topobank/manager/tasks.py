@@ -169,7 +169,7 @@ def import_container_from_url(user, url, tag=None):
 
 @app.task
 def clean_up_processing_run(work_left):
-    """Clean up after a run that `Topography.apply_backend_result` ended.
+    """Clean up after a run that `Topography.record_report` ended.
 
     See `Topography.clean_up_run`, which this runs in a worker, away from the
     request that recorded the run.

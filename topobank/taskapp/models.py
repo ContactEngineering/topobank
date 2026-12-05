@@ -716,6 +716,14 @@ class TaskStateModel(models.Model):
         """
         return None
 
+    @classmethod
+    def sweep_unrecorded_results(cls):
+        """Record the results of runs on the task backend that are in storage but
+        were never recorded, so that the custodian does not fail those runs as
+        lost. Called by the custodian before it looks for lost runs; returns the
+        number of runs ended. Does nothing by default."""
+        return 0
+
     def task_lost(self, task_id=None):
         """Called once the custodian has failed this instance's run `task_id`
         (by default the row's current one) as lost, to clean up after it. Does
