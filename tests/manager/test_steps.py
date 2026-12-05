@@ -11,6 +11,7 @@ from topobank.files.models import Manifest, ManifestSet
 from topobank.manager import processing, steps
 from topobank.manager.models import Topography
 from topobank.manager.reprocessing import outdated_topographies
+from topobank.manager.steps import DEEPZOOM_FILENAME, SQUEEZED_FILENAME
 from topobank.testing.factories import Topography1DFactory, Topography2DFactory
 
 MARKER = "tests.manager.test_steps.MarkerStep"
@@ -82,7 +83,7 @@ def test_a_step_that_does_not_apply_to_the_kind_does_not_run(marker):
         "squeezed",
         "thumbnail",
     ]
-    assert topo.deepzoom is None
+    assert topo.derived_file(DEEPZOOM_FILENAME) is None
 
 
 @pytest.mark.django_db
@@ -91,7 +92,7 @@ def test_the_squeezed_file_is_always_written(settings):
     topo = Topography2DFactory(size_x=1, size_y=1)
 
     assert _names(topo) == ["squeezed.nc", "thumbnail.jpeg"]
-    assert topo.deepzoom is None
+    assert topo.derived_file(DEEPZOOM_FILENAME) is None
 
 
 @pytest.mark.django_db
@@ -100,7 +101,7 @@ def test_a_failed_optional_step_leaves_the_rest_of_the_measurement(marker, caplo
         topo = Topography2DFactory(size_x=1, size_y=1)
 
     assert not any(name.startswith("marker/") for name in _names(topo))
-    assert topo.squeezed_datafile is not None
+    assert topo.derived_file(SQUEEZED_FILENAME) is not None
     record = topo.processing_steps.get(name="marker")
     assert not record.succeeded and record.error == "no maps"
     assert "missing derived files" not in caplog.text
@@ -115,7 +116,7 @@ def test_a_step_may_write_only_its_own_files(marker):
         topo = Topography2DFactory(size_x=1, size_y=1)
 
     assert not topo.processing_steps.get(name="marker").succeeded
-    assert topo.thumbnail.read() != open(__file__, "rb").read()
+    assert topo.thumbnail_file().read() != open(__file__, "rb").read()
 
 
 @pytest.mark.django_db
@@ -129,7 +130,7 @@ def test_rerunning_one_step_keeps_the_other_steps_files(
         for name, key in old_folder.files.values_list("filename", "file")
         if name != "thumbnail.jpeg" and name not in processing.RUN_FILENAMES
     }
-    old_thumbnail = topo.thumbnail.file.name
+    old_thumbnail = topo.thumbnail_file().file.name
 
     with django_capture_on_commit_callbacks(execute=True):
         topo.make_thumbnail()
@@ -138,11 +139,11 @@ def test_rerunning_one_step_keeps_the_other_steps_files(
     assert topo.derived != old_folder
     assert not ManifestSet.objects.filter(pk=old_folder.pk).exists()
     now = dict(topo.derived.files.values_list("filename", "file"))
-    assert topo.thumbnail.file.name != old_thumbnail
+    assert topo.thumbnail_file().file.name != old_thumbnail
     assert {name: now[name] for name in kept} == kept
     # The index and the report described the folder that was replaced
     assert not set(processing.RUN_FILENAMES) & set(now)
-    assert topo.deepzoom == topo.derived
+    assert topo.derived_file(DEEPZOOM_FILENAME) is not None
 
 
 @pytest.mark.django_db

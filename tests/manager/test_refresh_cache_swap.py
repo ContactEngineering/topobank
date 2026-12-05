@@ -24,10 +24,12 @@ from topobank.files.models import Manifest, ManifestSet
 from topobank.manager import processing, steps
 from topobank.manager import storage as derived_storage
 from topobank.manager.models import Topography, processing_storage_prefix
+from topobank.manager.steps import SQUEEZED_FILENAME
 from topobank.taskapp.models import TaskRun, TaskStateModel
 from topobank.taskapp.utils import run_task, task_dispatch
 from topobank.testing.factories import Topography1DFactory, Topography2DFactory
 from topobank.testing.steps import DeepZoomStep
+from topobank.testing.utils import deepzoom_id, squeezed_id, thumbnail_id
 
 
 @pytest.fixture
@@ -60,7 +62,7 @@ def written():
 
 
 def _derived_ids(topo):
-    return topo.thumbnail_id, topo.deepzoom_id, topo.squeezed_datafile_id
+    return thumbnail_id(topo), deepzoom_id(topo), squeezed_id(topo)
 
 
 def _all_gone(keys):
@@ -106,7 +108,7 @@ def test_old_derived_files_are_deleted_only_after_commit(broker):
         topo.refresh_cache()
         # The new references are in place...
         assert None not in _derived_ids(topo)
-        assert old_squeezed != topo.squeezed_datafile_id
+        assert old_squeezed != squeezed_id(topo)
         # ...but until the commit the old files are still there to be read
         assert Manifest.objects.filter(pk=old_squeezed).exists()
         assert Manifest.objects.filter(pk=old_thumbnail).exists()
@@ -125,7 +127,8 @@ def test_reader_survives_reprocessing_mid_read(broker):
     expected = Topography.objects.get(pk=topo.pk).read().heights()
     # A reader loaded the measurement, including its squeezed file reference...
     reader = Topography.objects.get(pk=topo.pk)
-    old_squeezed = reader.squeezed_datafile_id
+    old_squeezed = squeezed_id(reader)
+    old_folder = reader.derived_id
 
     # ...and reprocessing replaced (and deleted) that file before it got to read
     Topography.objects.get(pk=topo.pk).refresh_cache()
@@ -134,7 +137,7 @@ def test_reader_survives_reprocessing_mid_read(broker):
     heights = reader.read().heights()
     assert (heights == expected).all()
     # It followed the new reference without taking it over
-    assert reader.squeezed_datafile_id == old_squeezed
+    assert reader.derived_id == old_folder
 
 
 @pytest.mark.django_db(transaction=True)
@@ -144,7 +147,7 @@ def test_reader_falls_back_to_the_raw_file(broker):
     reader = Topography.objects.get(pk=topo.pk)
 
     # The squeezed file is gone and nothing replaced it
-    Manifest.objects.filter(pk=reader.squeezed_datafile_id).delete()
+    Manifest.objects.filter(pk=squeezed_id(reader)).delete()
 
     assert (reader.read().heights() == expected).all()
 
@@ -227,10 +230,10 @@ def test_a_stale_full_save_keeps_what_a_refresh_wrote(broker):
     topo = Topography1DFactory()
     # A request loaded the measurement before it was reprocessed...
     stale = Topography.objects.get(pk=topo.pk)
-    old_squeezed = stale.squeezed_datafile_id
+    old_squeezed = squeezed_id(stale)
     Topography.objects.get(pk=topo.pk).refresh_cache()
     processed = Topography.objects.get(pk=topo.pk)
-    assert processed.squeezed_datafile_id != old_squeezed
+    assert squeezed_id(processed) != old_squeezed
     assert not Manifest.objects.filter(pk=old_squeezed).exists()
 
     # ...and saves it in full afterwards, e.g. a rename
@@ -288,7 +291,7 @@ def test_task_run_records_success(broker):
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.SUCCESS
     assert str(stored.task_id) == task_id
-    assert stored.squeezed_datafile_id is not None
+    assert squeezed_id(stored) is not None
 
 
 def test_only_missing_objects_count_as_vanished_files():
@@ -313,16 +316,16 @@ def test_processing_a_copy_leaves_the_original_deep_zoom_alone(broker):
     from topobank.testing.factories import SurfaceFactory
 
     original = Topography2DFactory(size_x=1, size_y=1)
-    deepzoom_id = original.deepzoom_id
-    assert deepzoom_id is not None
+    original_folder = deepzoom_id(original)
+    assert original_folder is not None
 
     copy = original.deepcopy(SurfaceFactory(created_by=original.created_by))
-    assert copy.deepzoom_id is None
+    assert deepzoom_id(copy) is None
     copy.refresh_cache()
 
-    assert copy.deepzoom_id not in (None, deepzoom_id)
-    assert ManifestSet.objects.filter(pk=deepzoom_id).exists()
-    assert Topography.objects.get(pk=original.pk).deepzoom_id == deepzoom_id
+    assert deepzoom_id(copy) not in (None, original_folder)
+    assert ManifestSet.objects.filter(pk=original_folder).exists()
+    assert deepzoom_id(Topography.objects.get(pk=original.pk)) == original_folder
 
 
 @pytest.mark.django_db(transaction=True)
@@ -379,7 +382,7 @@ def test_an_inline_refresh_racing_a_run_leaks_no_files(broker):
             inline_ids.append(None)  # only once: the inline refresh comes here too
             inline = Topography.objects.get(pk=topo.pk)
             inline.refresh_cache()
-            inline_ids[:] = [inline.thumbnail_id, inline.squeezed_datafile_id]
+            inline_ids[:] = [thumbnail_id(inline), squeezed_id(inline)]
 
     ct = ContentType.objects.get_for_model(Topography)
     with _after_writing("squeezed", an_inline_refresh_lands):
@@ -388,7 +391,7 @@ def test_an_inline_refresh_racing_a_run_leaks_no_files(broker):
     assert None not in inline_ids
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.SUCCESS
-    live = {stored.thumbnail_id, stored.squeezed_datafile_id}
+    live = {thumbnail_id(stored), squeezed_id(stored)}
     replaced = {first_ids[0], first_ids[2], *inline_ids} - live
     assert len(replaced) == 4
     # Every file that is no longer referenced is gone, the inline refresh's too
@@ -459,12 +462,12 @@ def test_a_measurement_deleted_during_an_inline_refresh_leaks_no_files(
 @pytest.mark.django_db(transaction=True)
 def test_a_failed_replacement_retires_the_old_file_once(broker, caplog):
     topo = Topography1DFactory()
-    old_squeezed = topo.squeezed_datafile_id
+    old_squeezed = squeezed_id(topo)
 
     with _failing_to_write("squeezed", OSError("storage unavailable")):
         topo.refresh_cache()
 
-    assert Topography.objects.get(pk=topo.pk).squeezed_datafile_id is None
+    assert squeezed_id(Topography.objects.get(pk=topo.pk)) is None
     assert not Manifest.objects.filter(pk=old_squeezed).exists()
     assert "Could not delete derived file" not in caplog.text
 
@@ -531,9 +534,12 @@ def test_a_derived_file_that_fails_partway_leaves_no_files(broker, written):
         topo.refresh_cache()
 
     stored = Topography.objects.get(pk=topo.pk)
-    assert stored.deepzoom_id is None
+    assert deepzoom_id(stored) is None
     in_use = set(stored.derived.files.values_list("file", flat=True))
-    assert {stored.thumbnail.file.name, stored.squeezed_datafile.file.name} < in_use
+    assert {
+        stored.thumbnail_file().file.name,
+        stored.derived_file(SQUEEZED_FILENAME).file.name,
+    } < in_use
     tiles = [key for key in written if key not in in_use]
     assert tiles
     assert _all_gone(tiles)
@@ -589,29 +595,30 @@ def test_unreadable_instrument_parameters_do_not_stop_an_incomplete_inspection(
 @pytest.mark.django_db(transaction=True)
 def test_a_single_derived_file_is_written_like_an_inspection_writes_it(broker):
     topo = Topography1DFactory()
-    old = topo.squeezed_datafile_id
+    old = squeezed_id(topo)
 
     topo.make_squeezed(save=True)
 
     stored = Topography.objects.get(pk=topo.pk)
-    assert stored.squeezed_datafile_id != old
-    assert stored.squeezed_datafile.file.name.startswith(
+    assert squeezed_id(stored) != old
+    assert stored.derived_file(SQUEEZED_FILENAME).file.name.startswith(
         f"{processing_storage_prefix()}/"
     )
-    assert stored.squeezed_datafile.size_bytes == stored.squeezed_datafile.file.size
+    squeezed = stored.derived_file(SQUEEZED_FILENAME)
+    assert squeezed.size_bytes == squeezed.file.size
     assert not Manifest.objects.filter(pk=old).exists()
 
 
 @pytest.mark.django_db(transaction=True)
 def test_a_single_derived_file_is_saved_without_a_save_of_the_measurement(broker):
     topo = Topography1DFactory()
-    old = topo.thumbnail_id
+    old = thumbnail_id(topo)
 
     topo.make_thumbnail()
 
     stored = Topography.objects.get(pk=topo.pk)
-    assert stored.thumbnail_id == topo.thumbnail_id
-    assert stored.thumbnail_id not in (None, old)
+    assert thumbnail_id(stored) == thumbnail_id(topo)
+    assert thumbnail_id(stored) not in (None, old)
     assert not Manifest.objects.filter(pk=old).exists()
 
 
@@ -652,10 +659,10 @@ def test_a_step_rerun_on_a_stale_instance_keeps_the_other_steps_files(broker):
         if not filename.startswith("thumbnail."):
             assert after[filename] == key
             assert default_storage.exists(key)
-    assert stored.squeezed_datafile.folder_id == stored.derived_id
-    assert stored.deepzoom_id == stored.derived_id
-    assert stored.thumbnail_id == second.thumbnail_id
-    assert default_storage.exists(stored.thumbnail.file.name)
+    assert stored.derived_file(SQUEEZED_FILENAME).folder_id == stored.derived_id
+    assert deepzoom_id(stored) == stored.derived_id
+    assert thumbnail_id(stored) == thumbnail_id(second)
+    assert default_storage.exists(stored.thumbnail_file().file.name)
     # Each rerun retired the folder it replaced
     assert stored.derived_id == second.derived_id
     assert not ManifestSet.objects.filter(pk__in=[original, first.derived_id]).exists()
@@ -702,7 +709,7 @@ def test_a_derived_file_that_fails_to_be_saved_leaves_the_measurement_as_it_was(
     broker, written
 ):
     topo = Topography1DFactory()
-    old = topo.squeezed_datafile_id
+    old = squeezed_id(topo)
     count = Manifest.objects.count()
     written.clear()
 
@@ -713,8 +720,8 @@ def test_a_derived_file_that_fails_to_be_saved_leaves_the_measurement_as_it_was(
         with pytest.raises(RuntimeError, match="lock wait timeout"):
             topo.make_squeezed()
 
-    assert topo.squeezed_datafile_id == old
-    assert Topography.objects.get(pk=topo.pk).squeezed_datafile_id == old
+    assert squeezed_id(topo) == old
+    assert squeezed_id(Topography.objects.get(pk=topo.pk)) == old
     assert Manifest.objects.get(pk=old).file.size > 0
     assert Manifest.objects.count() == count
     assert _all_gone(written)
@@ -725,7 +732,7 @@ def test_a_failed_file_whose_old_one_cannot_be_deleted_still_clears_the_field(
     broker, caplog
 ):
     topo = Topography1DFactory()
-    old = topo.thumbnail_id
+    old = thumbnail_id(topo)
 
     with mock.patch.object(
         Topography, "_make_thumbnail", side_effect=OSError("render")
@@ -733,7 +740,7 @@ def test_a_failed_file_whose_old_one_cannot_be_deleted_still_clears_the_field(
         # The old derived folder is retired as a whole
         topo.make_thumbnail()  # none_on_error: must not raise
 
-    assert Topography.objects.get(pk=topo.pk).thumbnail_id is None
+    assert thumbnail_id(Topography.objects.get(pk=topo.pk)) is None
     assert Manifest.objects.filter(pk=old).exists()
     assert "Could not delete derived file" in caplog.text
 
@@ -749,5 +756,5 @@ def test_a_run_writes_its_files_under_its_task_id(broker):
 
     stored = Topography.objects.get(pk=topo.pk)
     folder = stored.processing_folder(task_id)
-    assert stored.squeezed_datafile.file.name.startswith(f"{folder}/")
-    assert stored.thumbnail.file.name.startswith(f"{folder}/")
+    assert stored.derived_file(SQUEEZED_FILENAME).file.name.startswith(f"{folder}/")
+    assert stored.thumbnail_file().file.name.startswith(f"{folder}/")

@@ -8,6 +8,7 @@ from SurfaceTopography.Support.UnitConversion import get_unit_conversion_factor
 
 from topobank.manager import steps
 from topobank.manager.models import Topography
+from topobank.manager.steps import DEEPZOOM_FILENAME
 from topobank.manager.utils import PYRAMID_FILENAME, render_deepzoom
 from topobank.testing.steps import DeepZoomStep
 from topobank.testing.factories import (
@@ -23,12 +24,12 @@ def test_deepzoom_creation_fails(mocker):
     topo = Topography2DFactory(size_x=1, size_y=1)
     topo.refresh_cache()
     # should have a deepzoom images
-    assert topo.deepzoom is not None
+    assert topo.derived_file(DEEPZOOM_FILENAME) is not None
 
     mocker.patch.object(DeepZoomStep, "write", side_effect=Exception("Test"))
     topo.refresh_cache()
     # should have no deepzoom images
-    assert topo.deepzoom is None
+    assert topo.derived_file(DEEPZOOM_FILENAME) is None
 
 
 @pytest.mark.django_db
@@ -44,7 +45,7 @@ def test_missing_thumbnail_is_logged_but_not_fatal(mocker, caplog):
         topo.refresh_cache()  # must not raise
 
     # Generation stayed resilient: thumbnail cleared, no exception propagated.
-    assert topo.thumbnail is None
+    assert topo.thumbnail_file() is None
     # ...but the failure is now observable: both the inspection and the
     # end-of-refresh verification block log at ERROR mentioning "thumbnail".
     assert any(
@@ -62,7 +63,7 @@ def test_deepzoom_writes_height_pyramid():
     heights in one .ozx, of the step `pyramid`"""
     topo = Topography2DFactory(size_x=1, size_y=1)
     topo.refresh_cache()
-    assert topo.deepzoom == topo.derived
+    assert topo.derived_file(DEEPZOOM_FILENAME) is not None
     names = set(topo.derived.files.values_list("filename", flat=True))
     assert "dzi.json" in names
     assert PYRAMID_FILENAME in names
@@ -70,7 +71,7 @@ def test_deepzoom_writes_height_pyramid():
     assert not any(name.startswith("dzi-nc") for name in names)
 
     st_topo = topo.read()
-    manifest = topo.deepzoom.files.get(filename=PYRAMID_FILENAME)
+    manifest = topo.derived.files.get(filename=PYRAMID_FILENAME)
     with tempfile.NamedTemporaryFile(suffix=".ozx") as tmp:
         with manifest.file.open("rb") as f:
             tmp.write(f.read())
@@ -94,7 +95,7 @@ def test_deepzoom_writes_height_pyramid():
 def test_deepzoom_without_height_pyramid():
     topo = Topography2DFactory(size_x=1, size_y=1)
     topo.refresh_cache()
-    folder = topo.deepzoom
+    folder = topo.derived
     folder.files.filter(filename=PYRAMID_FILENAME).delete()
     render_deepzoom(topo.read(), folder, generate_pyramid=False)
     assert not folder.exists(PYRAMID_FILENAME)
@@ -139,8 +140,8 @@ def test_deepzoom_height_pyramid_keeps_undefined_points():
     topo.refresh_from_db()
     assert topo.has_undefined_data
 
-    assert topo.deepzoom is not None
-    assert topo.deepzoom.exists(PYRAMID_FILENAME)
+    assert topo.derived_file(DEEPZOOM_FILENAME) is not None
+    assert topo.derived.exists(PYRAMID_FILENAME)
 
     expected = topo._visualization_topography(topo.read())
     expected_heights = expected.heights()
@@ -148,7 +149,7 @@ def test_deepzoom_height_pyramid_keeps_undefined_points():
     assert missing.sum() == 7
 
     tmp, store, root, heights = _open_pyramid(
-        topo.deepzoom.files.get(filename=PYRAMID_FILENAME)
+        topo.derived.files.get(filename=PYRAMID_FILENAME)
     )
     try:
         np.testing.assert_array_equal(np.isnan(heights), missing)

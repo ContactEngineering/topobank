@@ -14,6 +14,7 @@ from notifications.signals import notify
 from numpy.testing import assert_allclose
 
 from topobank.manager.models import Surface, Tag, Topography
+from topobank.manager.steps import SQUEEZED_FILENAME
 from topobank.testing.factories import (
     SurfaceFactory,
     Topography1DFactory,
@@ -134,7 +135,7 @@ def test_topography_to_dict():
         "detrend_mode": detrend_mode,
         "datafile": {
             "original": topo.datafile.filename,
-            "squeezed-netcdf": topo.squeezed_datafile.filename,
+            "squeezed-netcdf": topo.derived_file(SQUEEZED_FILENAME).filename,
         },
         "description": description,
         "unit": unit,
@@ -394,7 +395,7 @@ def test_squeezed_datafile(
     assert topo.height_scale == height_scale_factor
     assert topo.detrend_mode == detrend_mode
 
-    assert topo.squeezed_datafile
+    assert topo.derived_file(SQUEEZED_FILENAME)
     st_topo = topo.topography(allow_squeezed=False)
     # This was read from the original data, detrending+scaling applied
     orig_heights = st_topo.heights()
@@ -424,9 +425,9 @@ def test_squeezed_datafile(
     # Using the squeezed data file should result in same heights
 
     topo.make_squeezed()
-    assert topo.squeezed_datafile
+    assert topo.derived_file(SQUEEZED_FILENAME)
 
-    sdf = topo.squeezed_datafile.open(mode="rb")
+    sdf = topo.derived_file(SQUEEZED_FILENAME).open(mode="rb")
     reader = open_topography(sdf)
     st_topo_from_squeezed = reader.topography()
     assert_allclose(st_topo_from_squeezed.heights(), orig_heights)

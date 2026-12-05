@@ -240,7 +240,7 @@ def test_a_read_of_a_processed_measurement_changes_nothing(broker):
     broker.clear()
 
     assert topo.datafile.exists()
-    assert topo.thumbnail.exists()
+    assert topo.thumbnail_file().exists()
 
     assert broker == []
     after = Manifest.objects.get(pk=topo.datafile_id)

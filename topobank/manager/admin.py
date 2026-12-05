@@ -111,8 +111,7 @@ class TopographyAdmin(TagFieldAdminMixin, admin.ModelAdmin):
     ordering = ["-created_at"]
     search_fields = ("name", "id", "task_id")
     # Render foreign keys as ID inputs with a lookup popup rather than <select>
-    # dropdowns. The datafile/squeezed_datafile/thumbnail/deepzoom fields all
-    # point at the Manifest table (one row per stored file), so the default
+    # dropdowns. The datafile field points at the Manifest table (one row per stored file), so the default
     # widget enumerates tens of thousands of options per dropdown, making the
     # change form load in tens of seconds and time out on large installations.
     raw_id_fields = (
@@ -141,9 +140,6 @@ class TopographyAdmin(TagFieldAdminMixin, admin.ModelAdmin):
         "task_memory",
         "task_timer",
         "derived",
-        "squeezed_datafile",
-        "thumbnail",
-        "deepzoom",
     )
 
     def get_queryset(self, request):

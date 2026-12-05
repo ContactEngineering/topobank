@@ -13,6 +13,7 @@ from topobank_file_processing import inspection
 from topobank.files.models import Manifest
 from topobank.manager import processing
 from topobank.manager.models import Topography, processing_storage_prefix
+from topobank.manager.steps import DEEPZOOM_FILENAME, SQUEEZED_FILENAME
 from topobank.manager.storage import DjangoStorage, list_keys
 from topobank.settings import defaults
 from topobank.testing.factories import Topography1DFactory, Topography2DFactory
@@ -36,8 +37,8 @@ def test_a_deployment_that_lists_no_steps_writes_the_squeezed_datafile_only(sett
     topo = Topography2DFactory(size_x=1, size_y=1)
 
     assert sorted(_files(topo)) == ["index.json", "result.json", "squeezed.nc"]
-    assert topo.squeezed_datafile is not None
-    assert topo.thumbnail is None and topo.deepzoom is None
+    assert topo.derived_file(SQUEEZED_FILENAME) is not None
+    assert topo.thumbnail_file() is None and topo.derived_file(DEEPZOOM_FILENAME) is None
     assert list(topo.processing_steps.values_list("name", flat=True)) == ["squeezed"]
     # Renewing the files of a step the deployment does not run does nothing
     with mock.patch.object(Topography, "read", side_effect=AssertionError("read")):
