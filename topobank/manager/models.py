@@ -2130,6 +2130,67 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             ),
         )
 
+    def measurement_ref(self, id=None, ref=None):
+        """A reference to this measurement for a reader without database access.
+
+        A workflow runner outside of Django reads measurements from locations it
+        is handed. With this reference it reads the raw data file the way
+        `read` does without the squeezed datafile: with the parameters the user
+        set (size, unit, height scale, detrending, undefined-data fill,
+        periodicity, instrument). It never waits for processing::
+
+            from topobank_file_processing.readers import (
+                get_topography_reader,
+                read_topography,
+            )
+            from topobank_file_processing.schemas import InspectionParameters
+
+            reader = get_topography_reader(file, format=ref["datafile_format"])
+            topography = read_topography(
+                reader,
+                InspectionParameters.from_dict(ref["parameters"]),
+                with_instrument_info=ref["with_instrument_info"],
+            )
+
+        The parameters are those the measurement has now; a runner reads the
+        same heights as topobank for as long as they are not edited.
+
+        Parameters
+        ----------
+        id : str, optional
+            The label the runner identifies the measurement by; it treats it as
+            opaque. (Default: the id of this measurement)
+        ref : str, optional
+            The location of the data file, as the runner opens it (a storage URI,
+            say). (Default: the URL of the data file, `Manifest.url`)
+
+        Returns
+        -------
+        dict
+            JSON-safe: `id`, `ref`, `name` (of the measurement),
+            `datafile_format` (None to detect the format), `with_instrument_info`
+            and `parameters` (`InspectionParameters.to_dict()`).
+
+        Raises
+        ------
+        ValueError
+            The measurement has no data file yet.
+        """
+        if self.datafile is None or not self.datafile.file:
+            raise ValueError(f"Measurement {self.pk} has no data file.")
+        return {
+            "id": str(self.pk if id is None else id),
+            "ref": self.datafile.url if ref is None else ref,
+            "name": self.name,
+            "datafile_format": self.datafile_format,
+            # An unprocessed measurement is read with the file's instrument
+            # information (see `has_instrument_info`)
+            "with_instrument_info": self.has_instrument_info,
+            "parameters": self.inspection_parameters(
+                filename=self.datafile.filename
+            ).to_dict(),
+        }
+
     def refresh_cache(self, timer=None):
         """
         Inspect datafile and renew cached properties, in particular database entries on

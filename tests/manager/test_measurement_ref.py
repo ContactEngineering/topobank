@@ -1,0 +1,116 @@
+"""A measurement reference lets a reader without database access read a
+measurement as topobank does: the raw data file with the user's parameters."""
+
+import io
+import json
+
+import numpy as np
+import pytest
+from SurfaceTopography import open_topography
+
+from topobank.manager.models import Topography
+from topobank.testing.factories import Topography1DFactory, Topography2DFactory
+from topobank_file_processing.readers import get_topography_reader, read_topography
+from topobank_file_processing.schemas import InspectionParameters
+
+
+def _contents(topo):
+    """The data file as a runner gets it: a stream of its bytes."""
+    field = topo.datafile.file
+    with field.storage.open(field.name, "rb") as file:
+        return io.BytesIO(file.read())
+
+
+def _read(ref, file):
+    """Read the measurement `ref` describes the way a runner does: from the
+    reference alone, after a trip through JSON."""
+    ref = json.loads(json.dumps(ref))
+    reader = get_topography_reader(file, format=ref["datafile_format"])
+    return read_topography(
+        reader,
+        InspectionParameters.from_dict(ref["parameters"]),
+        with_instrument_info=ref["with_instrument_info"],
+    )
+
+
+@pytest.mark.django_db
+def test_the_reference_names_the_data_file_and_the_parameters():
+    topo = Topography2DFactory()
+
+    ref = topo.measurement_ref()
+
+    assert ref["id"] == str(topo.pk)
+    assert ref["ref"] == topo.datafile.url
+    assert ref["name"] == topo.name
+    assert ref["datafile_format"] == topo.datafile_format
+    assert ref["with_instrument_info"] is True
+    assert ref["parameters"] == topo.inspection_parameters(
+        filename=topo.datafile.filename
+    ).to_dict()
+
+
+@pytest.mark.django_db
+def test_the_caller_chooses_the_label_and_the_location():
+    topo = Topography2DFactory()
+
+    ref = topo.measurement_ref(id=topo.surface.pk, ref="s3://bucket/raw/10x10.txt")
+
+    assert ref["id"] == str(topo.surface.pk)
+    assert ref["ref"] == "s3://bucket/raw/10x10.txt"
+
+
+@pytest.mark.django_db
+def test_a_reader_of_the_reference_sees_the_edited_measurement():
+    topo = Topography2DFactory()
+    # The user edits the measurement after its upload; the squeezed datafile is
+    # out of date until it is processed again
+    Topography.objects.filter(pk=topo.pk).update(
+        detrend_mode="curvature",
+        height_scale=2.5,
+        fill_undefined_data_mode="harmonic",
+    )
+    topo = Topography.objects.get(pk=topo.pk)
+
+    from_ref = _read(topo.measurement_ref(), _contents(topo))
+    expected = topo.read(allow_squeezed=False)
+    # The file has no size; the reader needs one
+    raw = open_topography(_contents(topo)).topography(
+        physical_sizes=expected.physical_sizes
+    )
+
+    np.testing.assert_allclose(from_ref.heights(), expected.heights())
+    assert from_ref.physical_sizes == expected.physical_sizes
+    assert from_ref.unit == expected.unit
+    # Not what the file holds
+    assert not np.allclose(from_ref.heights(), raw.heights())
+
+
+@pytest.mark.django_db
+def test_an_unprocessed_measurement_is_read_with_the_instrument_data_of_its_file():
+    topo = Topography1DFactory(filename="dektak-1.csv")
+    Topography.objects.filter(pk=topo.pk).update(
+        data_source=None,
+        instrument_name="",
+        instrument_type=Topography.INSTRUMENT_TYPE_UNDEFINED,
+        instrument_parameters={},
+    )
+    topo = Topography.objects.get(pk=topo.pk)
+
+    ref = topo.measurement_ref()
+    from_ref = _read(ref, _contents(topo))
+
+    assert ref["with_instrument_info"] is False
+    assert from_ref.short_reliability_cutoff() is not None
+    assert (
+        from_ref.short_reliability_cutoff()
+        == topo.read(allow_squeezed=False).short_reliability_cutoff()
+    )
+
+
+@pytest.mark.django_db
+def test_a_measurement_without_a_data_file_has_no_reference():
+    topo = Topography2DFactory()
+    topo.datafile.file = None
+
+    with pytest.raises(ValueError):
+        topo.measurement_ref()
