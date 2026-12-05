@@ -12,15 +12,17 @@ The records of `deepzoom` are kept: a deployment that lists a step of that name
 finds them, and a processing replaces them otherwise.
 """
 
-from django.db import migrations
+from django.db import migrations, models
 
 _BATCH_SIZE = 2000
 
 
 def record_pyramids(apps, schema_editor):
     Record = apps.get_model("manager", "ProcessingStepRecord")
+    # With step options, the version was recorded as "2+<digest of the options>"
     with_pyramid = (
-        Record.objects.filter(name="deepzoom", version="2", succeeded=True)
+        Record.objects.filter(name="deepzoom", succeeded=True)
+        .filter(models.Q(version="2") | models.Q(version__startswith="2+"))
         .order_by("pk")
         .values_list("topography_id", flat=True)
     )

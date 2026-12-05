@@ -140,6 +140,22 @@ def test_a_deep_zoom_folder_without_the_height_pyramid_is_out_of_date(settings):
 
 
 @pytest.mark.django_db
+def test_a_deep_zoom_step_recorded_with_options_wrote_the_pyramid_too():
+    """With step options the version is recorded as `2+<digest>`."""
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    older = Topography2DFactory(size_x=1, size_y=1)
+    topo.processing_steps.filter(name="pyramid").delete()
+    older.processing_steps.filter(name="pyramid").delete()
+    topo.processing_steps.filter(name="deepzoom").update(version="2+0a1b2c3d")
+    older.processing_steps.filter(name="deepzoom").update(version="1+0a1b2c3d")
+
+    pyramid_migration.record_pyramids(apps, None)
+
+    assert topo.processing_steps.get(name="pyramid").version == "1"
+    assert not older.processing_steps.filter(name="pyramid").exists()
+
+
+@pytest.mark.django_db
 def test_only_measurements_processed_successfully_start_as_announced():
     flag = importlib.import_module(
         "topobank.manager.migrations.0090_topography_data_changed"

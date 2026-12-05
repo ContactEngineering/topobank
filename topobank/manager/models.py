@@ -1834,6 +1834,8 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         -------
         None
         """
+        if self._configured_step("thumbnail") is None:
+            return None, None
         if st_topo is None:
             st_topo = self.read()
         return self._write_derived("thumbnail", st_topo)
@@ -1845,9 +1847,12 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         -------
         None
         """
+        # Of the deployment's step of that name, if it has one: without one,
+        # the data file is not even read
+        if self._configured_step("deepzoom") is None:
+            return None, None
         if st_topo is None:
             st_topo = self.read()
-        # Of the deployment's step of that name, if it has one
         return self._write_derived("deepzoom", st_topo)
 
     def _make_squeezed(self, st_topo=None):
@@ -2151,8 +2156,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             folder = f"{self.processing_folder(task_id)}/{uuid4().hex}"
         storage = DjangoStorage(default_storage)
         # The run reads the file and writes the derived files, the folder's
-        # index and its report. It raises nothing: what failed it is in the
-        # report, with what it found up to then, and its files are deleted.
+        # index and its report. What failed it is in the report, with what it
+        # found up to then, and its files are deleted; it raises only if the
+        # report cannot be stored, which fails the task as it is.
         report = run(
             self.processing_request(folder, task_id=task_id),
             storage,

@@ -30,6 +30,7 @@ from .schemas import (
     InspectionResult,
 )
 from .steps import resolve_step, resolve_steps, step_version
+from .storage import clean_filename
 
 _log = logging.getLogger(__name__)
 
@@ -73,7 +74,8 @@ def run_step(step, data, adapter, params, writer):
         filename = posixpath.normpath(str(filename).replace("\\", "/"))
         if filename.startswith(("/", "../")) or filename in (".", ".."):
             raise ValueError(f"Step '{step.name}' wrote a file outside its folder.")
-        if filename in RUN_FILENAMES:
+        # As the storage key spells it: `result$.json` is stored as `result.json`
+        if clean_filename(filename) in RUN_FILENAMES:
             raise ValueError(
                 f"Step '{step.name}' wrote '{filename}', which is a file of the run."
             )

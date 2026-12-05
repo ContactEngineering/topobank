@@ -183,8 +183,12 @@ def test_the_pyramid_step_names_the_extra_it_needs():
     assert not step.applies_to(kinds.get_adapter("uniform-line-scan"))
 
 
-def test_a_step_may_not_write_a_file_of_the_run(tmp_path):
-    """`index.json` and `result.json` are the run's own."""
+@pytest.mark.parametrize(
+    "filename", ["index.json", "result.json", "result$.json", "./index&.json"]
+)
+def test_a_step_may_not_write_a_file_of_the_run(tmp_path, filename):
+    """`index.json` and `result.json` are the run's own, also under a name
+    that only becomes one of them as a storage key."""
 
     class Greedy:
         name = "greedy"
@@ -194,7 +198,7 @@ def test_a_step_may_not_write_a_file_of_the_run(tmp_path):
             return True
 
         def write(self, data, adapter, params, options, save):
-            save("index.json", __file__)
+            save(filename, __file__)
 
     with pytest.raises(ValueError, match="a file of the run"):
         inspection.run_step(

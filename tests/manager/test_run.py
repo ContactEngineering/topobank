@@ -40,8 +40,10 @@ def test_a_deployment_that_lists_no_steps_writes_the_squeezed_datafile_only(sett
     assert topo.thumbnail is None and topo.deepzoom is None
     assert list(topo.processing_steps.values_list("name", flat=True)) == ["squeezed"]
     # Renewing the files of a step the deployment does not run does nothing
-    topo.make_deepzoom()
-    topo.make_deepzoom(none_on_error=False)
+    with mock.patch.object(Topography, "read", side_effect=AssertionError("read")):
+        # Nor is the data file read for it
+        topo.make_deepzoom()
+        topo.make_deepzoom(none_on_error=False)
     assert sorted(_files(Topography.objects.get(pk=topo.pk))) == [
         "index.json",
         "result.json",

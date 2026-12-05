@@ -15,6 +15,7 @@ import traceback
 from .files import INDEX_FILENAME, RESULT_FILENAME
 from .inspection import inspect_datafile
 from .schemas import DerivedIndex, ProcessingRequest, RunReport
+from .steps import resolve_steps
 from .storage import FolderWriter, clean_filename
 
 _log = logging.getLogger(__name__)
@@ -65,7 +66,9 @@ def run(request, storage, timer=None, reraise=()):
     complete.
 
     An error is not raised but handed back in the report, which is stored all
-    the same; the files the run wrote up to then are deleted.
+    the same; the files the run wrote up to then are deleted. Only a report
+    that cannot be stored is raised (after deleting the run's files): a runtime
+    that records runs by their stored reports must see the run fail.
 
     Parameters
     ----------
@@ -94,6 +97,9 @@ def run(request, storage, timer=None, reraise=()):
     result = report.result
     with tempfile.TemporaryDirectory() as tmpdir:
         try:
+            # A step that cannot be loaded, or lacks what it needs, fails the
+            # run before any of its work is done
+            resolve_steps(request.parameters.steps)
             # Under its own name, by which a reader may tell the format
             path = os.path.join(
                 tmpdir, "source", clean_filename(posixpath.basename(request.source))
@@ -126,15 +132,19 @@ def run(request, storage, timer=None, reraise=()):
         result.run_files.append(entry)
         try:
             _save_json(writer, RESULT_FILENAME, report.to_dict(), tmpdir)
-        except Exception as exc:
-            if report.error is None:
-                _fail(report, writer, exc)
-            else:
-                # The error that failed the run is the one to report
-                _log.exception("Could not store the report of the failed run")
-                try:
-                    writer.delete()
-                except Exception:
-                    pass
-                result.run_files = []
+        except BaseException as exc:
+            # No report, no run: whoever waits for the report would find a
+            # folder that looks like a run still under way
+            try:
+                writer.delete()
+            except Exception:
+                _log.exception(
+                    "Could not delete the files of the run %s, whose report "
+                    "could not be stored",
+                    writer.folder,
+                )
+            if report.exception is not None and isinstance(exc, Exception):
+                # The error that failed the run is what led here
+                raise exc from report.exception
+            raise
     return report

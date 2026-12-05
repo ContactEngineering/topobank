@@ -7,11 +7,14 @@ environment: `LocalStorage` for a directory, `s3.S3Storage` for a bucket, and
 topobank its own, over Django's file storage.
 """
 
+import logging
 import os
 import posixpath
 import re
 import shutil
 from typing import Iterable, Protocol
+
+_log = logging.getLogger(__name__)
 
 
 class Storage(Protocol):
@@ -72,9 +75,18 @@ class FolderWriter:
         key = self.key(name)
         if key in self.keys:
             raise ValueError(f"'{name}' was written before as '{key}'.")
-        # Remembered first: an upload that fails may have stored part of it
         self.keys.append(key)
-        return {"key": key, "size": self.storage.upload(path, key)}
+        try:
+            size = self.storage.upload(path, key)
+        except BaseException:
+            # It may have stored part of the file, which nothing refers to
+            try:
+                self.delete([key])
+            except Exception:
+                # Still remembered, for a later `delete()` of everything
+                _log.exception("Could not delete '%s', whose upload failed", key)
+            raise
+        return {"key": key, "size": size}
 
     def delete(self, keys=None):
         """Delete `keys` (by default all) that were written."""

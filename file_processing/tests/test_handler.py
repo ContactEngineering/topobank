@@ -178,7 +178,8 @@ def test_a_missing_data_file_fails_the_run(storage):
     assert _stored(storage) == ["result.json"]
 
 
-def test_a_report_that_cannot_be_stored_fails_the_run(storage):
+def test_a_report_that_cannot_be_stored_is_raised(storage):
+    """Whoever records runs by their stored reports must see the run fail."""
     request = _request(storage, steps=("squeezed",))
     real_upload = storage.upload
 
@@ -188,11 +189,54 @@ def test_a_report_that_cannot_be_stored_fails_the_run(storage):
         return real_upload(path, key)
 
     with mock.patch.object(storage, "upload", upload):
+        with pytest.raises(OSError, match="storage is full"):
+            handler.run(request, storage)
+
+    assert _stored(storage) == []
+
+
+def test_a_report_of_a_failed_run_that_cannot_be_stored_is_raised(storage):
+    """The error that failed the run is kept as the cause."""
+    request = dataclasses.replace(_request(storage), source="raw/missing.txt")
+
+    with mock.patch.object(storage, "upload", side_effect=OSError("storage is full")):
+        with pytest.raises(OSError, match="storage is full") as raised:
+            handler.run(request, storage)
+
+    assert isinstance(raised.value.__cause__, FileNotFoundError)
+    assert _stored(storage) == []
+
+
+def test_a_step_that_cannot_run_fails_the_run_before_the_file_is_read(storage):
+    """A step without what it needs (the `pyramid` step without zarr, say)."""
+    request = _request(storage, steps=("squeezed", "no.such.Step"))
+
+    with mock.patch.object(storage, "download") as download:
         report = handler.run(request, storage)
 
-    assert isinstance(report.exception, OSError)
-    assert report.result.written_keys() == []
-    assert _stored(storage) == []
+    assert not download.called
+    assert isinstance(report.exception, ImportError)
+    assert _stored(storage) == ["result.json"]
+
+
+def test_an_upload_that_fails_leaves_no_part_of_the_file(tmp_path):
+    storage = LocalStorage(str(tmp_path / "root"))
+    source = tmp_path / "file"
+    source.write_bytes(b"abc")
+    writer = FolderWriter(storage, "derived/1/run")
+    writer.save("kept.nc", str(source))
+    real_upload = storage.upload
+
+    def upload(path, key):
+        real_upload(path, key)
+        raise OSError("connection reset")
+
+    with mock.patch.object(storage, "upload", upload):
+        with pytest.raises(OSError, match="connection reset"):
+            writer.save("partial.nc", str(source))
+
+    assert _stored(storage, "derived/1/run") == ["kept.nc"]
+    assert writer.keys == ["derived/1/run/kept.nc"]
 
 
 def test_the_data_file_is_read_under_its_own_name(storage):
