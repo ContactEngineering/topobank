@@ -18,6 +18,7 @@ from django.utils import timezone
 
 from topobank.analysis.models import WorkflowResult
 from topobank.manager.models import Topography, post_refresh_cache
+from topobank.manager.steps import SqueezedStep
 from topobank.testing.factories import Topography1DFactory, Topography2DFactory
 
 
@@ -275,7 +276,7 @@ def test_another_version_of_the_squeezed_step_that_failed_is_announced_with_its_
             _fresh(topo).refresh_cache()
         assert announced == []
         record = topo.processing_steps.get(name="squeezed")
-        assert (record.version, record.succeeded) == ("1", False)
+        assert (record.version, record.succeeded) == (SqueezedStep.version, False)
         assert _fresh(topo).data_changed
 
         _fresh(topo).refresh_cache()

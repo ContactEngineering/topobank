@@ -7,7 +7,8 @@ import pytest
 from django.apps import apps
 
 from topobank.files.models import Manifest
-from topobank.manager.models import Topography
+from topobank.manager.models import ProcessingStepRecord, Topography
+from topobank.manager.steps import SqueezedStep
 from topobank.testing.factories import Topography1DFactory, Topography2DFactory
 
 migration = importlib.import_module(
@@ -132,6 +133,11 @@ def test_a_deep_zoom_folder_without_the_height_pyramid_is_out_of_date(settings):
     pyramid_migration.record_pyramids(apps, None)  # again: no duplicates
     assert with_pyramid.processing_steps.get(name="pyramid").version == "1"
     assert not without.processing_steps.filter(name="pyramid").exists()
+    # Both squeezed datafiles are of a version before the current one, which
+    # follows SurfaceTopography's; taken as current here
+    ProcessingStepRecord.objects.filter(name="squeezed").update(
+        version=SqueezedStep.version
+    )
     assert list(outdated_topographies()) == [without]
 
     # A deployment that keeps the JPEG images lists a step of the old name

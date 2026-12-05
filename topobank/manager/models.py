@@ -1623,7 +1623,12 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         #
         toporeader = None
         topo = None
-        if allow_squeezed and self.squeezed_datafile_id and apply_filters:
+        if (
+            allow_squeezed
+            and self.squeezed_datafile_id
+            and apply_filters
+            and self.squeezed_datafile_is_current()
+        ):
             if not in_celery_worker_process() and self.size_y is not None:
                 _log.warning(
                     "You are requesting to load a (2D) topography and you are not within in a Celery worker "
@@ -2902,16 +2907,49 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         records = self.processing_steps.all()
         if result.complete:
             records.exclude(name__in=list(result.derived)).delete()
+        digest = self._written_with(result)
         for name, entry in result.derived.items():
             ProcessingStepRecord.objects.update_or_create(
                 topography=self,
                 name=name,
                 defaults=dict(
                     version=entry["version"],
+                    parameters_digest=digest,
                     succeeded="files" in entry,
                     error=(entry.get("error") or "")[:4000],
                 ),
             )
+
+    def _written_with(self, result):
+        """The data digest (`InspectionParameters.data_digest`) of the
+        parameters the files of `result` were written with: those of this
+        measurement as recorded, if the run was given them (its digest of all
+        parameters is theirs), else "" (unknown)."""
+        params = self.inspection_parameters(filename=self.datafile.filename)
+        if result.parameters_digest != params.digest():
+            return ""
+        return params.data_digest()
+
+    def squeezed_datafile_is_current(self):
+        """Whether the squeezed datafile holds the heights `read` would compute
+        from the raw file now: written by the current version of the squeezed
+        step (which includes SurfaceTopography's), with the parameters the
+        measurement has now. Nothing waits for processing: where it is not,
+        `read` reads the raw file."""
+        record = (
+            self.processing_steps.filter(name=SqueezedStep.name, succeeded=True)
+            .values_list("version", "parameters_digest")
+            .first()
+        )
+        if record is None or not record[1]:
+            return False
+        version, digest = record
+        params = self.inspection_parameters()
+        options = params.step_options.get(SqueezedStep.name)
+        return (
+            version == processing.step_version(SqueezedStep, options)
+            and digest == params.data_digest()
+        )
 
     @property
     def adapter(self):
@@ -2969,6 +3007,10 @@ class ProcessingStepRecord(models.Model):
     )
     name = models.CharField(max_length=64)
     version = models.CharField(max_length=VERSION_LENGTH)
+    #: `InspectionParameters.data_digest` of the measurement the files were
+    #: written for; empty where unknown (files written before it was recorded,
+    #: or by a run whose parameters were not the measurement's when recorded)
+    parameters_digest = models.CharField(max_length=64, blank=True, default="")
     succeeded = models.BooleanField()
     error = models.TextField(blank=True, default="")
     processed_at = models.DateTimeField(auto_now=True)
