@@ -474,6 +474,37 @@ def test_local_storage_keeps_to_its_directory(tmp_path):
     assert not (tmp_path / "root" / "a" / "b" / "file").exists()
 
 
+def test_local_storage_does_not_follow_links_out_of_its_directory(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "result.json").write_bytes(b"kept")
+    (tmp_path / "root").mkdir()
+    (tmp_path / "root" / "derived").symlink_to(outside)
+    (tmp_path / "root" / "file").symlink_to(outside / "result.json")
+    storage = LocalStorage(str(tmp_path / "root"))
+    source = tmp_path / "file"
+    source.write_bytes(b"abc")
+
+    for key in ("derived/result.json", "derived/new.json", "file"):
+        with pytest.raises(ValueError):
+            storage.upload(str(source), key)
+        with pytest.raises(ValueError):
+            storage.delete([key])
+    assert (outside / "result.json").read_bytes() == b"kept"
+    assert not (outside / "new.json").exists()
+
+
+def test_local_storage_may_be_reached_through_a_link(tmp_path):
+    (tmp_path / "root").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "root")
+    storage = LocalStorage(str(tmp_path / "link"))
+    source = tmp_path / "file"
+    source.write_bytes(b"abc")
+
+    storage.upload(str(source), "a/file")
+    assert (tmp_path / "root" / "a" / "file").read_bytes() == b"abc"
+
+
 def test_a_writer_builds_the_keys_and_deletes_what_it_wrote(tmp_path):
     storage = LocalStorage(str(tmp_path / "root"))
     source = tmp_path / "file"

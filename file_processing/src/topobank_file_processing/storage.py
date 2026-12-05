@@ -97,13 +97,16 @@ class FolderWriter:
 
 
 class LocalStorage:
-    """A storage in the directory `root`."""
+    """A storage in the directory `root`.
+
+    Links are followed before a key is checked, so that no key reaches a file
+    outside of `root` through a link inside of it."""
 
     def __init__(self, root):
-        self.root = os.path.abspath(root)
+        self.root = os.path.realpath(root)
 
     def _path(self, key):
-        path = os.path.abspath(os.path.join(self.root, *key.split("/")))
+        path = os.path.realpath(os.path.join(self.root, *key.split("/")))
         if os.path.commonpath([self.root, path]) != self.root or path == self.root:
             raise ValueError(f"'{key}' is not a key of this storage.")
         return path
