@@ -116,6 +116,16 @@ def run(request, storage, timer=None, reraise=()):
                     result=result,
                     reraise=reraise,
                 )
+            # What a failed step could not delete of its own (part of a file
+            # whose upload failed, say) is no file of the run
+            written = set(result.written_keys())
+            leftover = [key for key in writer.keys if key not in written]
+            if leftover:
+                try:
+                    writer.delete(leftover)
+                except Exception:
+                    # Not worth failing the run for
+                    _log.exception("Could not delete %s", ", ".join(leftover))
             if result.derived:
                 index = DerivedIndex.of(result)
                 result.run_files.append(

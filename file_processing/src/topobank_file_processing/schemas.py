@@ -274,6 +274,11 @@ class ProcessingRequest:
     version: int = REQUEST_VERSION
 
     def __post_init__(self):
+        if self.version != REQUEST_VERSION:
+            raise ValueError(
+                f"Cannot run a processing request of version {self.version}; "
+                f"this is version {REQUEST_VERSION}."
+            )
         if not isinstance(self.source, str) or not self.source:
             raise ValueError("A processing request names the key of its data file.")
         if not _is_folder(self.target):
@@ -293,17 +298,13 @@ class ProcessingRequest:
 
     @classmethod
     def from_dict(cls, data):
-        if data.get("version") != REQUEST_VERSION:
-            raise ValueError(
-                f"Cannot run a processing request of version {data.get('version')}; "
-                f"this is version {REQUEST_VERSION}."
-            )
         return cls(
             source=data["source"],
             target=data["target"],
             parameters=InspectionParameters.from_dict(data["parameters"]),
             task_id=data.get("task_id"),
             measurement=data.get("measurement"),
+            version=data.get("version"),
         )
 
 
@@ -412,6 +413,10 @@ class DerivedIndex:
 #: What a step may be called (as topobank records it)
 _STEP_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 
+#: The longest version a processing step may be recorded with (see
+#: `steps.step_version`)
+MAX_STEP_VERSION_LENGTH = 64
+
 
 def is_folder_filename(filename):
     """Whether `filename` names a file in a folder: a relative path without a
@@ -491,6 +496,7 @@ def validate_report(report, request=None):
             and _STEP_NAME.fullmatch(name)
             and isinstance(entry, dict)
             and isinstance(entry.get("version"), str)
+            and len(entry["version"]) <= MAX_STEP_VERSION_LENGTH
             and isinstance(entry.get("required", False), bool)
             and (
                 isinstance(entry.get("files"), list)

@@ -219,6 +219,38 @@ def test_a_step_that_cannot_run_fails_the_run_before_the_file_is_read(storage):
     assert _stored(storage) == ["result.json"]
 
 
+def test_a_run_deletes_what_a_failed_step_could_not(storage):
+    """Part of a file whose upload failed, and whose deletion failed at first:
+    the step is reported failed, and the run leaves no file nothing names."""
+    request = _request(storage, steps=("squeezed", "thumbnail"))
+    real_upload, real_delete = storage.upload, storage.delete
+    refused = []
+
+    def upload(path, key):
+        size = real_upload(path, key)
+        if "thumbnail" in key:
+            raise OSError("connection reset")
+        return size
+
+    def delete(keys):
+        keys = list(keys)
+        if not refused and any("thumbnail" in key for key in keys):
+            refused.append(keys)
+            raise OSError("connection reset")
+        real_delete(keys)
+
+    with (
+        mock.patch.object(storage, "upload", upload),
+        mock.patch.object(storage, "delete", delete),
+    ):
+        report = handler.run(request, storage)
+
+    assert refused
+    assert report.error is None
+    assert "error" in report.result.derived["thumbnail"]
+    assert _stored(storage) == ["index.json", "result.json", "squeezed.nc"]
+
+
 def test_an_upload_that_fails_leaves_no_part_of_the_file(tmp_path):
     storage = LocalStorage(str(tmp_path / "root"))
     source = tmp_path / "file"
@@ -279,6 +311,14 @@ def test_a_request_of_another_version_is_refused():
 
     with pytest.raises(ValueError, match="version"):
         schemas.ProcessingRequest.from_dict(data)
+    # Built directly as well, which is the other form `run` takes
+    with pytest.raises(ValueError, match="version"):
+        schemas.ProcessingRequest(
+            source="raw/a.txt",
+            target=TARGET,
+            parameters=_parameters(),
+            version=schemas.REQUEST_VERSION + 1,
+        )
 
 
 @pytest.mark.parametrize(
@@ -357,6 +397,11 @@ def _another_version(report):
     report.version = schemas.REPORT_VERSION + 1
 
 
+def _step_version_too_long(report):
+    """Longer than a step's record holds."""
+    report.result.derived["squeezed"]["version"] = "1+" + "0" * 63
+
+
 @pytest.mark.parametrize(
     "tamper",
     [
@@ -371,6 +416,7 @@ def _another_version(report):
         _derived_of_a_failed_run,
         _another_run,
         _another_version,
+        _step_version_too_long,
     ],
 )
 def test_a_report_that_no_run_writes_is_refused(storage, tamper):

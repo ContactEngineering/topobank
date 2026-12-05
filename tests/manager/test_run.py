@@ -44,6 +44,9 @@ def test_a_deployment_that_lists_no_steps_writes_the_squeezed_datafile_only(sett
         # Nor is the data file read for it
         topo.make_deepzoom()
         topo.make_deepzoom(none_on_error=False)
+        # The thumbnail is a built-in step, but not one this deployment runs
+        topo.make_thumbnail()
+        topo.make_thumbnail(none_on_error=False)
     assert sorted(_files(Topography.objects.get(pk=topo.pk))) == [
         "index.json",
         "result.json",
@@ -278,3 +281,11 @@ def test_a_run_reads_the_data_file_from_storage():
         topo.refresh_cache()
     default_storage.save("uploads/none.txt", ContentFile(b""))
     default_storage.delete("uploads/none.txt")
+
+
+def test_a_step_version_a_report_may_hold_fits_its_record():
+    from topobank_file_processing import schemas
+
+    from topobank.manager.models import ProcessingStepRecord
+
+    assert schemas.MAX_STEP_VERSION_LENGTH == ProcessingStepRecord.VERSION_LENGTH

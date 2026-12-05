@@ -1834,7 +1834,8 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         -------
         None
         """
-        if self._configured_step("thumbnail") is None:
+        # Only if the deployment runs the step
+        if self._configured_step("thumbnail", builtin=False) is None:
             return None, None
         if st_topo is None:
             st_topo = self.read()
@@ -1847,9 +1848,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         -------
         None
         """
-        # Of the deployment's step of that name, if it has one: without one,
+        # Of the deployment's step of that name, if it runs one: without one,
         # the data file is not even read
-        if self._configured_step("deepzoom") is None:
+        if self._configured_step("deepzoom", builtin=False) is None:
             return None, None
         if st_topo is None:
             st_topo = self.read()
@@ -1875,7 +1876,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         the step does not apply to this kind of measurement or the deployment
         has no step of that name; a failure leaves nothing behind."""
         adapter = self._adapter_of(st_topo)
-        step = self._configured_step(name)
+        step = self._configured_step(name, builtin=False)
         if step is None or not step.applies_to(adapter):
             return None, None
         writer = FolderWriter(
@@ -2794,12 +2795,17 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         )
         self.deepzoom_id = folder.pk if DEEPZOOM_FILENAME in manifests else None
 
-    def _configured_step(self, name):
-        """The configured (or built-in) processing step called `name`, or None."""
+    def _configured_step(self, name, builtin=True):
+        """The configured processing step called `name`, or None.
+
+        With `builtin`, a built-in step of that name stands in for one the
+        deployment does not run: its files may still be in the folder, and it
+        tells which they are. Writing files takes a step the deployment runs.
+        """
         for step in resolve_steps(self.inspection_parameters().steps):
             if step.name == name:
                 return step
-        return BUILTIN_STEPS.get(name)
+        return BUILTIN_STEPS.get(name) if builtin else None
 
     def _held_keys(self, folder_id, files):
         """The storage keys of the written `files` that the derived folder
