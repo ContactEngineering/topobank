@@ -73,15 +73,6 @@ class ManifestSet(PermissionMixin, models.Model):
             )
         return manifest.open(mode)
 
-    def index(self):
-        """The folder's `index.json` (a processing run's `DerivedIndex`, as a
-        dict): its files, the step that owns each, the steps' versions, when
-        they were written and the digest of the parameters used. None if the
-        folder has none."""
-        if not self.files.filter(filename="index.json").exists():
-            return None
-        return self.read_json("index.json")
-
     def read_json(self, filename: str) -> dict:
         with self.open_file(filename) as f:
             return json.load(f)
