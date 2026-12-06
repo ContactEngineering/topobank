@@ -130,12 +130,24 @@ Task processing
     * - :code:`TOPOBANK_PROCESSING_BACKEND`
       - str
       - :code:`None`
-      - Dotted path of a callable ``backend(topography, task_id)`` that runs the processing of a
-        measurement instead of the Celery task, e.g. on a serverless function. The backend runs
-        ``topobank_file_processing.handler.run`` with the request ``Topography.processing_request``
-        builds, which writes the derived files into a folder within
-        ``Topography.processing_folder(task_id)``, and ends the run through
-        ``Topography.apply_backend_result``. ``None`` processes in the Celery worker.
+      - Dotted path of a function ``submit(request)`` that runs the processing of a measurement
+        instead of the Celery task, e.g. on a serverless function (``topobank.manager.backends``).
+        It is handed the request ``backends.build_request`` builds, as a dict, and returns once the
+        run is handed off. The runtime runs ``topobank_file_processing.handler.run`` with it, in a
+        folder of its own for each attempt (``backends.attempt_target``), and the run's report
+        comes back to ``backends.record_report``, or, stored as ``result.json``, to
+        ``backends.record_result_file``. A backend ``backend(topography, task_id)`` is still
+        accepted, deprecated. ``None`` processes in the Celery worker.
+    * - :code:`TOPOBANK_PROCESSING_REPORTS_IN_STORAGE`
+      - bool
+      - :code:`False`
+      - Whether runs on the backend are recorded from the ``result.json`` they store, through a
+        storage notification. The custodian then records a stored report whose notification was
+        lost, before it would fail the run as lost.
+    * - :code:`TOPOBANK_RESULT_SWEEP_GRACE`
+      - timedelta or seconds
+      - :code:`None` (five minutes)
+      - How long a stored report may wait for its notification before the custodian records it.
     * - :code:`TOPOBANK_PROCESSING_STEPS`
       - list
       - :code:`['squeezed']`

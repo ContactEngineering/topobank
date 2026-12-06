@@ -75,7 +75,7 @@ from django.core.cache import cache
 from django.utils import timezone
 
 from .celeryapp import app
-from .models import LostRun, TaskStateModel
+from .models import LostRun, SweepResult, TaskStateModel
 from .utils import reclaim_after, task_dispatch
 
 _log = logging.getLogger(__name__)
@@ -342,6 +342,30 @@ def reap_lost_tasks(
         else timedelta(minutes=int(min_age_minutes))
     )
 
+    # Runs whose result is in storage, but was never recorded (its
+    # notification lost), are recorded rather than failed as lost
+    # Only a run whose result is known to be missing is failed as lost: those
+    # of a run, or a model, whose results could not be looked for are spared
+    # this pass
+    recorded = 0
+    unchecked = set()
+    unswept = []
+    if not dry_run:
+        for model in task_state_models():
+            try:
+                swept = model.sweep_unrecorded_results() or SweepResult()
+            except Exception:
+                unswept.append(model)
+                _log.exception(
+                    "Custodian: could not record the stored results of %s.",
+                    model.__name__,
+                )
+                continue
+            recorded += swept.recorded
+            unchecked |= set(swept.unchecked)
+        if recorded:
+            _log.info("Custodian: recorded %d stored result(s).", recorded)
+
     live = live_task_ids()
     if live is None:
         _log.warning(
@@ -372,6 +396,20 @@ def reap_lost_tasks(
             )
     else:
         confirmed = candidates
+
+    # Still suspects, but not failed before their results could be looked for
+    spared = [
+        obj
+        for obj in confirmed
+        if str(obj.task_id) in unchecked or isinstance(obj, tuple(unswept))
+    ]
+    if spared:
+        _log.warning(
+            "Custodian: %d task(s) look lost, but their stored results could not "
+            "be looked for; they are not failed this pass.",
+            len(spared),
+        )
+        confirmed = [obj for obj in confirmed if obj not in spared]
 
     if dry_run:
         for obj in confirmed:
@@ -421,4 +459,6 @@ def reap_lost_tasks(
         "candidates": len(candidates),
         "failed": failed,
         "abandoned_waiters": abandoned,
+        "recorded": recorded,
+        "spared": len(spared),
     }
