@@ -4,6 +4,7 @@ from unittest import mock
 
 import pytest
 
+from topobank.files.models import Manifest
 from topobank.manager.models import Topography
 from topobank.manager.steps import SqueezedStep
 from topobank.testing.factories import Topography1DFactory
@@ -123,15 +124,15 @@ def test_a_measurement_loaded_before_reprocessing_reads_the_new_squeezed_datafil
     """The version and digest checked are those of the file read: not the one
     this instance was loaded with, which the record no longer describes."""
     stale = Topography.objects.get(pk=Topography1DFactory().pk)
-    old = stale.squeezed_datafile_id
+    old = stale.derived_file("squeezed.nc").pk
 
     renewed = Topography.objects.get(pk=stale.pk)
     renewed.make_squeezed()
-    new = Topography.objects.get(pk=stale.pk).squeezed_datafile_id
+    new = Topography.objects.get(pk=stale.pk).derived_file("squeezed.nc").pk
     assert new != old
     # The old file is deleted once the transaction commits, which it does not
     # in this test: it is still there to be read
-    assert stale.squeezed_datafile_id == old
+    assert Manifest.objects.filter(pk=old).exists()
 
     with mock.patch.object(
         Topography, "_read_squeezed", wraps=stale._read_squeezed

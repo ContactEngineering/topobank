@@ -10,6 +10,7 @@ from django.core.files.storage import default_storage
 
 from topobank.files.missing import MissingFileError
 from topobank.manager.models import Topography
+from topobank.manager.steps import SQUEEZED_FILENAME
 from topobank.testing.factories import (
     ManifestFactory,
     SurfaceFactory,
@@ -108,8 +109,8 @@ def test_existing_file_is_not_reported():
 def test_reading_measurement_with_missing_datafile_names_the_measurement(user_alice):
     topography = Topography2DFactory(surface=SurfaceFactory(created_by=user_alice))
     _lose(topography.datafile)
-    if topography.squeezed_datafile is not None:
-        _lose(topography.squeezed_datafile)
+    if topography.derived_file(SQUEEZED_FILENAME) is not None:
+        _lose(topography.derived_file(SQUEEZED_FILENAME))
 
     # A fresh instance: the factory's still holds the data file open, and an
     # open file can be read after it was deleted

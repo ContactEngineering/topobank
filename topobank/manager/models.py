@@ -81,7 +81,6 @@ from .processing import (
 )
 from .steps import (
     BUILTIN_STEPS,
-    DEEPZOOM_FILENAME,
     SQUEEZED_FILENAME,
     SqueezedStep,
     THUMBNAIL_STEM,
@@ -343,12 +342,18 @@ def _validate_inspected_values(result):
 
 def _unreferenced(model, pks):
     """The rows `pks` of `model` that no other row references (the files a
-    folder holds aside)."""
+    folder holds aside). A manifest in a folder that is referenced, such as a
+    measurement's derived folder, counts as referenced."""
     queryset = model.objects.filter(pk__in=pks)
     for rel in model._meta.related_objects:
         if rel.related_model is Manifest and rel.field.name == "folder":
             continue
         queryset = queryset.filter(**{f"{rel.name}__isnull": True})
+    if model is Manifest:
+        queryset = queryset.filter(
+            Q(folder__isnull=True)
+            | Q(folder__in=_unreferenced(ManifestSet, queryset.values("folder_id")))
+        )
     return queryset
 
 
@@ -1146,16 +1151,6 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     # as proposed in the docs, we would need extra logic everywhere the field
     # 'datafile_format' is used.
 
-    # All data is also stored in a standardized and "squeezed" (all filters, e.g.
-    # scaling and detrending, applied) format for faster loading and processing. This
-    # file is a netCDF3 file.
-    squeezed_datafile = models.ForeignKey(
-        Manifest,
-        null=True,
-        on_delete=models.SET_NULL,
-        related_name="topography_squeezed_datafiles",
-    )
-
     #
     # Fields with physical meta data
     #
@@ -1246,23 +1241,6 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         related_name="topography_derived",
     )
 
-    # Deprecated: the thumbnail, the squeezed datafile and the deep zoom images
-    # in `derived` (`deepzoom` is `derived` itself, if it holds `dzi.json`).
-    # Kept, and kept pointing into `derived`, until the readers in other
-    # packages read `derived`.
-    thumbnail = models.ForeignKey(
-        Manifest,
-        null=True,
-        on_delete=models.SET_NULL,
-        related_name="topography_thumbnails",
-    )
-    deepzoom = models.ForeignKey(
-        ManifestSet,
-        null=True,
-        on_delete=models.SET_NULL,
-        related_name="topography_deepzooms",
-    )
-
     # Changes in these fields trigger a refresh of the topography cache and of all analyses
     _significant_fields = {
         "size_x",
@@ -1277,7 +1255,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     }  # + 'instrument_parameters'
 
     # Derived files that `refresh_cache` replaces
-    _DERIVED_FIELDS = ("derived", "thumbnail", "deepzoom", "squeezed_datafile")
+    _DERIVED_FIELDS = ("derived",)
 
     # The fields an inspection determines that a user may edit as well. Recording
     # an inspection writes these only where it changed them (see `apply_inspection`)
@@ -1503,18 +1481,31 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
 
         delete("datafile")
         derived = self._derived("derived")
-        # The deprecated fields point into `derived`, unless not migrated yet
-        for name in ("squeezed_datafile", "thumbnail"):
-            manifest = self._derived(name)
-            if manifest is not None and (
-                derived is None or manifest.folder_id != derived.pk
-            ):
-                manifest.delete()
-        deepzoom = self._derived("deepzoom")
-        if deepzoom is not None and (derived is None or deepzoom.pk != derived.pk):
-            deepzoom.delete()
         if derived is not None:
             derived.delete()
+
+    def derived_file(self, filename):
+        """The file `filename` in the derived folder (see `derived`), or None.
+
+        The files are named by the processing steps that write them, e.g.
+        `SQUEEZED_FILENAME` (`topobank.manager.steps`)."""
+        if self.derived_id is None:
+            return None
+        return Manifest.objects.filter(
+            folder_id=self.derived_id, filename=filename
+        ).first()
+
+    def thumbnail_file(self):
+        """The thumbnail (`thumbnail.<format>`) in the derived folder, or None."""
+        if self.derived_id is None:
+            return None
+        return (
+            Manifest.objects.filter(
+                folder_id=self.derived_id, filename__startswith=f"{THUMBNAIL_STEM}."
+            )
+            .order_by("filename")
+            .first()
+        )
 
     def __str__(self):
         return "Measurement '{0}'".format(self.name)
@@ -1756,7 +1747,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             "datafile": {
                 "original": self.datafile.filename,
                 "squeezed-netcdf": (
-                    self.squeezed_datafile.filename if self.squeezed_datafile_id else None
+                    SQUEEZED_FILENAME
+                    if self.derived_file(SQUEEZED_FILENAME) is not None
+                    else None
                 ),
             },
             "data_source": self.data_source,
@@ -1819,9 +1812,6 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         # Set file names of derived data to None, otherwise they will be deleted and become unavailable to the
         # original topography
         copy.derived = None
-        copy.thumbnail = None
-        copy.deepzoom = None
-        copy.squeezed_datafile = None
         copy.kind = None
 
         # Copy tags
@@ -2561,16 +2551,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 .values(*(f"{name}_id" for name in self._DERIVED_FIELDS))
                 .first()
             )
-        if row is not None:
-            ids = [row["thumbnail_id"], row["squeezed_datafile_id"]]
-            own = Q(pk__in=[pk for pk in ids if pk is not None])
-            for folder in ("derived_id", "deepzoom_id"):
-                if row[folder] is not None:
-                    own |= Q(folder_id=row[folder])
+        if row is not None and row["derived_id"] is not None:
             keys -= set(
-                Manifest.objects.filter(own, file__in=keys).values_list(
-                    "file", flat=True
-                )
+                Manifest.objects.filter(
+                    folder_id=row["derived_id"], file__in=keys
+                ).values_list("file", flat=True)
             )
         transaction.on_commit(lambda: delete_keys(default_storage, sorted(keys)))
 
@@ -2799,12 +2784,10 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
 
         Creates the folder and the manifests of files already in storage, without
         copying them. For a result that is not `complete` (single steps rerun),
-        the files of the other steps are moved over from the current folder. The
-        deprecated fields `thumbnail`, `squeezed_datafile` and `deepzoom` are
-        pointed into the new folder. Returns the folders (and manifests) that are
-        replaced: the ones `row` references (the row as locked now, so that files
-        a concurrent refresh swapped in are replaced too), or this instance does
-        when there is no row yet. A result without derived entries (metadata
+        the files of the other steps are moved over from the current folder.
+        Returns the folders that are replaced: the one `row` references (the row
+        as locked now, so that files a concurrent refresh swapped in are replaced
+        too), or this instance does when there is no row yet. A result without derived entries (metadata
         incomplete) changes nothing.
         """
         if not result.derived:
@@ -2867,57 +2850,13 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             Manifest.objects.filter(pk__in=keep).update(folder=new)
 
         self.derived = new
-        self._point_deprecated_fields(new)
 
         retired = []
         if old_id is not None:
             old = ManifestSet.objects.filter(pk=old_id).first()
             if old is not None:
                 retired.append(old)
-        # Files referenced from outside the derived folder (none are, once
-        # migrated; kept for safety)
-        for field, model in (
-            ("thumbnail", Manifest),
-            ("squeezed_datafile", Manifest),
-            ("deepzoom", ManifestSet),
-        ):
-            pk = ids[field]
-            if pk is None or (model is ManifestSet and pk == old_id):
-                continue
-            obj = model.objects.filter(pk=pk).first()
-            if obj is None:
-                continue
-            if model is Manifest and obj.folder_id is not None and obj.folder_id in (
-                old_id,
-                new.pk,
-            ):
-                continue
-            retired.append(obj)
         return retired
-
-    def _point_deprecated_fields(self, folder):
-        """Point `thumbnail`, `squeezed_datafile` and `deepzoom` into the derived
-        `folder` (see `derived`)."""
-        manifests = {
-            filename: pk
-            for pk, filename in Manifest.objects.filter(folder=folder)
-            .filter(
-                Q(filename=SQUEEZED_FILENAME)
-                | Q(filename__startswith=f"{THUMBNAIL_STEM}.")
-                | Q(filename=DEEPZOOM_FILENAME)
-            )
-            .values_list("pk", "filename")
-        }
-        self.squeezed_datafile_id = manifests.get(SQUEEZED_FILENAME)
-        self.thumbnail_id = next(
-            (
-                pk
-                for filename, pk in sorted(manifests.items())
-                if filename.startswith(f"{THUMBNAIL_STEM}.")
-            ),
-            None,
-        )
-        self.deepzoom_id = folder.pk if DEEPZOOM_FILENAME in manifests else None
 
     def _configured_step(self, name, builtin=True):
         """The configured processing step called `name`, or None.
@@ -2981,8 +2920,8 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         return self._squeezed_reference()[1]
 
     def _squeezed_reference(self):
-        """The squeezed datafile the row references now (its id, or None), and
-        whether it is current (see `squeezed_datafile_is_current`).
+        """The squeezed datafile in the derived folder the row references now
+        (its id, or None), and whether it is current (see `squeezed_datafile_is_current`).
 
         The reference and the record of the step that wrote it are read in one
         query, so that they belong together however reprocessing interleaves.
@@ -2992,13 +2931,17 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         record = ProcessingStepRecord.objects.filter(
             topography=OuterRef("pk"), name=SqueezedStep.name, succeeded=True
         )
+        squeezed = Manifest.objects.filter(
+            folder_id=OuterRef("derived_id"), filename=SQUEEZED_FILENAME
+        )
         row = (
             Topography.all_objects.filter(pk=self.pk)
             .annotate(
+                squeezed_id=Subquery(squeezed.values("pk")[:1]),
                 squeezed_version=Subquery(record.values("version")[:1]),
                 squeezed_digest=Subquery(record.values("parameters_digest")[:1]),
             )
-            .values_list("squeezed_datafile_id", "squeezed_version", "squeezed_digest")
+            .values_list("squeezed_id", "squeezed_version", "squeezed_digest")
             .first()
         )
         if row is None:

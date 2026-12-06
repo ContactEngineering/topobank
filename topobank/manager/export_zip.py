@@ -19,6 +19,7 @@ from topobank.supplib.json import ExtendedJSONEncoder
 
 from .container_schema import CONTAINER_METADATA_FILENAME, ContainerMeta
 from .models import Topography
+from .steps import SQUEEZED_FILENAME
 
 _log = logging.getLogger(__name__)
 
@@ -136,16 +137,15 @@ def _write_container(zf, surfaces, extra_metadata, progress_recorder) -> int:
             #
             # Also add squeezed netcdf file, if possible
             #
-            if topography.squeezed_datafile:
+            squeezed = topography.derived_file(SQUEEZED_FILENAME)
+            if squeezed is not None:
                 squeezed_name_in_container = (
                     f"{surface_prefix}{topography_prefix}{slugified_name}-squeezed.nc"
                 )
                 topo_dict["datafile"]["squeezed-netcdf"] = squeezed_name_in_container
 
                 # add topography file to ZIP archive
-                zf.writestr(
-                    squeezed_name_in_container, topography.squeezed_datafile.read()
-                )
+                zf.writestr(squeezed_name_in_container, squeezed.read())
 
             topography_dicts.append(topo_dict)
 

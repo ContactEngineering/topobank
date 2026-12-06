@@ -18,8 +18,9 @@ from django.utils import timezone
 
 from topobank.analysis.models import WorkflowResult
 from topobank.manager.models import Topography, post_refresh_cache
-from topobank.manager.steps import SqueezedStep
+from topobank.manager.steps import SQUEEZED_FILENAME, SqueezedStep
 from topobank.testing.factories import Topography1DFactory, Topography2DFactory
+from topobank.testing.utils import squeezed_id
 
 
 @contextlib.contextmanager
@@ -211,12 +212,12 @@ def test_an_inspection_whose_change_cannot_be_announced_is_not_recorded():
 
     stored = _fresh(topo)
     assert stored.data_changed
-    assert (stored.derived_id, stored.squeezed_datafile_id) == (
+    assert (stored.derived_id, squeezed_id(stored)) == (
         old.derived_id,
-        old.squeezed_datafile_id,
+        squeezed_id(old),
     )
-    assert stored.squeezed_datafile.file.storage.exists(
-        stored.squeezed_datafile.file.name
+    assert stored.derived_file(SQUEEZED_FILENAME).file.storage.exists(
+        stored.derived_file(SQUEEZED_FILENAME).file.name
     )
 
     with _announcements() as announced:

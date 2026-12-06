@@ -156,8 +156,8 @@ Task processing
         ``thumbnail``, ``pyramid``) or the import path of a step provided by another package.
         ``squeezed`` always runs, and is all that runs by default: a deployment lists the images its
         frontend shows. ``thumbnail`` writes ``thumbnail.<format>``, ``pyramid`` the height values of a
-        map at every zoom level in one file (``pyramid.ozx``). JPEG deep zoom images (``dzi.json``),
-        which fill the deprecated field ``deepzoom``, are a step of the deployment that shows them.
+        map at every zoom level in one file (``pyramid.ozx``). JPEG deep zoom images (``dzi.json``)
+        are a step of the deployment that shows them.
         The files of all steps go into the measurement's ``derived`` folder under names fixed by the
         steps, next to the folder's ``index.json`` and the ``result.json`` of the run that wrote it.
         A step applies to the kinds of

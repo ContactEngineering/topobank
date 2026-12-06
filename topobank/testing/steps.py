@@ -13,7 +13,7 @@ from topobank_file_processing.rendering import visualization_topography
 
 class DeepZoomStep:
     """JPEG deep zoom images of a map: `dzi.json` and the tiles in
-    `dzi_files/`. Fills the deprecated field `Topography.deepzoom`."""
+    `dzi_files/`."""
 
     name = "deepzoom"
     version = "2"
