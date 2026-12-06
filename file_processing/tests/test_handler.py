@@ -8,7 +8,7 @@ from unittest import mock
 import pytest
 from scipy.io import netcdf_file
 
-from topobank_file_processing import handler, inspection, schemas
+from topobank_file_processing import handler, inspection, schemas, steps
 from topobank_file_processing.s3 import S3Storage
 from topobank_file_processing.storage import (
     FolderWriter,
@@ -89,7 +89,7 @@ def test_a_run_writes_its_files_its_index_and_its_report(storage):
         "thumbnail.jpeg": "thumbnail",
     }
     assert index.steps == {
-        "squeezed": {"version": "1", "required": True},
+        "squeezed": {"version": steps.SqueezedStep.version, "required": False},
         "thumbnail": {"version": "1", "required": True},
     }
     # Of the measurement as it stands after the file was read: with the

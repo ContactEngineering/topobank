@@ -146,6 +146,29 @@ class InspectionParameters:
             json.dumps(_canonical(self.to_dict()), sort_keys=True, default=str).encode()
         ).hexdigest()
 
+    #: The fields the heights a reader returns depend on: what the squeezed
+    #: datafile is written with (`data_digest`)
+    DATA_FIELDS = (
+        "kind",
+        "data_source",
+        "size_x",
+        "size_y",
+        "unit",
+        "height_scale",
+        "is_periodic",
+        "fill_undefined_data_mode",
+        "detrend_mode",
+    )
+
+    def data_digest(self):
+        """A stable hash over the fields the heights depend on (`DATA_FIELDS`):
+        files written with the same data digest hold the same heights, whatever
+        the measurement is called and whichever images the deployment wants."""
+        data = {name: getattr(self, name) for name in self.DATA_FIELDS}
+        return hashlib.sha256(
+            json.dumps(_canonical(data), sort_keys=True, default=str).encode()
+        ).hexdigest()
+
     @classmethod
     def from_dict(cls, data):
         data = dict(data)

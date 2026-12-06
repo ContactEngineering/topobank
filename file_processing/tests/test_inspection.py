@@ -133,7 +133,7 @@ def test_inspection_needs_no_database(tmp_path):
     assert "pyramid.ozx" not in _files(result, "deepzoom")
     assert {name: entry["version"] for name, entry in result.derived.items()} == {
         "deepzoom": "2",
-        "squeezed": "1",
+        "squeezed": steps.SqueezedStep.version,
         "thumbnail": "1",
     }
     for key in result.written_keys():

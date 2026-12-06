@@ -28,6 +28,7 @@ from topobank.manager.models import (
     post_refresh_cache,
     processing_storage_prefix,
 )
+from topobank.manager.steps import SqueezedStep
 from topobank.taskapp import custodian, utils
 from topobank.taskapp.custodian import find_lost
 from topobank.taskapp.models import TaskRun, TaskStateModel
@@ -178,7 +179,7 @@ def test_the_derived_files_are_referenced_where_they_were_written(broker, writte
     assert sorted(stored.processing_steps.values_list("name", "version")) == [
         ("deepzoom", "2"),
         ("pyramid", "1"),
-        ("squeezed", "1"),
+        ("squeezed", SqueezedStep.version),
         ("thumbnail", "1"),
     ]
     assert all(name.startswith(f"{prefix}/") for name in names)
