@@ -13,6 +13,7 @@ from unittest import mock
 import pytest
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
+from django.db import transaction
 from django.utils import timezone
 from topobank_file_processing.handler import run
 from topobank_file_processing.schemas import RunReport
@@ -334,11 +335,13 @@ def test_a_report_without_its_notification_is_recorded_by_the_sweep(
 ):
     settings.TOPOBANK_PROCESSING_REPORTS_IN_STORAGE = True
     topo = Topography1DFactory()
-    _run(_start(topo))
+    request = _start(topo)
+    _run(request)
 
+    # Within its grace: not looked at, nor to be failed as lost
     assert backends.sweep_unrecorded_results(clean_up=lambda work: None) == (
         0,
-        frozenset(),
+        frozenset({request["task_id"]}),
     )
     _age(topo, 10)
     assert backends.sweep_unrecorded_results(clean_up=lambda work: None) == (
@@ -473,6 +476,74 @@ def test_a_report_that_cannot_be_decoded_fails_its_run(broker, backend, result):
     assert stored.task_state == TaskStateModel.FAILURE
     assert "cannot be read" in stored.task_error
     assert cleaned_up and cleaned_up[0]["task_id"] == request["task_id"]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_run_within_the_grace_of_the_sweep_is_not_failed_as_lost(
+    broker, backend, settings
+):
+    """However short the custodian's own threshold: its report may be about to
+    be notified."""
+    settings.TOPOBANK_PROCESSING_REPORTS_IN_STORAGE = True
+    settings.TOPOBANK_RESULT_SWEEP_GRACE = 30 * 60
+    topo = Topography1DFactory()
+    _run(_start(topo))
+    _age(topo, 20)
+
+    with mock.patch.object(custodian, "live_task_ids", return_value=None):
+        summary = custodian.reap_lost_tasks(
+            min_age_minutes=0, require_confirmation=False
+        )
+
+    assert summary["failed"] == 0
+    assert summary["spared"] == 1
+    assert Topography.objects.get(pk=topo.pk).task_state == TaskStateModel.STARTED
+
+
+@pytest.mark.django_db(transaction=True)
+def test_the_files_of_a_measurement_gone_are_deleted_only_once_that_commits(
+    broker, backend
+):
+    topo = Topography1DFactory()
+    report = _run(_start(topo)).to_dict()
+    cleaned_up = []
+
+    with pytest.raises(RuntimeError):
+        with transaction.atomic():
+            Topography.all_objects.filter(pk=topo.pk).delete()
+            assert not backends.record_report(report, clean_up=cleaned_up.append)
+            raise RuntimeError("rolled back")
+
+    assert cleaned_up == []
+    assert Topography.objects.filter(pk=topo.pk).exists()
+
+    Topography.all_objects.filter(pk=topo.pk).delete()
+    assert not backends.record_report(report, clean_up=cleaned_up.append)
+    assert [work["topography"] for work in cleaned_up] == [topo.pk]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_report_of_the_wrong_structure_fails_its_run(broker, backend):
+    """It decodes, but its checks trip over it: no report, all the same."""
+    topo = Topography1DFactory()
+    request = _start(topo)
+    report = _run(request)
+    name = report.result.run_files[-1]["key"]
+    data = report.to_dict()
+    data["result"]["derived"]["squeezed"] = {
+        "version": "1",
+        "required": False,
+        "error": "failed",
+        "files": 7,
+    }
+    default_storage.delete(name)
+    default_storage.save(name, ContentFile(json.dumps(data).encode()))
+
+    assert backends.record_result_file(name, clean_up=lambda work: None)
+
+    stored = Topography.objects.get(pk=topo.pk)
+    assert stored.task_state == TaskStateModel.FAILURE
+    assert "malformed" in stored.task_error
 
 
 def test_a_report_round_trips_through_json():
