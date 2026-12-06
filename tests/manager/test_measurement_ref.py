@@ -110,7 +110,8 @@ def test_an_unprocessed_measurement_is_read_with_the_instrument_data_of_its_file
 
 
 @pytest.mark.django_db(transaction=True)
-def test_a_measurement_whose_upload_has_not_arrived_has_no_reference(broker):
+@pytest.mark.usefixtures("broker")
+def test_a_measurement_whose_upload_has_not_arrived_has_no_reference():
     topo = _unprocessed_measurement(uploaded=False)
 
     with pytest.raises(ValueError, match="no data file"):
@@ -118,7 +119,8 @@ def test_a_measurement_whose_upload_has_not_arrived_has_no_reference(broker):
 
 
 @pytest.mark.django_db(transaction=True)
-def test_an_upload_that_arrived_unconfirmed_is_confirmed_for_its_reference(broker):
+@pytest.mark.usefixtures("broker")
+def test_an_upload_that_arrived_unconfirmed_is_confirmed_for_its_reference():
     """Before its notification: confirmed, as `read` would, without waiting for
     the processing that starts."""
     topo = _unprocessed_measurement()
