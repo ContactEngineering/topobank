@@ -7,14 +7,15 @@ own).
 It is the code a processing runtime needs: a Celery worker, or a container
 elsewhere that holds no Django, no database and nothing of topobank.
 
-It imports only the standard library, NumPy, Pillow, Matplotlib and
+It imports only the standard library, NumPy, Pillow, Matplotlib, pydantic and
 SurfaceTopography. topobank decides where processing runs and records what it
 finds; `topobank.manager.processing`, `.kinds` and `.steps` re-export this
 package under the names it had there.
 
 - `handler`: `run(request, storage)`, the entry point of every runtime
 - `schemas`: the contract: `ProcessingRequest`, `InspectionParameters`,
-  `InspectionResult`, `RunReport`, `DerivedIndex`
+  `InspectionResult`, `RunReport`, `DerivedIndex`, and `MeasurementRef` for
+  readers without database access
 - `storage`, `s3`: `Storage`, with `LocalStorage` and `S3Storage`
 - `files`: names of the derived files
 - `readers`: opening and reading a data file

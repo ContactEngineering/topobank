@@ -38,7 +38,11 @@ from SurfaceTopography.Container.SurfaceContainer import SurfaceContainer
 from SurfaceTopography.IO import ReaderBase
 from SurfaceTopography.Metadata import InstrumentParametersModel
 from SurfaceTopography.Support.UnitConversion import length_units
-from topobank_file_processing.schemas import RunReport, validate_report
+from topobank_file_processing.schemas import (
+    MeasurementRef,
+    RunReport,
+    validate_report,
+)
 
 from ..authorization import get_permission_model
 from ..authorization.mixins import PermissionMixin
@@ -2169,6 +2173,61 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                     defaults.TOPOBANK_PROCESSING_STEP_OPTIONS,
                 )
             ),
+        )
+
+    def measurement_ref(self, id=None, ref=None):
+        """A reference to this measurement for a reader without database access.
+
+        A workflow runner outside of Django reads measurements from locations it
+        is handed. With this reference it reads the raw data file the way
+        `read` does without the squeezed datafile: with the parameters the user
+        set (size, unit, height scale, detrending, undefined-data fill,
+        periodicity, instrument). It never waits for processing::
+
+            ref = topography.measurement_ref(ref=location)
+            data = ref.model_dump(mode="json")
+            ...
+            # In the runner, with `topobank_file_processing`
+            topography = MeasurementRef.model_validate(data).read(file)
+
+        The parameters are those the measurement has now; a runner reads the
+        same heights as topobank for as long as they are not edited.
+
+        Parameters
+        ----------
+        id : str, optional
+            The label the runner identifies the measurement by; it treats it as
+            opaque. (Default: the id of this measurement)
+        ref : str, optional
+            The location of the data file, as the runner opens it (a storage URI,
+            say). (Default: the URL of the data file, `Manifest.url`)
+
+        Returns
+        -------
+        topobank_file_processing.schemas.MeasurementRef
+            `id`, `ref`, `name` (of the measurement), `datafile_format` (None
+            to detect the format), `with_instrument_info` and `parameters` (the
+            `InspectionParameters`). Validated when built, and again by a runner
+            that validates what it is handed.
+
+        Raises
+        ------
+        ValueError
+            The measurement has no data file yet.
+        """
+        # An upload that has arrived but was not confirmed yet is confirmed,
+        # as `read` does (which looks in storage only then)
+        if self.datafile is None or not self.datafile.confirm_upload():
+            raise ValueError(f"Measurement {self.pk} has no data file.")
+        return MeasurementRef(
+            id=str(self.pk if id is None else id),
+            ref=self.datafile.url if ref is None else ref,
+            name=self.name,
+            datafile_format=self.datafile_format,
+            # An unprocessed measurement is read with the file's instrument
+            # information (see `has_instrument_info`)
+            with_instrument_info=self.has_instrument_info,
+            parameters=self.inspection_parameters(filename=self.datafile.filename),
         )
 
     def refresh_cache(self, timer=None):
