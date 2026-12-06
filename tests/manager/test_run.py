@@ -67,7 +67,7 @@ def test_the_derived_folder_holds_the_index_and_the_report_of_its_run(
     assert first["result.json"] == f"{folder}/result.json"
 
     with default_storage.open(first["index.json"]) as fobj:
-        index = processing.DerivedIndex.from_dict(json.load(fobj))
+        index = processing.DerivedIndex.model_validate(json.load(fobj))
     assert {item["filename"]: item["key"] for item in index.files} == {
         name: key
         for name, key in first.items()
@@ -77,7 +77,7 @@ def test_the_derived_folder_holds_the_index_and_the_report_of_its_run(
         topo.processing_steps.values_list("name", flat=True)
     )
     with default_storage.open(first["result.json"]) as fobj:
-        report = processing.RunReport.from_dict(json.load(fobj))
+        report = processing.RunReport.model_validate(json.load(fobj))
     processing.validate_report(report)
     assert report.measurement == topo.pk
     assert report.target == folder
@@ -166,7 +166,7 @@ def test_a_step_cannot_claim_a_file_of_the_run():
                 "required": True,
                 "files": [
                     {
-                        "filename": "index.json",
+                        "filename": "squeezed.nc",
                         "key": f"{topo.processing_folder('x')}/index.json",
                         "size": 1,
                     }
@@ -175,6 +175,8 @@ def test_a_step_cannot_claim_a_file_of_the_run():
         },
         complete=True,
     )
+    # Not built so: changed after
+    result.derived["squeezed"]["files"][0]["filename"] = "index.json"
 
     with pytest.raises(ValueError, match="a file of the run"):
         topo.apply_inspection(result, prefix=topo.processing_folder("x"))
@@ -271,7 +273,7 @@ def test_a_run_reads_the_data_file_from_storage():
 
     assert request.source == topo.datafile.file.name
     assert request.measurement == topo.pk
-    assert json.loads(json.dumps(request.to_dict()))["parameters"]["name"] == topo.name
+    assert json.loads(json.dumps(request.model_dump(mode="json")))["parameters"]["name"] == topo.name
     # A data file that is gone fails the run with the error the missing-file
     # report is made from
     Manifest.objects.filter(pk=topo.datafile.pk).update(file="uploads/none.txt")

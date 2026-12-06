@@ -6,15 +6,15 @@ import itertools
 import json
 import logging
 import posixpath
-import re
 import warnings
 from collections import defaultdict
 from copy import deepcopy
-from typing import List
+from typing import Any, List
 from uuid import UUID, uuid4
 
 import django.dispatch
 import numpy as np
+import pydantic
 import tagulous.models as tm
 from botocore.exceptions import ClientError
 from celery.exceptions import SoftTimeLimitExceeded
@@ -54,7 +54,6 @@ from ..authorization.models import (
 from ..exceptions import TaskBackendError
 from ..files.missing import missing_file_guard, report_missing_file
 from ..files.models import Manifest, ManifestSet
-from ..files.utils import is_folder_filename
 from ..settings import defaults
 from ..taskapp.models import TaskStateModel
 from ..taskapp.utils import in_celery_worker_process, run_task
@@ -63,8 +62,6 @@ from . import processing
 from .kinds import UnknownMeasurementKindError, get_adapter
 from .processing import (
     INSPECTED_FIELDS,
-    MAX_FILENAME_LENGTH,
-    RESULT_VERSION,
     SQUEEZED_DATAFILE_FORMAT,
     RUN_FILENAMES,
     DjangoStorage,
@@ -93,9 +90,6 @@ from .steps import (
 )
 
 _log = logging.getLogger(__name__)
-
-#: What a processing step may be called
-_STEP_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 
 # Errors raised when a stored file has been deleted: the manifest row is gone,
 # or the bytes are (FileSystemStorage raises FileNotFoundError, S3 a ClientError).
@@ -166,26 +160,43 @@ def _run_id(task_id):
         raise ValueError(f"'{task_id}' is not the id of a run.") from None
 
 
+def error_reason(exc):
+    """Why `exc` was raised, in one line: for a `pydantic.ValidationError`
+    each error with where it was found, without the input."""
+    if isinstance(exc, pydantic.ValidationError):
+        return "; ".join(
+            f"{'.'.join(str(part) for part in error['loc']) or 'value'}: "
+            f"{error['msg']}"
+            for error in exc.errors()
+        )
+    return str(exc) or type(exc).__name__
+
+
+class _RunIdentity(pydantic.BaseModel):
+    """The run a report answers, read on its own: checked where the run is
+    looked up (`_run_id`, `Topography.record_report`)."""
+
+    model_config = pydantic.ConfigDict(extra="ignore")
+
+    task_id: Any = None
+    measurement: Any = None
+
+
 def _decode_report(report):
     """`report` (a `RunReport`, or its dict) as a `RunReport`, and why it
     cannot be read, or None.
 
-    A dict that is no report still names its run, if it does: decoded as a
-    report of that run with nothing else, so that recording it fails the run.
+    A dict that is no report still names its run, if it does: decoded as only
+    the identity of that run (`_RunIdentity`), so that recording it fails the
+    run.
     """
     if not isinstance(report, dict):
         return report, None
+    identity = _RunIdentity.model_validate(report)
     try:
-        return RunReport.from_dict(report), None
-    except (TypeError, ValueError, AttributeError, KeyError) as exc:
-        return (
-            RunReport(
-                target=report.get("target"),
-                task_id=report.get("task_id"),
-                measurement=report.get("measurement"),
-            ),
-            str(exc) or type(exc).__name__,
-        )
+        return RunReport.model_validate(report), None
+    except ValueError as exc:
+        return identity, error_reason(exc)
 
 
 def _validate_inspection_result(result, prefix):
@@ -195,70 +206,20 @@ def _validate_inspection_result(result, prefix):
     it reaches the database: a field outside what an inspection determines, or a
     file outside the inspections' storage prefix, could otherwise overwrite any
     field or make a manifest of (and later delete) any stored object.
+
+    Its version, the fields it may set and the shape of its files are checked as
+    the contract has them, by validating it anew (`InspectionResult`): it may
+    have been changed since it was built. What only the database knows is
+    checked here: that its step versions fit their records, and that its files
+    lie under `prefix`.
     """
-    if result.version != RESULT_VERSION:
-        raise ValueError(
-            f"Cannot apply an inspection result of version {result.version}; this "
-            f"is version {RESULT_VERSION}."
-        )
-    unknown = set(result.fields) - set(INSPECTED_FIELDS)
-    if unknown:
-        raise ValueError(
-            f"An inspection result may not set {', '.join(sorted(unknown))}."
-        )
+    result = InspectionResult.model_validate(result.model_dump(warnings=False))
     for name, entry in result.derived.items():
-        if not (
-            isinstance(name, str)
-            and _STEP_NAME.fullmatch(name)
-            and isinstance(entry, dict)
-            and isinstance(entry.get("version"), str)
-            and len(entry["version"]) <= ProcessingStepRecord.VERSION_LENGTH
-            and isinstance(entry.get("required", False), bool)
-            and (isinstance(entry.get("files"), list) != isinstance(entry.get("error"), str))
-        ):
+        if len(entry["version"]) > ProcessingStepRecord.VERSION_LENGTH:
             raise ValueError(
                 f"An inspection result has a malformed entry for step {name!r}."
             )
-        for item in entry.get("files") or []:
-            if not (
-                isinstance(item, dict)
-                and isinstance(item.get("key"), str)
-                # A relative path as a folder names its files (no `.`, `..` or
-                # empty segment, no backslash), as `register_stored_files`
-                # requires: the folder's files are looked up by these names
-                and is_folder_filename(item.get("filename"))
-                and len(item["filename"]) <= MAX_FILENAME_LENGTH
-                and (
-                    item.get("size") is None
-                    or (isinstance(item["size"], int) and item["size"] >= 0)
-                )
-            ):
-                raise ValueError(
-                    f"An inspection result names a malformed file for {name}."
-                )
-            if item["filename"] in RUN_FILENAMES:
-                raise ValueError(
-                    f"An inspection result names a file of the run for {name}."
-                )
-    # The files of the run itself: its index and its report
-    if not isinstance(result.run_files, list) or not all(
-        isinstance(item, dict)
-        and isinstance(item.get("key"), str)
-        and item.get("filename") in RUN_FILENAMES
-        and (
-            item.get("size") is None
-            or (isinstance(item["size"], int) and item["size"] >= 0)
-        )
-        for item in result.run_files
-    ):
-        raise ValueError("An inspection result names malformed files of the run.")
-    filenames = [item["filename"] for item in result.written_files()]
-    if len(set(filenames)) < len(filenames):
-        raise ValueError("An inspection result names a derived file twice.")
-    keys = result.written_keys()
-    if len(set(keys)) < len(keys):
-        raise ValueError("An inspection result names a file more than once.")
-    for key in keys:
+    for key in result.written_keys():
         if not _confined_key(key, prefix):
             raise ValueError(
                 f"An inspection result references '{key}', which is not under "
@@ -2377,8 +2338,10 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         checked first."""
         if result is None:
             return
-        found = InspectionResult(fields=result.fields, version=result.version)
         try:
+            # Checked as it is built: fields an inspection may not set are
+            # refused, and only logged
+            found = InspectionResult(fields=result.fields, version=result.version)
             if checked:
                 _validate_inspected_values(found)
             with transaction.atomic():
@@ -2697,7 +2660,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             stacklevel=2,
         )
         task_id = _run_id(task_id)
-        report = RunReport(
+        # Built unchecked: what the backend found is checked as it is recorded
+        # (`apply_inspection`), a run that failed with its derived files as well
+        report = RunReport.model_construct(
             target=self.processing_folder(task_id),
             result=result,
             error=None

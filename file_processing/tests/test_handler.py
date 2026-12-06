@@ -1,6 +1,5 @@
 """`run(request, storage)`: what every runtime calls, and what it leaves behind."""
 
-import dataclasses
 import json
 import os
 from unittest import mock
@@ -61,7 +60,7 @@ def test_a_run_writes_its_files_its_index_and_its_report(storage):
     request = _request(storage, steps=("squeezed", "thumbnail"))
 
     # As a runtime gets the request: from JSON
-    report = handler.run(json.loads(json.dumps(request.to_dict())), storage)
+    report = handler.run(json.loads(json.dumps(request.model_dump(mode="json"))), storage)
 
     assert not report.failed and report.exception is None
     assert (report.task_id, report.measurement) == (request.task_id, 7)
@@ -79,11 +78,11 @@ def test_a_run_writes_its_files_its_index_and_its_report(storage):
     schemas.validate_report(report, request)
 
     # The stored report is the one handed back
-    stored = schemas.RunReport.from_dict(_read_json(storage, f"{TARGET}/result.json"))
+    stored = schemas.RunReport.model_validate(_read_json(storage, f"{TARGET}/result.json"))
     schemas.validate_report(stored, request)
-    assert stored.to_dict() == report.to_dict()
+    assert stored.model_dump(mode="json") == report.model_dump(mode="json")
 
-    index = schemas.DerivedIndex.from_dict(_read_json(storage, f"{TARGET}/index.json"))
+    index = schemas.DerivedIndex.model_validate(_read_json(storage, f"{TARGET}/index.json"))
     assert {item["filename"]: item["step"] for item in index.files} == {
         "squeezed.nc": "squeezed",
         "thumbnail.jpeg": "thumbnail",
@@ -97,18 +96,19 @@ def test_a_run_writes_its_files_its_index_and_its_report(storage):
     assert index.parameters_digest == report.result.parameters_digest
     assert (
         index.parameters_digest
-        == dataclasses.replace(
-            request.parameters, data_source=0, kind="topography-map"
+        == request.parameters.model_copy(
+            update=dict(data_source=0, kind="topography-map")
         ).digest()
         != request.parameters.digest()
     )
     # A run of the measurement as it then stands is given those parameters
-    again = dataclasses.replace(
-        request,
-        target=f"{TARGET}2",
-        parameters=dataclasses.replace(
-            request.parameters, data_source=0, kind="topography-map"
-        ),
+    again = request.model_copy(
+        update=dict(
+            target=f"{TARGET}2",
+            parameters=request.parameters.model_copy(
+                update=dict(data_source=0, kind="topography-map")
+            ),
+        )
     )
     assert handler.run(again, storage).result.parameters_digest == (
         index.parameters_digest
@@ -197,7 +197,7 @@ def test_a_report_that_cannot_be_stored_is_raised(storage):
 
 def test_a_report_of_a_failed_run_that_cannot_be_stored_is_raised(storage):
     """The error that failed the run is kept as the cause."""
-    request = dataclasses.replace(_request(storage), source="raw/missing.txt")
+    request = _request(storage).model_copy(update=dict(source="raw/missing.txt"))
 
     with mock.patch.object(storage, "upload", side_effect=OSError("storage is full")):
         with pytest.raises(OSError, match="storage is full") as raised:
@@ -298,7 +298,7 @@ def test_a_request_survives_json():
     )
 
     assert (
-        schemas.ProcessingRequest.from_dict(json.loads(json.dumps(request.to_dict())))
+        schemas.ProcessingRequest.model_validate(json.loads(json.dumps(request.model_dump(mode="json"))))
         == request
     )
 
@@ -306,11 +306,11 @@ def test_a_request_survives_json():
 def test_a_request_of_another_version_is_refused():
     data = schemas.ProcessingRequest(
         source="raw/a.txt", target=TARGET, parameters=_parameters()
-    ).to_dict()
+    ).model_dump(mode="json")
     data["version"] = schemas.REQUEST_VERSION + 1
 
     with pytest.raises(ValueError, match="version"):
-        schemas.ProcessingRequest.from_dict(data)
+        schemas.ProcessingRequest.model_validate(data)
     # Built directly as well, which is the other form `run` takes
     with pytest.raises(ValueError, match="version"):
         schemas.ProcessingRequest(
@@ -337,7 +337,9 @@ def test_the_digest_covers_every_parameter():
     assert params.digest() == _parameters().digest()
     # As the database hands a value back, or JSON
     assert _parameters(size_x=1, steps=list(params.steps)).digest() == params.digest()
-    assert _parameters(is_periodic=True).digest() != _parameters(is_periodic=1).digest()
+    # A number is no periodicity: refused, rather than hashed as one
+    with pytest.raises(ValueError):
+        _parameters(is_periodic=1)
     for change in (
         {"detrend_mode": "height"},
         {"name": "another"},

@@ -142,7 +142,7 @@ def test_inspection_needs_no_database(tmp_path):
 
 def test_only_the_squeezed_datafile_is_written_by_default(tmp_path):
     """Which images a measurement gets is for the deployment to say."""
-    assert schemas.InspectionParameters.__dataclass_fields__["steps"].default == (
+    assert schemas.InspectionParameters.model_fields["steps"].default == (
         "squeezed",
     )
     writer = LocalWriter(str(tmp_path))
@@ -259,8 +259,8 @@ def test_the_deep_zoom_images_share_one_folder(tmp_path):
 def test_parameters_survive_json():
     params = _parameters(visualization_detrend_mode="height")
 
-    restored = schemas.InspectionParameters.from_dict(
-        json.loads(json.dumps(params.to_dict()))
+    restored = schemas.InspectionParameters.model_validate(
+        json.loads(json.dumps(params.model_dump(mode="json")))
     )
 
     assert restored == params

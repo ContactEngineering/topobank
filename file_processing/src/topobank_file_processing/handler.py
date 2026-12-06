@@ -89,7 +89,7 @@ def run(request, storage, timer=None, reraise=()):
         error that failed the run in its `exception`.
     """
     if isinstance(request, dict):
-        request = ProcessingRequest.from_dict(request)
+        request = ProcessingRequest.model_validate(request)
     writer = FolderWriter(storage, request.target)
     report = RunReport(
         target=request.target, task_id=request.task_id, measurement=request.measurement
@@ -129,7 +129,7 @@ def run(request, storage, timer=None, reraise=()):
             if result.derived:
                 index = DerivedIndex.of(result)
                 result.run_files.append(
-                    _save_json(writer, INDEX_FILENAME, index.to_dict(), tmpdir)
+                    _save_json(writer, INDEX_FILENAME, index.model_dump(mode="json"), tmpdir)
                 )
         except Exception as exc:
             _fail(report, writer, exc)
@@ -141,7 +141,7 @@ def run(request, storage, timer=None, reraise=()):
         entry = {"filename": RESULT_FILENAME, "key": writer.key(RESULT_FILENAME)}
         result.run_files.append(entry)
         try:
-            _save_json(writer, RESULT_FILENAME, report.to_dict(), tmpdir)
+            _save_json(writer, RESULT_FILENAME, report.model_dump(mode="json"), tmpdir)
         except BaseException as exc:
             # No report, no run: whoever waits for the report would find a
             # folder that looks like a run still under way
