@@ -33,6 +33,15 @@ class TaskRun(NamedTuple):
     while_started: bool = False
 
 
+class SweepResult(NamedTuple):
+    """What `TaskStateModel.sweep_unrecorded_results` did: the number of runs
+    it ended (`recorded`), and the ids of the runs it could not check
+    (`unchecked`), which the custodian then does not fail as lost this pass."""
+
+    recorded: int = 0
+    unchecked: frozenset = frozenset()
+
+
 class TaskStateModel(models.Model):
     class Meta:
         abstract = True
@@ -720,9 +729,11 @@ class TaskStateModel(models.Model):
     def sweep_unrecorded_results(cls):
         """Record the results of runs on the task backend that are in storage but
         were never recorded, so that the custodian does not fail those runs as
-        lost. Called by the custodian before it looks for lost runs; returns the
-        number of runs ended. Does nothing by default."""
-        return 0
+        lost. Called by the custodian before it looks for lost runs; returns a
+        `SweepResult`: the number of runs ended, and the ids of the runs whose
+        results could not be looked for (storage failing, say), which are not
+        failed as lost this pass. Does nothing by default."""
+        return SweepResult()
 
     def task_lost(self, task_id=None):
         """Called once the custodian has failed this instance's run `task_id`
