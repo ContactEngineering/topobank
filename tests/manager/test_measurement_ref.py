@@ -44,7 +44,7 @@ def test_the_reference_names_the_data_file_and_the_parameters():
     )
     # As a runner is handed it
     data = ref.model_dump(mode="json")
-    assert data["parameters"] == ref.parameters.to_dict()
+    assert data["parameters"] == ref.parameters.model_dump(mode="json")
     assert MeasurementRef.model_validate(data) == ref
 
 

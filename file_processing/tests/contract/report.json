@@ -1,0 +1,90 @@
+{
+  "error": null,
+  "measurement": 7,
+  "result": {
+    "complete": true,
+    "derived": {
+      "squeezed": {
+        "files": [
+          {
+            "filename": "squeezed.nc",
+            "key": "derived/7/e3c1a3a2-55a7-4b0c-8f3e-0d8f6a3f6b11/1/squeezed.nc",
+            "size": 530120
+          }
+        ],
+        "required": false,
+        "version": "2-st1.28.0.dev13+g753a2612"
+      },
+      "thumbnail": {
+        "files": [
+          {
+            "filename": "thumbnail.jpeg",
+            "key": "derived/7/e3c1a3a2-55a7-4b0c-8f3e-0d8f6a3f6b11/1/thumbnail.jpeg",
+            "size": 7147
+          }
+        ],
+        "required": true,
+        "version": "1+867a172f0d17"
+      }
+    },
+    "fields": {
+      "bandwidth_lower": 3.90625e-08,
+      "bandwidth_upper": 1e-05,
+      "channel_names": [
+        [
+          "ZSensor",
+          "nm"
+        ],
+        [
+          "AmplitudeError",
+          null
+        ],
+        [
+          "Phase",
+          null
+        ],
+        [
+          "Height",
+          "nm"
+        ]
+      ],
+      "data_source": 0,
+      "datafile_format": "di",
+      "detrend_parameters": {},
+      "has_undefined_data": false,
+      "height_scale": 0.29638271279074097,
+      "height_scale_editable": false,
+      "instrument_name": "Dimension Icon",
+      "instrument_type": "undefined",
+      "is_periodic": false,
+      "is_periodic_editable": true,
+      "kind": "topography-map",
+      "measurement_date": "2014-12-15T13:33:51",
+      "resolution_x": 256,
+      "resolution_y": 256,
+      "short_reliability_cutoff": null,
+      "size_editable": false,
+      "size_x": 10000.0,
+      "size_y": 10000.0,
+      "undefined_data_fraction": 0.0,
+      "unit": "nm",
+      "unit_editable": false
+    },
+    "parameters_digest": "f988883b96fcd3a1973f6ade077c728353d6fc7f003a843423fc2de806141a02",
+    "run_files": [
+      {
+        "filename": "index.json",
+        "key": "derived/7/e3c1a3a2-55a7-4b0c-8f3e-0d8f6a3f6b11/1/index.json",
+        "size": 588
+      },
+      {
+        "filename": "result.json",
+        "key": "derived/7/e3c1a3a2-55a7-4b0c-8f3e-0d8f6a3f6b11/1/result.json"
+      }
+    ],
+    "version": 2
+  },
+  "target": "derived/7/e3c1a3a2-55a7-4b0c-8f3e-0d8f6a3f6b11/1",
+  "task_id": "e3c1a3a2-55a7-4b0c-8f3e-0d8f6a3f6b11",
+  "version": 1
+}

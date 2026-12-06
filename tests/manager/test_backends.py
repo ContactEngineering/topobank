@@ -153,7 +153,7 @@ def test_a_report_is_recorded(broker, backend):
     report = _run(request)
     cleaned_up = []
 
-    assert backends.record_report(report.to_dict(), clean_up=cleaned_up.append)
+    assert backends.record_report(report.model_dump(mode="json"), clean_up=cleaned_up.append)
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.SUCCESS
@@ -163,7 +163,7 @@ def test_a_report_is_recorded(broker, backend):
     (work_left,) = cleaned_up
     assert topo.derived_id in work_left["folders"]
     # Delivered again: the run has ended
-    assert not backends.record_report(report.to_dict(), clean_up=cleaned_up.append)
+    assert not backends.record_report(report.model_dump(mode="json"), clean_up=cleaned_up.append)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -172,7 +172,7 @@ def test_a_failed_run_is_recorded_as_failed(broker, backend):
     request = _start(topo)
     report = _run(request, fail=MemoryError("out of memory"))
 
-    assert backends.record_report(report.to_dict(), clean_up=lambda work: None)
+    assert backends.record_report(report.model_dump(mode="json"), clean_up=lambda work: None)
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.FAILURE
@@ -199,7 +199,7 @@ def test_a_failed_run_is_recorded_as_failed(broker, backend):
 def test_a_report_that_is_none_fails_the_run(broker, backend, tamper):
     topo = Topography1DFactory()
     request = _start(topo)
-    data = _run(request).to_dict()
+    data = _run(request).model_dump(mode="json")
     tamper(data)
 
     with pytest.raises(ValueError):
@@ -298,7 +298,7 @@ def test_a_stored_report_for_another_run_fails_the_run(broker, backend):
     topo = Topography1DFactory()
     report = _run(_start(topo))
     name = report.result.run_files[-1]["key"]
-    data = report.to_dict()
+    data = report.model_dump(mode="json")
     data["measurement"] = 0
     default_storage.delete(name)
     default_storage.save(name, ContentFile(json.dumps(data).encode()))
@@ -465,7 +465,7 @@ def test_a_report_that_cannot_be_decoded_fails_its_run(broker, backend, result):
     than left started."""
     topo = Topography1DFactory()
     request = _start(topo)
-    data = _run(request).to_dict()
+    data = _run(request).model_dump(mode="json")
     data["result"] = result
     cleaned_up = []
 
@@ -505,7 +505,7 @@ def test_the_files_of_a_measurement_gone_are_deleted_only_once_that_commits(
     broker, backend
 ):
     topo = Topography1DFactory()
-    report = _run(_start(topo)).to_dict()
+    report = _run(_start(topo)).model_dump(mode="json")
     cleaned_up = []
 
     with pytest.raises(RuntimeError):
@@ -529,7 +529,7 @@ def test_a_report_of_the_wrong_structure_fails_its_run(broker, backend):
     request = _start(topo)
     report = _run(request)
     name = report.result.run_files[-1]["key"]
-    data = report.to_dict()
+    data = report.model_dump(mode="json")
     data["result"]["derived"]["squeezed"] = {
         "version": "1",
         "required": False,
@@ -548,7 +548,7 @@ def test_a_report_of_the_wrong_structure_fails_its_run(broker, backend):
 
 def test_a_report_round_trips_through_json():
     report = RunReport(target="derived/1/x/a", task_id="t", measurement=1)
-    assert RunReport.from_dict(json.loads(json.dumps(report.to_dict()))) == report
+    assert RunReport.model_validate(json.loads(json.dumps(report.model_dump(mode="json")))) == report
 
 
 @pytest.mark.django_db(transaction=True)
@@ -596,7 +596,7 @@ def test_a_failed_run_keeps_its_error_over_values_the_database_refuses(
     topo = Topography1DFactory()
     report = _run(_start(topo), fail=RuntimeError("The file is truncated."))
     name = report.result.run_files[-1]["key"]
-    data = report.to_dict()
+    data = report.model_dump(mode="json")
     data["result"]["fields"]["instrument_name"] = "AFM\x00"
     default_storage.delete(name)
     default_storage.save(name, ContentFile(json.dumps(data).encode()))
