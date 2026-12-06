@@ -2217,7 +2217,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         ValueError
             The measurement has no data file yet.
         """
-        if self.datafile is None or not self.datafile.file:
+        # An upload that has arrived but was not confirmed yet is confirmed,
+        # as `read` does (which looks in storage only then)
+        if self.datafile is None or not self.datafile.confirm_upload():
             raise ValueError(f"Measurement {self.pk} has no data file.")
         return {
             "id": str(self.pk if id is None else id),

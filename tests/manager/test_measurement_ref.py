@@ -7,11 +7,13 @@ import json
 import numpy as np
 import pytest
 from SurfaceTopography import open_topography
+from topobank_file_processing.readers import get_topography_reader, read_topography
+from topobank_file_processing.schemas import InspectionParameters
 
 from topobank.manager.models import Topography
 from topobank.testing.factories import Topography1DFactory, Topography2DFactory
-from topobank_file_processing.readers import get_topography_reader, read_topography
-from topobank_file_processing.schemas import InspectionParameters
+
+from .test_confirm_and_dispatch import _unprocessed_measurement, broker  # noqa: F401
 
 
 def _contents(topo):
@@ -107,10 +109,21 @@ def test_an_unprocessed_measurement_is_read_with_the_instrument_data_of_its_file
     )
 
 
-@pytest.mark.django_db
-def test_a_measurement_without_a_data_file_has_no_reference():
-    topo = Topography2DFactory()
-    topo.datafile.file = None
+@pytest.mark.django_db(transaction=True)
+def test_a_measurement_whose_upload_has_not_arrived_has_no_reference(broker):
+    topo = _unprocessed_measurement(uploaded=False)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="no data file"):
         topo.measurement_ref()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_an_upload_that_arrived_unconfirmed_is_confirmed_for_its_reference(broker):
+    """Before its notification: confirmed, as `read` would, without waiting for
+    the processing that starts."""
+    topo = _unprocessed_measurement()
+
+    ref = topo.measurement_ref(ref="s3://bucket/raw")
+
+    assert ref["ref"] == "s3://bucket/raw"
+    assert Topography.objects.get(pk=topo.pk).datafile.confirmed_at is not None
