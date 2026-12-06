@@ -29,6 +29,7 @@ from datetime import timedelta
 from django.conf import settings
 from django.core.files.storage import default_storage
 from django.db import DataError, transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.module_loading import import_string
 from topobank_file_processing.files import RESULT_FILENAME
@@ -139,9 +140,15 @@ def _clean_up_after_gone(topography_id, task_id, clean_up=None):
         topography_id,
         task_id,
     )
-    (clean_up or _queue_clean_up)(
-        {"topography": topography_id, "task_id": task_id, "manifests": [], "folders": []}
-    )
+    work_left = {
+        "topography": topography_id,
+        "task_id": task_id,
+        "manifests": [],
+        "folders": [],
+    }
+    # Once the caller's transaction commits: one rolled back may bring the
+    # measurement back, and its files with it
+    transaction.on_commit(lambda: (clean_up or _queue_clean_up)(work_left))
 
 
 def record_report(report, clean_up=None):
@@ -426,13 +433,18 @@ def sweep_unrecorded_results(grace=None, clean_up=None):
     if not isinstance(grace, timedelta):
         grace = timedelta(seconds=grace)
     started = Topography.all_objects.filter(
-        task_state=Topography.STARTED,
-        task_id__isnull=False,
-        task_start_time__lt=timezone.now() - grace,
-    ).only("pk", "task_id")
+        task_state=Topography.STARTED, task_id__isnull=False
+    )
+    old_enough = Q(task_start_time__lt=timezone.now() - grace)
+    # The runs within their grace are not looked at: their reports may be
+    # about to be notified. Nor are they to be failed as lost, whatever the
+    # custodian's own threshold.
+    unchecked = {
+        str(task_id)
+        for task_id in started.exclude(old_enough).values_list("task_id", flat=True)
+    }
     ended = 0
-    unchecked = set()
-    for topography in started.iterator():
+    for topography in started.filter(old_enough).only("pk", "task_id").iterator():
         try:
             ended += bool(
                 record_stored_report(topography, topography.task_id, clean_up)

@@ -450,8 +450,18 @@ def validate_report(report, request=None):
     Checks its structure, and that every file it names lies in the run's
     folder: that of `request`, where given, which must then be the request the
     report answers. What the fields it found may hold is for whoever records
-    them to check. Raises ValueError.
+    them to check. Raises ValueError, also for a report of the wrong
+    structure (a list where a dict belongs, say).
     """
+    try:
+        _validate_report(report, request)
+    except (TypeError, AttributeError, KeyError) as exc:
+        raise ValueError(
+            f"A run report is malformed: {exc or type(exc).__name__}"
+        ) from exc
+
+
+def _validate_report(report, request):
     if report.version != REPORT_VERSION:
         raise ValueError(
             f"Cannot read a run report of version {report.version}; this is "
