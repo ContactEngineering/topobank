@@ -26,6 +26,7 @@ dependencies = [
     "SurfaceTopography>=1.29.0",
     "matplotlib",
     "Pillow",
+    "pydantic>=2",
 ]
 
 [project.optional-dependencies]

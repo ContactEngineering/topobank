@@ -6,7 +6,8 @@ A run (`handler.run`) is given a `ProcessingRequest`, which holds the
 `InspectionResult`. It leaves a `DerivedIndex` in the folder it wrote. All of
 them survive JSON, so that the two halves of processing a measurement,
 inspecting its file and recording what was found, can run in different
-processes.
+processes. A `MeasurementRef` hands a reader without database access what it
+needs to read a measurement as topobank does.
 """
 
 import dataclasses
@@ -16,6 +17,8 @@ import json
 import posixpath
 import re
 from typing import Any, Dict, List, Optional, Tuple
+
+import pydantic
 
 from .files import INDEX_FILENAME, MAX_FILENAME_LENGTH, RESULT_FILENAME, RUN_FILENAMES
 from .steps import DEFAULT_STEPS
@@ -328,6 +331,50 @@ class ProcessingRequest:
             task_id=data.get("task_id"),
             measurement=data.get("measurement"),
             version=data.get("version"),
+        )
+
+
+class MeasurementRef(pydantic.BaseModel):
+    """A measurement as a reader without database access reads it: where its
+    data file is and the parameters to read it with.
+
+    `Topography.measurement_ref` builds it with the parameters the measurement
+    has now; `read` then reads the raw data file the way `Topography.read` does
+    without the squeezed datafile. It survives JSON (`model_dump(mode="json")`,
+    `model_validate_json`); what is not a reference is refused when it is
+    validated, and `model_json_schema()` is its contract for readers in other
+    languages. A consumer that hands more along with it (a label of its own,
+    say) extends it by subclassing.
+    """
+
+    model_config = pydantic.ConfigDict(frozen=True, extra="forbid")
+
+    #: The label the reader identifies the measurement by; opaque to it
+    id: str
+    #: The location of the data file, as the reader opens it (a storage URI,
+    #: say)
+    ref: str
+    #: The name of the measurement
+    name: str
+    #: The format of the data file; None to detect it
+    datafile_format: Optional[str]
+    #: Whether the instrument information of `parameters` replaces the file's;
+    #: False for a measurement not processed yet (`Topography.has_instrument_info`)
+    with_instrument_info: bool
+    #: The values the user set: size, unit, height scale, detrending,
+    #: undefined-data fill, periodicity, instrument
+    parameters: InspectionParameters
+
+    def read(self, file):
+        """Read the measurement from `file`, its data file opened for reading
+        in binary mode."""
+        # Not at the top: the readers import this module
+        from .readers import get_topography_reader, read_topography
+
+        return read_topography(
+            get_topography_reader(file, format=self.datafile_format),
+            self.parameters,
+            with_instrument_info=self.with_instrument_info,
         )
 
 

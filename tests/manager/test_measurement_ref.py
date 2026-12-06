@@ -2,13 +2,12 @@
 measurement as topobank does: the raw data file with the user's parameters."""
 
 import io
-import json
 
 import numpy as np
+import pydantic
 import pytest
 from SurfaceTopography import open_topography
-from topobank_file_processing.readers import get_topography_reader, read_topography
-from topobank_file_processing.schemas import InspectionParameters
+from topobank_file_processing.schemas import MeasurementRef
 
 from topobank.manager.models import Topography
 from topobank.testing.factories import Topography1DFactory, Topography2DFactory
@@ -26,13 +25,7 @@ def _contents(topo):
 def _read(ref, file):
     """Read the measurement `ref` describes the way a runner does: from the
     reference alone, after a trip through JSON."""
-    ref = json.loads(json.dumps(ref))
-    reader = get_topography_reader(file, format=ref["datafile_format"])
-    return read_topography(
-        reader,
-        InspectionParameters.from_dict(ref["parameters"]),
-        with_instrument_info=ref["with_instrument_info"],
-    )
+    return MeasurementRef.model_validate_json(ref.model_dump_json()).read(file)
 
 
 @pytest.mark.django_db
@@ -41,14 +34,18 @@ def test_the_reference_names_the_data_file_and_the_parameters():
 
     ref = topo.measurement_ref()
 
-    assert ref["id"] == str(topo.pk)
-    assert ref["ref"] == topo.datafile.url
-    assert ref["name"] == topo.name
-    assert ref["datafile_format"] == topo.datafile_format
-    assert ref["with_instrument_info"] is True
-    assert ref["parameters"] == topo.inspection_parameters(
+    assert ref.id == str(topo.pk)
+    assert ref.ref == topo.datafile.url
+    assert ref.name == topo.name
+    assert ref.datafile_format == topo.datafile_format
+    assert ref.with_instrument_info is True
+    assert ref.parameters == topo.inspection_parameters(
         filename=topo.datafile.filename
-    ).to_dict()
+    )
+    # As a runner is handed it
+    data = ref.model_dump(mode="json")
+    assert data["parameters"] == ref.parameters.to_dict()
+    assert MeasurementRef.model_validate(data) == ref
 
 
 @pytest.mark.django_db
@@ -57,8 +54,8 @@ def test_the_caller_chooses_the_label_and_the_location():
 
     ref = topo.measurement_ref(id=topo.surface.pk, ref="s3://bucket/raw/10x10.txt")
 
-    assert ref["id"] == str(topo.surface.pk)
-    assert ref["ref"] == "s3://bucket/raw/10x10.txt"
+    assert ref.id == str(topo.surface.pk)
+    assert ref.ref == "s3://bucket/raw/10x10.txt"
 
 
 @pytest.mark.django_db
@@ -101,7 +98,7 @@ def test_an_unprocessed_measurement_is_read_with_the_instrument_data_of_its_file
     ref = topo.measurement_ref()
     from_ref = _read(ref, _contents(topo))
 
-    assert ref["with_instrument_info"] is False
+    assert ref.with_instrument_info is False
     assert from_ref.short_reliability_cutoff() is not None
     assert (
         from_ref.short_reliability_cutoff()
@@ -127,5 +124,38 @@ def test_an_upload_that_arrived_unconfirmed_is_confirmed_for_its_reference():
 
     ref = topo.measurement_ref(ref="s3://bucket/raw")
 
-    assert ref["ref"] == "s3://bucket/raw"
+    assert ref.ref == "s3://bucket/raw"
     assert Topography.objects.get(pk=topo.pk).datafile.confirmed_at is not None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"ref": None},
+        {"with_instrument_info": "sometimes"},
+        {"unknown": 1},
+        {"parameters": {"size_x": 1.0}},
+    ],
+    ids=["no location", "not a flag", "unknown field", "not parameters"],
+)
+def test_what_is_not_a_reference_is_refused_by_its_reader(change):
+    data = Topography2DFactory().measurement_ref().model_dump(mode="json")
+    data.update(change)
+
+    with pytest.raises(pydantic.ValidationError):
+        MeasurementRef.model_validate(data)
+
+
+def test_the_reference_has_a_json_schema():
+    schema = MeasurementRef.model_json_schema()
+
+    assert set(schema["required"]) == {
+        "id",
+        "ref",
+        "name",
+        "datafile_format",
+        "with_instrument_info",
+        "parameters",
+    }
+    assert schema["additionalProperties"] is False

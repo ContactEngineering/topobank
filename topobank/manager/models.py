@@ -38,7 +38,11 @@ from SurfaceTopography.Container.SurfaceContainer import SurfaceContainer
 from SurfaceTopography.IO import ReaderBase
 from SurfaceTopography.Metadata import InstrumentParametersModel
 from SurfaceTopography.Support.UnitConversion import length_units
-from topobank_file_processing.schemas import RunReport, validate_report
+from topobank_file_processing.schemas import (
+    MeasurementRef,
+    RunReport,
+    validate_report,
+)
 
 from ..authorization import get_permission_model
 from ..authorization.mixins import PermissionMixin
@@ -2180,18 +2184,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         set (size, unit, height scale, detrending, undefined-data fill,
         periodicity, instrument). It never waits for processing::
 
-            from topobank_file_processing.readers import (
-                get_topography_reader,
-                read_topography,
-            )
-            from topobank_file_processing.schemas import InspectionParameters
-
-            reader = get_topography_reader(file, format=ref["datafile_format"])
-            topography = read_topography(
-                reader,
-                InspectionParameters.from_dict(ref["parameters"]),
-                with_instrument_info=ref["with_instrument_info"],
-            )
+            ref = topography.measurement_ref(ref=location)
+            data = ref.model_dump(mode="json")
+            ...
+            # In the runner, with `topobank_file_processing`
+            topography = MeasurementRef.model_validate(data).read(file)
 
         The parameters are those the measurement has now; a runner reads the
         same heights as topobank for as long as they are not edited.
@@ -2207,10 +2204,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
 
         Returns
         -------
-        dict
-            JSON-safe: `id`, `ref`, `name` (of the measurement),
-            `datafile_format` (None to detect the format), `with_instrument_info`
-            and `parameters` (`InspectionParameters.to_dict()`).
+        topobank_file_processing.schemas.MeasurementRef
+            `id`, `ref`, `name` (of the measurement), `datafile_format` (None
+            to detect the format), `with_instrument_info` and `parameters` (the
+            `InspectionParameters`). Validated when built, and again by a runner
+            that validates what it is handed.
 
         Raises
         ------
@@ -2221,18 +2219,16 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         # as `read` does (which looks in storage only then)
         if self.datafile is None or not self.datafile.confirm_upload():
             raise ValueError(f"Measurement {self.pk} has no data file.")
-        return {
-            "id": str(self.pk if id is None else id),
-            "ref": self.datafile.url if ref is None else ref,
-            "name": self.name,
-            "datafile_format": self.datafile_format,
+        return MeasurementRef(
+            id=str(self.pk if id is None else id),
+            ref=self.datafile.url if ref is None else ref,
+            name=self.name,
+            datafile_format=self.datafile_format,
             # An unprocessed measurement is read with the file's instrument
             # information (see `has_instrument_info`)
-            "with_instrument_info": self.has_instrument_info,
-            "parameters": self.inspection_parameters(
-                filename=self.datafile.filename
-            ).to_dict(),
-        }
+            with_instrument_info=self.has_instrument_info,
+            parameters=self.inspection_parameters(filename=self.datafile.filename),
+        )
 
     def refresh_cache(self, timer=None):
         """
