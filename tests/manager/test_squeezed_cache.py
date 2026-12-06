@@ -87,7 +87,7 @@ def test_the_version_follows_surfacetopography():
 def test_a_derived_folder_has_its_index():
     topo = Topography1DFactory()
 
-    index = topo.derived.index()
+    index = topo.derived.read_json("index.json")
     assert {item["filename"] for item in index["files"]} >= {
         "squeezed.nc",
         "thumbnail.jpeg",
