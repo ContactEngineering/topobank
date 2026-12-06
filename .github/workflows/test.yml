@@ -144,7 +144,9 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v7
       with:
-        python-version: '3.15'
+        # The lowest Python the distribution supports (`requires-python`),
+        # kept there on purpose; Renovate leaves it alone (renovate.json)
+        python-version: '3.11'
 
     - name: Install the distribution alone
       run: |

@@ -3,6 +3,15 @@
     "extends": [
         "config:recommended"
     ],
+    "packageRules": [
+        {
+            "description": "The Python versions in test.yml are chosen on purpose: the job that installs topobank-file-processing alone runs on the lowest Python it supports (requires-python), and the test matrix lists the versions it is tested on. Bumping them to the newest Python tests a version the packages do not target yet and breaks the build where a dependency has no wheel for it (h5py for Python 3.15, #1452).",
+            "matchManagers": ["github-actions"],
+            "matchDepNames": ["python"],
+            "matchFileNames": [".github/workflows/test.yml"],
+            "enabled": false
+        }
+    ],
     "customManagers": [
         {
             "description": "Track the django-notifications commit pinned in pyproject.toml. The standard pep621 manager ignores `git+https` direct references, which would otherwise leave this dependency invisible to Renovate. Deliberately scoped to django-notifications only: django-tagulous is pinned to a commit on a fork branch that carries a Django 5.2 fix absent from that fork's default branch, so bumping it to the branch head would silently regress it.",
