@@ -862,8 +862,20 @@ class Workflow:
         force_submit: bool = False,
     ):
         """
+        Submit workflow for a single subject.
+
+        Unlike `submit_for_surfaces`, this method checks that `user` may view
+        `subject` (`subject.authorize_user(user, "view")`), which raises
+        `PermissionDenied`, or a not-found error depending on the permission
+        backend, if it may not. That contradicts the decision that
+        authorization belongs to the API layer (#1347); whether the check moves
+        to the callers or stays as a documented exception is open in #1466.
+
+        Parameters
+        ----------
         user : topobank.users.models.User
-            Users which should see the WorkflowResult.
+            Users which should see the WorkflowResult; must be allowed to view
+            `subject`.
         subject : Tag or Topography or Surface
             Instance which will be subject of the WorkflowResult (first argument of WorkflowResult
             function).
@@ -1018,12 +1030,22 @@ class Workflow:
         """
         Submit workflow for a set of surfaces (new surface set system).
 
+        This method does not check permissions. Authorization is the job of
+        the API layer that serves topobank (see #1347): the caller must have
+        established that `user` may use every surface in `surfaces`, for
+        instance by taking them from a queryset limited to what `user` may
+        access. Whether `Workflow.submit` should follow the same contract is
+        open in #1466.
+
         Parameters
         ----------
         user : User
-            User submitting the workflow.
+            User submitting the workflow. Recorded as creator of a new
+            WorkflowResult and given edit permission on it; not checked
+            against `surfaces`.
         surfaces : list[Surface]
-            List of Surface instances to include in the surface set.
+            List of Surface instances to include in the surface set, already
+            authorized for `user` by the caller.
         kwargs : dict, optional
             Keyword arguments for the workflow. (Default: None)
         force_submit : bool, optional
@@ -1037,9 +1059,8 @@ class Workflow:
 
         surface_set = SurfaceSet(surfaces=[s.id for s in surfaces])
 
-        # Permission checks (commented out during initial implementation)
-        # for surface in surfaces:
-        #     surface.authorize_user(user, "view")
+        # No permission check here: the caller has authorized `user` for
+        # `surfaces` (see the docstring)
 
         kwargs = self.clean_kwargs(kwargs)
 
