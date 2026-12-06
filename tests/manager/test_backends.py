@@ -336,9 +336,15 @@ def test_a_report_without_its_notification_is_recorded_by_the_sweep(
     topo = Topography1DFactory()
     _run(_start(topo))
 
-    assert backends.sweep_unrecorded_results(clean_up=lambda work: None) == 0
+    assert backends.sweep_unrecorded_results(clean_up=lambda work: None) == (
+        0,
+        frozenset(),
+    )
     _age(topo, 10)
-    assert backends.sweep_unrecorded_results(clean_up=lambda work: None) == 1
+    assert backends.sweep_unrecorded_results(clean_up=lambda work: None) == (
+        1,
+        frozenset(),
+    )
 
     assert Topography.objects.get(pk=topo.pk).task_state == TaskStateModel.SUCCESS
 
@@ -350,7 +356,7 @@ def test_without_reports_in_storage_nothing_is_swept(broker, backend):
     _age(topo, 10)
 
     with mock.patch.object(default_storage, "listdir") as listdir:
-        assert backends.sweep_unrecorded_results() == 0
+        assert backends.sweep_unrecorded_results().recorded == 0
     assert not listdir.called
     assert Topography.objects.get(pk=topo.pk).task_state == TaskStateModel.STARTED
 
@@ -390,6 +396,83 @@ def test_a_run_without_a_report_is_left_to_the_custodian(broker, backend, settin
 
     assert summary["recorded"] == 0
     assert Topography.objects.get(pk=topo.pk).task_state == TaskStateModel.FAILURE
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_run_whose_report_could_not_be_looked_for_is_not_failed_as_lost(
+    broker, backend, settings
+):
+    """Storage failing during the sweep: the run may well have a report, so the
+    custodian keeps it a suspect but does not fail it this pass."""
+    settings.TOPOBANK_PROCESSING_REPORTS_IN_STORAGE = True
+    topo = Topography1DFactory()
+    _run(_start(topo))
+    _age(topo, 10)
+    task_id = str(Topography.objects.get(pk=topo.pk).task_id)
+
+    with mock.patch.object(
+        default_storage, "listdir", side_effect=OSError("SlowDown")
+    ), mock.patch.object(custodian, "live_task_ids", return_value=None):
+        assert backends.sweep_unrecorded_results() == (0, frozenset({task_id}))
+        summary = custodian.reap_lost_tasks(
+            min_age_minutes=0, require_confirmation=False
+        )
+
+    assert summary["failed"] == 0
+    assert summary["spared"] == 1
+    assert Topography.objects.get(pk=topo.pk).task_state == TaskStateModel.STARTED
+
+    # With storage back, the report is recorded
+    with mock.patch.object(custodian, "live_task_ids", return_value=None), mock.patch(
+        "topobank.manager.models._queue_clean_up_run"
+    ):
+        summary = custodian.reap_lost_tasks(
+            min_age_minutes=0, require_confirmation=False
+        )
+    assert summary["recorded"] == 1
+    assert Topography.objects.get(pk=topo.pk).task_state == TaskStateModel.SUCCESS
+
+
+@pytest.mark.django_db(transaction=True)
+def test_runs_of_a_model_whose_sweep_failed_are_not_failed_as_lost(
+    broker, backend, settings
+):
+    settings.TOPOBANK_PROCESSING_REPORTS_IN_STORAGE = True
+    topo = Topography1DFactory()
+    _start(topo)
+    _age(topo, 10)
+
+    with mock.patch.object(
+        Topography, "sweep_unrecorded_results", side_effect=RuntimeError("broken")
+    ), mock.patch.object(custodian, "live_task_ids", return_value=None):
+        summary = custodian.reap_lost_tasks(
+            min_age_minutes=0, require_confirmation=False
+        )
+
+    assert summary["failed"] == 0
+    assert Topography.objects.get(pk=topo.pk).task_state == TaskStateModel.STARTED
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    "result", [{"fields": None}, {"derived": ["squeezed"]}, "result"]
+)
+def test_a_report_that_cannot_be_decoded_fails_its_run(broker, backend, result):
+    """It still names its run: that run is failed and cleaned up after, rather
+    than left started."""
+    topo = Topography1DFactory()
+    request = _start(topo)
+    data = _run(request).to_dict()
+    data["result"] = result
+    cleaned_up = []
+
+    with pytest.raises(ValueError, match="cannot be read"):
+        backends.record_report(data, clean_up=cleaned_up.append)
+
+    stored = Topography.objects.get(pk=topo.pk)
+    assert stored.task_state == TaskStateModel.FAILURE
+    assert "cannot be read" in stored.task_error
+    assert cleaned_up and cleaned_up[0]["task_id"] == request["task_id"]
 
 
 def test_a_report_round_trips_through_json():

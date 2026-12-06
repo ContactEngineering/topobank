@@ -162,6 +162,28 @@ def _run_id(task_id):
         raise ValueError(f"'{task_id}' is not the id of a run.") from None
 
 
+def _decode_report(report):
+    """`report` (a `RunReport`, or its dict) as a `RunReport`, and why it
+    cannot be read, or None.
+
+    A dict that is no report still names its run, if it does: decoded as a
+    report of that run with nothing else, so that recording it fails the run.
+    """
+    if not isinstance(report, dict):
+        return report, None
+    try:
+        return RunReport.from_dict(report), None
+    except (TypeError, ValueError, AttributeError, KeyError) as exc:
+        return (
+            RunReport(
+                target=report.get("target"),
+                task_id=report.get("task_id"),
+                measurement=report.get("measurement"),
+            ),
+            str(exc) or type(exc).__name__,
+        )
+
+
 def _validate_inspection_result(result, prefix):
     """Refuse a result this code did not write or that points outside `prefix`.
 
@@ -2534,9 +2556,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         this measurement, its files in a folder of their own for each attempt
         within `processing_folder(task_id)`.
 
-        The report is checked first (`validate_report`, its folder within the
-        run's, its values): a report that is none fails the run, and the
-        ValueError is raised. A run that failed is recorded as failed, with
+        The report is checked first (that its dict can be decoded,
+        `validate_report`, its folder within the run's, its values): a report
+        that is none fails the run, and the ValueError is raised. A run that failed is recorded as failed, with
         what it found but without its files. A report for a run that is no
         longer in progress (superseded by a newer dispatch, failed as lost, or
         ended already) is discarded, and so are the files of one that cannot be
@@ -2557,8 +2579,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         the report again. Returns whether the end of the run was recorded here.
         See `TOPOBANK_PROCESSING_BACKEND` and `topobank.manager.backends`.
         """
-        if isinstance(report, dict):
-            report = RunReport.from_dict(report)
+        report, unreadable = _decode_report(report)
         task_id = _run_id(report.task_id)
         if report.measurement != self.pk:
             raise ValueError(
@@ -2567,6 +2588,8 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             )
 
         def check():
+            if unreadable is not None:
+                raise ValueError(f"The report cannot be read: {unreadable}")
             validate_report(report)
             if not _confined_key(report.target, self.processing_folder(task_id)):
                 raise ValueError(
