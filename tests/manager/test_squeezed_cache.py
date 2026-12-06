@@ -4,6 +4,7 @@ from unittest import mock
 
 import pytest
 
+from topobank.files.models import Manifest
 from topobank.manager.models import Topography
 from topobank.manager.steps import SqueezedStep
 from topobank.testing.factories import Topography1DFactory
@@ -93,3 +94,48 @@ def test_a_derived_folder_has_its_index():
         "thumbnail.jpeg",
     }
     assert index["parameters_digest"]
+
+
+@pytest.mark.django_db
+def test_a_squeezed_datafile_renewed_alone_is_read():
+    """`make_squeezed` reads the raw file with the measurement's parameters, so
+    it records them and the file is used."""
+    topo = Topography.objects.get(pk=Topography1DFactory().pk)
+
+    topo.make_squeezed()
+
+    assert _record(topo).parameters_digest == topo.inspection_parameters().data_digest()
+    assert _reads_squeezed(topo)
+
+
+@pytest.mark.django_db
+def test_a_squeezed_datafile_of_data_handed_in_is_not_read():
+    """Data of unknown provenance: its files are not trusted to be current."""
+    topo = Topography.objects.get(pk=Topography1DFactory().pk)
+
+    topo.make_squeezed(st_topo=topo.read(allow_squeezed=False))
+
+    assert _record(topo).parameters_digest == ""
+    assert not _reads_squeezed(topo)
+
+
+@pytest.mark.django_db
+def test_a_measurement_loaded_before_reprocessing_reads_the_new_squeezed_datafile():
+    """The version and digest checked are those of the file read: not the one
+    this instance was loaded with, which the record no longer describes."""
+    stale = Topography.objects.get(pk=Topography1DFactory().pk)
+    old = stale.derived_file("squeezed.nc").pk
+
+    renewed = Topography.objects.get(pk=stale.pk)
+    renewed.make_squeezed()
+    new = Topography.objects.get(pk=stale.pk).derived_file("squeezed.nc").pk
+    assert new != old
+    # The old file is deleted once the transaction commits, which it does not
+    # in this test: it is still there to be read
+    assert Manifest.objects.filter(pk=old).exists()
+
+    with mock.patch.object(
+        Topography, "_read_squeezed", wraps=stale._read_squeezed
+    ) as read_squeezed:
+        stale.read()
+    read_squeezed.assert_called_once_with(new)

@@ -152,16 +152,17 @@ def record_report(report, clean_up=None):
     measurement that is gone, after whose run `clean_up` cleans up (by default
     a Celery task). A report that names no run raises a ValueError.
     """
-    from .models import Topography, _run_id
+    from .models import Topography, _decode_report, _run_id
 
-    if isinstance(report, dict):
-        report = RunReport.from_dict(report)
-    task_id = _run_id(report.task_id)
-    if isinstance(report.measurement, bool) or not isinstance(report.measurement, int):
-        raise ValueError(f"{report.measurement!r} is no measurement.")
-    topography = Topography.all_objects.filter(pk=report.measurement).first()
+    # Only the run it names: a report that cannot be decoded fails that run
+    # (`Topography.record_report`)
+    named, _ = _decode_report(report)
+    task_id = _run_id(named.task_id)
+    if isinstance(named.measurement, bool) or not isinstance(named.measurement, int):
+        raise ValueError(f"{named.measurement!r} is no measurement.")
+    topography = Topography.all_objects.filter(pk=named.measurement).first()
     if topography is None:
-        _clean_up_after_gone(report.measurement, task_id, clean_up)
+        _clean_up_after_gone(named.measurement, task_id, clean_up)
         return False
     return topography.record_report(report, clean_up=clean_up)
 
@@ -407,13 +408,18 @@ def sweep_unrecorded_results(grace=None, clean_up=None):
     this the custodian would fail its run as lost and delete it. Looks at the
     runs started at least `grace` ago (``TOPOBANK_RESULT_SWEEP_GRACE``) that
     are still started; does nothing unless
-    ``TOPOBANK_PROCESSING_REPORTS_IN_STORAGE`` is set. Returns the number of
-    runs ended here.
+    ``TOPOBANK_PROCESSING_REPORTS_IN_STORAGE`` is set. Returns a
+    `SweepResult`: the number of runs ended here, and the ids of the runs
+    whose report could not be looked for or recorded. Only a run whose report
+    is known to be missing may be failed as lost, so the custodian spares
+    those this pass.
     """
+    from topobank.taskapp.models import SweepResult
+
     from .models import Topography
 
     if not reports_in_storage():
-        return 0
+        return SweepResult()
     if grace is None:
         grace = getattr(settings, "TOPOBANK_RESULT_SWEEP_GRACE", None)
         grace = DEFAULT_RESULT_SWEEP_GRACE if grace is None else grace
@@ -425,17 +431,20 @@ def sweep_unrecorded_results(grace=None, clean_up=None):
         task_start_time__lt=timezone.now() - grace,
     ).only("pk", "task_id")
     ended = 0
+    unchecked = set()
     for topography in started.iterator():
         try:
             ended += bool(
                 record_stored_report(topography, topography.task_id, clean_up)
             )
         except Exception:
-            # One run's trouble must not keep the others from being recorded
+            # One run's trouble must not keep the others from being recorded.
+            # Its report may well be there, so it is not lost.
+            unchecked.add(str(topography.task_id))
             _log.exception(
                 "Processing: could not look for the report of run %s of "
                 "topography %s.",
                 topography.task_id,
                 topography.pk,
             )
-    return ended
+    return SweepResult(ended, frozenset(unchecked))
