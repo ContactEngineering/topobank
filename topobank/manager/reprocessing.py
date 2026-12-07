@@ -9,9 +9,9 @@ gets mesh maps for every measurement uploaded before.
 
 Measurements that were inspected before kinds were recorded, and whose kind
 could not be told from their columns, count as out of date too. So do those
-whose squeezed datafile is not current (`Topography.squeezed_current`), e.g.
-written before the data parameters were recorded with it, or after a run whose
-squeezed datafile was not of the measurement's parameters when it was recorded.
+whose derived files are not current (`Topography.derived_current`): edited
+since they were written, or written by a run that did not report the data
+parameters, or other ones than the measurement's when it was recorded.
 """
 
 from django.conf import settings
@@ -20,7 +20,7 @@ from django.db.models import Exists, OuterRef, Q
 from ..settings import defaults
 from .kinds import get_adapters
 from .models import ProcessingStepRecord, Topography
-from .steps import SqueezedStep, resolve_steps, step_version
+from .steps import resolve_steps, step_version
 
 
 def configured_steps():
@@ -55,6 +55,7 @@ def outdated_topographies(retry_failed=False):
         queryset = queryset.exclude(task_state=Topography.FAILURE)
     adapters = get_adapters()
     outdated = Q(kind__isnull=True)
+    processed_kinds = set()
     for step, version in configured_steps():
         kinds = [kind for kind, adapter in adapters.items() if step.applies_to(adapter)]
         if not kinds:
@@ -65,11 +66,8 @@ def outdated_topographies(retry_failed=False):
         if retry_failed:
             current = current.filter(succeeded=True)
         outdated |= Q(kind__in=kinds) & ~Exists(current)
-        if step.name == SqueezedStep.name:
-            # Of the current version, but not of the measurement's parameters.
-            # One the step failed to write counts as up to date (see above).
-            stale = Q(kind__in=kinds, squeezed_current=False)
-            if not retry_failed:
-                stale &= ~Exists(current.filter(succeeded=False))
-            outdated |= stale
+        processed_kinds.update(kinds)
+    # Of the current versions, but not of the measurement's data parameters.
+    # Kinds no step applies to have no derived files to be current.
+    outdated |= Q(kind__in=processed_kinds, derived_current=False)
     return queryset.filter(outdated)

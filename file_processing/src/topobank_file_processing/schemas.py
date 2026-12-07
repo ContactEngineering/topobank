@@ -391,9 +391,9 @@ class InspectionResult(_DictAliases, pydantic.BaseModel):
     get that far.
 
     `data_digest` is `InspectionParameters.data_digest()` of the same: what the
-    heights in the files depend on. A squeezed datafile is current only if it
+    heights in the files depend on. The derived files are current only if it
     is that of the measurement when the result is recorded (see
-    `Topography.squeezed_current`). None where unknown.
+    `Topography.derived_current`). None where unknown.
 
     `complete` tells whether the steps that ran are all the measurement has: true
     for an inspection, whose derived folder then holds exactly the files of
