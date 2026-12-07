@@ -45,7 +45,7 @@ class Migration(migrations.Migration):
 
     dependencies = [
         ("files", "0012_manifest_manifest_unconfirmed_att_idx"),
-        ("manager", "0092_topography_derived_current"),
+        ("manager", "0092_topography_data_version"),
     ]
 
     operations = [

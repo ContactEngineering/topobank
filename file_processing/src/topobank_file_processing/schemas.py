@@ -146,30 +146,6 @@ class InspectionParameters:
             json.dumps(_canonical(self.to_dict()), sort_keys=True, default=str).encode()
         ).hexdigest()
 
-    #: The fields the heights a reader returns depend on: what the squeezed
-    #: datafile is written with (`data_digest`). The raw file is not among them:
-    #: a measurement's data file is set when it is created and never replaced.
-    DATA_FIELDS = (
-        "kind",
-        "data_source",
-        "size_x",
-        "size_y",
-        "unit",
-        "height_scale",
-        "is_periodic",
-        "fill_undefined_data_mode",
-        "detrend_mode",
-    )
-
-    def data_digest(self):
-        """A stable hash over the fields the heights depend on (`DATA_FIELDS`):
-        files written with the same data digest hold the same heights, whatever
-        the measurement is called and whichever images the deployment wants."""
-        data = {name: getattr(self, name) for name in self.DATA_FIELDS}
-        return hashlib.sha256(
-            json.dumps(_canonical(data), sort_keys=True, default=str).encode()
-        ).hexdigest()
-
     @classmethod
     def from_dict(cls, data):
         data = dict(data)
@@ -203,10 +179,10 @@ class InspectionResult:
     nothing they are computed from is changed. None if the inspection did not
     get that far.
 
-    `data_digest` is `InspectionParameters.data_digest()` of the same: what the
-    heights in the files depend on. The derived files are current only if it
-    is that of the measurement when the result is recorded (see
-    `Topography.derived_current`). None where unknown.
+    `data_version` is the version of the measurement's data the run was given
+    (`ProcessingRequest.data_version`), handed back for the files it wrote:
+    they are current while the measurement's data is of that version (see
+    `Topography.derived_version`). None where unknown.
 
     `complete` tells whether the steps that ran are all the measurement has: true
     for an inspection, whose derived folder then holds exactly the files of
@@ -221,7 +197,7 @@ class InspectionResult:
     version: int = RESULT_VERSION
     run_files: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
     parameters_digest: Optional[str] = None
-    data_digest: Optional[str] = None
+    data_version: Optional[int] = None
 
     def to_dict(self):
         """The result in a form that survives JSON."""
@@ -238,7 +214,7 @@ class InspectionResult:
             "complete": self.complete,
             "run_files": self.run_files,
             "parameters_digest": self.parameters_digest,
-            "data_digest": self.data_digest,
+            "data_version": self.data_version,
         }
 
     @classmethod
@@ -250,7 +226,7 @@ class InspectionResult:
             version=data.get("version"),
             run_files=list(data.get("run_files") or []),
             parameters_digest=data.get("parameters_digest"),
-            data_digest=data.get("data_digest"),
+            data_version=data.get("data_version"),
         )
 
     def written_files(self):
@@ -295,7 +271,9 @@ class ProcessingRequest:
     `source` is the storage key of the data file and `target` the storage
     folder of the run, which no other run writes to. `task_id` and
     `measurement` identify the run and its measurement to whoever records the
-    report; the run itself only hands them back.
+    report; the run itself only hands them back. So it does `data_version`,
+    the version of the measurement's data the parameters are of, in the result
+    (`InspectionResult.data_version`).
     """
 
     source: str
@@ -303,6 +281,7 @@ class ProcessingRequest:
     parameters: InspectionParameters
     task_id: Optional[str] = None
     measurement: Optional[int] = None
+    data_version: Optional[int] = None
     version: int = REQUEST_VERSION
 
     def __post_init__(self):
@@ -323,6 +302,7 @@ class ProcessingRequest:
             "version": self.version,
             "task_id": self.task_id,
             "measurement": self.measurement,
+            "data_version": self.data_version,
             "source": self.source,
             "target": self.target,
             "parameters": self.parameters.to_dict(),
@@ -336,6 +316,7 @@ class ProcessingRequest:
             parameters=InspectionParameters.from_dict(data["parameters"]),
             task_id=data.get("task_id"),
             measurement=data.get("measurement"),
+            data_version=data.get("data_version"),
             version=data.get("version"),
         )
 
@@ -522,8 +503,15 @@ def _validate_report(report, request):
         result.parameters_digest is None or isinstance(result.parameters_digest, str)
     ):
         raise ValueError("An inspection result has a malformed parameters digest.")
-    if not (result.data_digest is None or isinstance(result.data_digest, str)):
-        raise ValueError("An inspection result has a malformed data digest.")
+    if not (
+        result.data_version is None
+        or (
+            isinstance(result.data_version, int)
+            and not isinstance(result.data_version, bool)
+            and result.data_version >= 0
+        )
+    ):
+        raise ValueError("An inspection result has a malformed data version.")
     if report.error is not None:
         if not (
             isinstance(report.error, dict)
