@@ -197,3 +197,14 @@ def test_the_dict_form_is_deprecated(model, name):
         read = model.from_dict(data)
     with pytest.deprecated_call():
         assert read.to_dict() == data
+
+
+def test_what_was_written_before_the_data_version_is_read():
+    """By runners from before it was handed back: the version is unknown."""
+    request = json.loads(_text("request.json"))
+    del request["data_version"]
+    report = json.loads(_text("report.json"))
+    del report["result"]["data_version"]
+
+    assert schemas.ProcessingRequest.model_validate(request).data_version is None
+    assert schemas.RunReport.model_validate(report).result.data_version is None

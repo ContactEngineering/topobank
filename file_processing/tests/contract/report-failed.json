@@ -7,6 +7,7 @@
   "measurement": 7,
   "result": {
     "complete": false,
+    "data_version": null,
     "derived": {},
     "fields": {
       "channel_names": [

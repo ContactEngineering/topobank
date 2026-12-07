@@ -3,6 +3,7 @@
   "measurement": 7,
   "result": {
     "complete": true,
+    "data_version": null,
     "derived": {
       "squeezed": {
         "files": [
