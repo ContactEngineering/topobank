@@ -1,9 +1,9 @@
 """
-Add `Topography.squeezed_current`.
+Add `Topography.derived_current`.
 
-A squeezed datafile that is there is taken to be current unless the measurement
-has a change that is yet to be announced (`data_changed`): until now, such a
-change was announced by the run that wrote the file anew.
+The derived files that are there are taken to be current unless the
+measurement has a change that is yet to be announced (`data_changed`): until
+now, such a change was announced by the run that wrote the files anew.
 """
 
 from django.db import migrations, models
@@ -12,8 +12,8 @@ from django.db import migrations, models
 def mark_current(apps, schema_editor):
     Topography = apps.get_model("manager", "Topography")
     Topography._base_manager.filter(
-        squeezed_datafile__isnull=False, data_changed=False
-    ).update(squeezed_current=True)
+        derived__isnull=False, data_changed=False
+    ).update(derived_current=True)
 
 
 class Migration(migrations.Migration):
@@ -24,7 +24,7 @@ class Migration(migrations.Migration):
     operations = [
         migrations.AddField(
             model_name="topography",
-            name="squeezed_current",
+            name="derived_current",
             field=models.BooleanField(default=False, editable=False),
         ),
         migrations.RunPython(mark_current, migrations.RunPython.noop),

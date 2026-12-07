@@ -32,7 +32,7 @@ removal_migration = importlib.import_module(
 )
 
 #: The last migration before the deprecated fields were removed
-BEFORE_REMOVAL = ("manager", "0092_topography_squeezed_current")
+BEFORE_REMOVAL = ("manager", "0092_topography_derived_current")
 
 
 @pytest.fixture
