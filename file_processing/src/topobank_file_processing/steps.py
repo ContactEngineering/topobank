@@ -72,8 +72,8 @@ from .files import (  # noqa: F401
 class SqueezedStep:
     """The squeezed datafile: the measurement with all its filters applied, as
     NetCDF, which `Topography.read` reads instead of the raw file while the
-    derived files are current (`Topography.derived_current`: written with the
-    measurement's data parameters as they are).
+    derived files are current (`Topography.derived_version`: of the version of
+    the measurement's data it has now).
 
     Every deployment runs it. Its version includes SurfaceTopography's, which
     reads the file: after a reader fix, `reprocess_outdated` renews the files,

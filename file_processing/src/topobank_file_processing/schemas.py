@@ -343,26 +343,6 @@ class InspectionParameters(_DictAliases, pydantic.BaseModel):
         equal hash equal: a size of `1` as one of `1.0`, a tuple as a list."""
         return self._digest(type(self).model_fields)
 
-    #: The fields the heights a reader returns depend on: what the squeezed
-    #: datafile is written with (`data_digest`). The raw file is not among them:
-    #: a measurement's data file is set when it is created and never replaced.
-    DATA_FIELDS: ClassVar[Tuple[str, ...]] = (
-        "kind",
-        "data_source",
-        "size_x",
-        "size_y",
-        "unit",
-        "height_scale",
-        "is_periodic",
-        "fill_undefined_data_mode",
-        "detrend_mode",
-    )
-
-    def data_digest(self):
-        """A stable hash over the fields the heights depend on (`DATA_FIELDS`):
-        files written with the same data digest hold the same heights, whatever
-        the measurement is called and whichever images the deployment wants."""
-        return self._digest(self.DATA_FIELDS)
 
 
 class InspectionResult(_DictAliases, pydantic.BaseModel):
@@ -390,10 +370,10 @@ class InspectionResult(_DictAliases, pydantic.BaseModel):
     nothing they are computed from is changed. None if the inspection did not
     get that far.
 
-    `data_digest` is `InspectionParameters.data_digest()` of the same: what the
-    heights in the files depend on. The derived files are current only if it
-    is that of the measurement when the result is recorded (see
-    `Topography.derived_current`). None where unknown.
+    `data_version` is the version of the measurement's data the run was given
+    (`ProcessingRequest.data_version`), handed back for the files it wrote:
+    they are current while the measurement's data is of that version (see
+    `Topography.derived_version`). None where unknown.
 
     `complete` tells whether the steps that ran are all the measurement has: true
     for an inspection, whose derived folder then holds exactly the files of
@@ -413,7 +393,7 @@ class InspectionResult(_DictAliases, pydantic.BaseModel):
     complete: bool = False
     run_files: List[_RunFileDict] = pydantic.Field(default_factory=list)
     parameters_digest: Optional[str] = None
-    data_digest: Optional[str] = None
+    data_version: Optional[Annotated[pydantic.StrictInt, pydantic.Field(ge=0)]] = None
 
     @pydantic.field_validator("fields")
     @classmethod
@@ -475,7 +455,9 @@ class ProcessingRequest(_DictAliases, pydantic.BaseModel):
     `source` is the storage key of the data file and `target` the storage
     folder of the run, which no other run writes to. `task_id` and
     `measurement` identify the run and its measurement to whoever records the
-    report; the run itself only hands them back.
+    report; the run itself only hands them back. So it does `data_version`,
+    the version of the measurement's data the parameters are of, in the result
+    (`InspectionResult.data_version`).
     """
 
     model_config = pydantic.ConfigDict(
@@ -485,6 +467,7 @@ class ProcessingRequest(_DictAliases, pydantic.BaseModel):
     version: Literal[REQUEST_VERSION] = REQUEST_VERSION
     task_id: Optional[pydantic.StrictStr] = None
     measurement: Optional[pydantic.StrictInt] = None
+    data_version: Optional[Annotated[pydantic.StrictInt, pydantic.Field(ge=0)]] = None
     source: Annotated[
         str, _check(bool, "A processing request names the key of its data file.")
     ]

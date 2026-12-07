@@ -95,6 +95,8 @@ def run(request, storage, timer=None, reraise=()):
         target=request.target, task_id=request.task_id, measurement=request.measurement
     )
     result = report.result
+    # Handed back with the files, which are of this version of the data
+    result.data_version = request.data_version
     with tempfile.TemporaryDirectory() as tmpdir:
         try:
             # A step that cannot be loaded, or lacks what it needs, fails the
