@@ -2061,7 +2061,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         # parameters as they are now: `read` takes the squeezed datafile only
         # where it is current. Data handed in by the caller is of unknown
         # provenance, and the files written from it are not taken to be current.
-        data_version = self.data_version if st_topo is None else None
+        data_version = self._persisted_data_version() if st_topo is None else None
         try:
             writer, entry = getattr(self, f"_make_{name}")(st_topo=st_topo)
         except SoftTimeLimitExceeded:
@@ -2309,8 +2309,34 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             source=self.datafile.file.name,
             target=folder,
             parameters=self.inspection_parameters(filename=self.datafile.filename),
-            data_version=self.data_version,
+            data_version=self._persisted_data_version(),
         )
+
+    # The columns the data is computed from: those whose change is a new
+    # version of the data (see `save`)
+    _DATA_FIELDS = (*sorted(_significant_fields), "instrument_parameters")
+
+    def _persisted_data_version(self):
+        """The version of the data this instance's parameters are of: that of
+        the row, if the row has the parameters this instance has; else None
+        (unknown), e.g. for an instance edited but not saved, or loaded before
+        another one saved an edit. Read in one query, so that the version and
+        the parameters it is compared with belong together. A measurement
+        without a row yet is of its first version."""
+        if self.pk is None:
+            return self.data_version
+        row = (
+            type(self)
+            .all_objects.filter(pk=self.pk)
+            .values("data_version", *self._DATA_FIELDS)
+            .first()
+        )
+        if row is None or not all(
+            _same_value(self._meta.get_field(name), row[name], getattr(self, name))
+            for name in self._DATA_FIELDS
+        ):
+            return None
+        return row["data_version"]
 
     def _record_report(self, report, prefix, retired=None, checked=False):
         """Record the run `report` describes, whose files are in the run folder
@@ -2425,6 +2451,10 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         # before the field existed gets it without its data having changed, and
         # a new measurement is announced anyway (`data_changed`).
         altered = False
+        # Whether it found other values of what the data is computed from: a
+        # new version of the data, unless the result brings files computed
+        # from them
+        data_altered = False
         for name, value in result.fields.items():
             field = self._meta.get_field(name)
             loaded = _snapshot(getattr(self, field.attname))
@@ -2434,11 +2464,19 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 changed.append(name)
             if loaded is not None and not _same_value(field, found, loaded):
                 altered = True
+            if name in self._DATA_FIELDS and not _same_value(field, found, loaded):
+                data_altered = True
 
         previous = {attname: getattr(self, attname) for attname in self._DERIVED_COLUMNS}
         try:
             return self._record_inspection(
-                result, prefix, changed, retired, altered=altered, failed=failed
+                result,
+                prefix,
+                changed,
+                retired,
+                altered=altered,
+                failed=failed,
+                data_altered=data_altered,
             )
         except BaseException:
             # Back to the derived files the database still has: the ones this
@@ -2474,7 +2512,14 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         return version != entry["version"], "files" in entry, not succeeded
 
     def _record_inspection(
-        self, result, prefix, changed, retired_to=None, altered=False, failed=False
+        self,
+        result,
+        prefix,
+        changed,
+        retired_to=None,
+        altered=False,
+        failed=False,
+        data_altered=False,
     ):
         """Record `result` under the row lock (see `apply_inspection`).
 
@@ -2508,7 +2553,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         )
         self._inspection_changed_data = False
         with transaction.atomic():
-            row = self._lock_row("data_changed", *self._DERIVED_COLUMNS)
+            row = self._lock_row("data_changed", "data_version", *self._DERIVED_COLUMNS)
             if row is None:
                 _log.warning(
                     "refresh_cache: topography %s was deleted while it was being "
@@ -2527,6 +2572,12 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 self._discard(result.written_keys(), prefix, row)
                 return False
             retired = self._attach_derived(result, row)
+            if data_altered and (failed or not result.derived):
+                # Values found that the derived files kept were not computed
+                # from (a failed run, or one that found the metadata
+                # incomplete): the data is of a new version, which they are not
+                self.data_version = row["data_version"] + 1
+                fields.append("data_version")
             missing = missing_derived_files(result)
             if missing:
                 # A measurement with complete metadata is expected to have these;
