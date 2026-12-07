@@ -1976,3 +1976,30 @@ def test_the_clean_up_after_a_deleted_measurement_empties_its_run_folder(
     )
 
     assert processing.list_keys(default_storage, folder) == []
+
+
+@pytest.mark.django_db
+def test_a_run_whose_report_cannot_be_stored_fails_and_leaves_nothing():
+    """`run` hands every error of the run back in its report, except one: a
+    report it cannot store, which it raises after deleting its files. So the
+    call is outside the cleanup in `refresh_cache`: there is nothing to clean
+    up or record, and the error fails the task."""
+    from topobank.manager.storage import DjangoStorage
+
+    topo = Topography.objects.get(pk=Topography1DFactory().pk)
+    derived = topo.derived_id
+    measurement_folder = topo.processing_folder("").rstrip("/")
+    before = processing.list_keys(default_storage, measurement_folder)
+    real_upload = DjangoStorage.upload
+
+    def upload(self, path, key):
+        if key.endswith("/result.json"):
+            raise OSError("storage is full")
+        return real_upload(self, path, key)
+
+    with mock.patch.object(DjangoStorage, "upload", upload):
+        with pytest.raises(OSError, match="storage is full"):
+            topo.refresh_cache()
+
+    assert processing.list_keys(default_storage, measurement_folder) == before
+    assert Topography.objects.get(pk=topo.pk).derived_id == derived
