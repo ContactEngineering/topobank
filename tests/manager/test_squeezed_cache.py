@@ -9,7 +9,6 @@ reader checks that (e.g. `squeezed_datafile_is_current`); the step versions
 only decide what `reprocess_outdated` renews.
 """
 
-import dataclasses
 from unittest import mock
 
 import pytest
@@ -32,22 +31,21 @@ def _fresh(topo):
     return Topography.objects.get(pk=topo.pk)
 
 
-_processing_request = Topography.processing_request
-
-
-def _unpatched_request(topo, folder, task_id=None):
-    """The request `Topography.processing_request` builds, unpatched."""
-    return _processing_request(topo, folder, task_id)
-
-
 def _reads_squeezed(topo):
-    """Whether `read` takes the heights from the squeezed datafile."""
+    """Whether `read` takes the heights from the squeezed datafile (rather than
+    trying it and falling back to the raw file)."""
     topo = _fresh(topo)
-    with mock.patch.object(
-        Topography, "_read_squeezed", wraps=topo._read_squeezed
-    ) as read_squeezed:
+    read_squeezed = topo._read_squeezed
+    found = []
+
+    def spy():
+        heights, reader = read_squeezed()
+        found.append(heights is not None)
+        return heights, reader
+
+    with mock.patch.object(topo, "_read_squeezed", spy):
         topo.read()
-    return read_squeezed.called
+    return any(found)
 
 
 @pytest.mark.django_db
@@ -197,7 +195,9 @@ def test_the_version_of_the_derived_files_after_a_result(
     topo = _fresh(Topography1DFactory())
     entry = {"version": SqueezedStep.version}
     if wrote:
-        entry["files"] = [{"filename": "squeezed.nc"}]
+        entry["files"] = [
+            {"filename": "squeezed.nc", "key": "run/squeezed.nc", "size": 1}
+        ]
     else:
         entry["error"] = "failed"
 
@@ -228,16 +228,10 @@ def test_a_run_of_an_older_version_leaves_the_files_out_of_date():
     Topography.objects.filter(pk=topo.pk).update(data_version=5)
 
     _fresh(topo).refresh_cache()
-
     assert _fresh(topo).derived_version == 5
-    stale = _fresh(topo)
-    with mock.patch.object(
-        Topography, "processing_request", autospec=True,
-        side_effect=lambda self, folder, task_id=None: dataclasses.replace(
-            _unpatched_request(self, folder, task_id), data_version=4
-        ),
-    ):
-        stale.refresh_cache()
+
+    with mock.patch.object(Topography, "_persisted_data_version", return_value=4):
+        _fresh(topo).refresh_cache()
 
     assert _fresh(topo).derived_version == 4
     assert not _fresh(topo).squeezed_datafile_is_current()
