@@ -31,7 +31,7 @@ from django.core.files import File
 from django.core.files.storage import default_storage
 from django.core.validators import MinValueValidator
 from django.db import models, transaction
-from django.db.models import Q, Value
+from django.db.models import F, Q, Value
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from SurfaceTopography.Container.SurfaceContainer import SurfaceContainer
@@ -1235,16 +1235,19 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     # processing step, then leaves its analyses alone (see `_record_inspection`).
     data_changed = models.BooleanField(default=True, editable=False)
 
-    # Whether the derived files (`derived`: squeezed datafile, thumbnail, deep
-    # zoom images, ...) show the data as `read` would compute it from the raw
-    # file now. Set where a whole run's files are recorded, if the run wrote
-    # them with the data parameters the measurement has then
-    # (`InspectionResult.data_digest`); cleared where a user changes what the
-    # data is computed from (`save`), until such a run has renewed them all.
-    # Every reader of the derived files checks it (e.g.
-    # `squeezed_datafile_is_current`); the step versions do not enter: they
-    # tell `reprocess_outdated` which files to renew.
-    derived_current = models.BooleanField(default=False, editable=False)
+    # The version of the measurement's data: incremented where a user changes
+    # what the data is computed from (`save`). What is computed from the data
+    # records the version it was computed for, and is out of date once that is
+    # not this one.
+    data_version = models.PositiveIntegerField(default=1, editable=False)
+
+    # The version of the data the derived files (`derived`: squeezed datafile,
+    # thumbnail, deep zoom images, ...) were computed for, as the run that wrote
+    # them reports it (`InspectionResult.data_version`); 0 where unknown. They
+    # are current while it is `data_version` (see `derived_files_are_current`);
+    # the step versions do not enter: they tell `reprocess_outdated` which files
+    # to renew.
+    derived_version = models.PositiveIntegerField(default=0, editable=False)
 
     # The files the processing steps (`topobank.manager.steps`) derived from the
     # data file, all in one folder under names fixed by the steps: `squeezed.nc`,
@@ -1315,21 +1318,21 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     # derived-file references, which `refresh_cache` writes. Both are written
     # with explicit `update_fields` by their owners, so an instance loaded
     # before a dispatch or a refresh cannot write a stale claim or a reference
-    # to a deleted file back over them. So are `data_changed`, which `save`
-    # writes only to set it, and `derived_current`, which it writes only to
-    # clear it. The other cache columns are not
+    # to a deleted file back over them. So are `data_changed` and
+    # `data_version`, which `save` writes only to set and increment them, and
+    # `derived_version`, which only processing writes. The other cache columns are not
     # protected: a stale full save may still revert what a refresh computed.
     _OWNED_ELSEWHERE = (
         _TASK_FIELDS
         | frozenset(_DERIVED_FIELDS)
-        | {"data_changed", "derived_current"}
+        | {"data_changed", "data_version", "derived_version"}
     )
 
-    # The columns `_attach_derived` sets: the derived-file references, and
-    # whether the files they reference are current
+    # The columns `_attach_derived` sets: the derived-file references, and the
+    # version of the data the files they reference were computed for
     _DERIVED_COLUMNS = (
         *(f"{name}_id" for name in _DERIVED_FIELDS),
-        "derived_current",
+        "derived_version",
     )
 
     # Whether the inspection recorded last on this instance changed the data of
@@ -1481,13 +1484,17 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             self.data_changed = True
             if update_fields is not None and "data_changed" not in update_fields:
                 update_fields.append("data_changed")
-            # ...and the derived files no longer show it: `read` takes the raw
-            # file until a run has written them all anew
-            self.derived_current = False
-            if update_fields is not None and "derived_current" not in update_fields:
-                update_fields.append("derived_current")
+            # ...and the data is of a new version, which outdates what was
+            # computed from the old one: `read` takes the raw file until a run
+            # has written the derived files anew. Incremented in the database,
+            # so that concurrent edits each count.
+            self.data_version = F("data_version") + 1
+            if update_fields is not None and "data_version" not in update_fields:
+                update_fields.append("data_version")
 
         super().save(*args, **kwargs)
+        if refresh_dependent_data:
+            self.refresh_from_db(fields=["data_version"])
 
         # Check if we need to run the update task. This comes after the save, so
         # that a run which has not started yet reads the new values: a run still
@@ -1737,11 +1744,12 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             except _MISSING_FILE_ERRORS as exc:
                 if not _is_missing_file_error(exc):
                     raise
-                reference, current = (
+                reference, data_version, derived_version = (
                     Topography.all_objects.filter(pk=self.pk)
-                    .values_list("squeezed_datafile_id", "derived_current")
+                    .values_list("squeezed_datafile_id", "data_version", "derived_version")
                     .first()
-                ) or (None, False)
+                ) or (None, None, None)
+                current = derived_version == data_version
                 _log.info(
                     "Squeezed datafile %s of topography %s disappeared while "
                     "reading (%s); current squeezed datafile is %s.",
@@ -1845,7 +1853,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         copy.thumbnail = None
         copy.deepzoom = None
         copy.squeezed_datafile = None
-        copy.derived_current = False
+        # Data of its own, which nothing has been computed for yet
+        copy.data_version = 1
+        copy.derived_version = 0
         copy.kind = None
 
         # Copy tags
@@ -1956,7 +1966,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             raise
         return writer, entry
 
-    def _attach_written(self, name, writer, entry, data_digest=None):
+    def _attach_written(self, name, writer, entry, data_version=None):
         """Swap in the files the step `name` wrote (`_write_derived`), keeping the
         other steps' files, and save (a measurement without a row yet excepted).
         The files they replace are deleted once that commits. Should the save
@@ -1970,9 +1980,8 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         dispatched again while a run was rerunning the step, keeps what it has
         and the files written are deleted.
 
-        `data_digest` is `InspectionParameters.data_digest()` of the parameters
-        the files were written with, if known: the derived files stay current
-        only if they are the measurement's (see `_derived_written`).
+        `data_version` is the version of the data the files were computed for,
+        if known (see `_derived_version_after`).
         """
         derived_ids = list(self._DERIVED_COLUMNS)
         previous = {attname: getattr(self, attname) for attname in derived_ids}
@@ -1985,13 +1994,13 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                     superseded = row is None or not self.is_current_task_run(row)
                 if not superseded:
                     result = InspectionResult(
-                        derived={name: entry}, data_digest=data_digest
+                        derived={name: entry}, data_version=data_version
                     )
                     retired = self._attach_derived(result, row)
                     if self.pk is not None:
                         models.Model.save(
                             self,
-                            update_fields=[*self._DERIVED_FIELDS, "derived_current"],
+                            update_fields=[*self._DERIVED_FIELDS, "derived_version"],
                         )
                         self._record_steps(result)
         except BaseException:
@@ -2052,7 +2061,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         # parameters as they are now: `read` takes the squeezed datafile only
         # where it is current. Data handed in by the caller is of unknown
         # provenance, and the files written from it are not taken to be current.
-        digest = self.inspection_parameters().data_digest() if st_topo is None else None
+        data_version = self.data_version if st_topo is None else None
         try:
             writer, entry = getattr(self, f"_make_{name}")(st_topo=st_topo)
         except SoftTimeLimitExceeded:
@@ -2075,7 +2084,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             # Not for this kind of measurement
             return
         # A failure to save is no failure to generate: the previous file stays
-        self._attach_written(name, writer, entry, data_digest=digest)
+        self._attach_written(name, writer, entry, data_version=data_version)
 
     def make_thumbnail(self, none_on_error=True, st_topo=None):
         """Renew the thumbnail.
@@ -2300,6 +2309,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             source=self.datafile.file.name,
             target=folder,
             parameters=self.inspection_parameters(filename=self.datafile.filename),
+            data_version=self.data_version,
         )
 
     def _record_report(self, report, prefix, retired=None, checked=False):
@@ -2493,7 +2503,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         # A save sets the `auto_now` fields, as it always has
         fields = (
             changed
-            + ([*self._DERIVED_FIELDS, "derived_current"] if result.derived else [])
+            + ([*self._DERIVED_FIELDS, "derived_version"] if result.derived else [])
             + [f.name for f in self._meta.concrete_fields if getattr(f, "auto_now", False)]
         )
         self._inspection_changed_data = False
@@ -2833,15 +2843,15 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         old_id = ids["derived"]
         files = result.written_files()
         held = self._held_keys(old_id, files) if old_id is not None else set()
-        derived_current = (
-            self.derived_current if row is None else row["derived_current"]
+        derived_version = (
+            self.derived_version if row is None else row["derived_version"]
         )
         if held and held == {item["key"] for item in files}:
             # This result was applied before (a redelivery): keep its files,
             # whose objects a replacement would delete
             for field, pk in ids.items():
                 setattr(self, f"{field}_id", pk)
-            self.derived_current = derived_current
+            self.derived_version = derived_version
             return []
         if held:
             # Part of it was applied before: recorded as new, it would adopt
@@ -2889,7 +2899,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
 
         self.derived = new
         self._point_deprecated_fields(new)
-        self.derived_current = self._derived_written(result, derived_current)
+        self.derived_version = self._derived_version_after(result, derived_version)
 
         retired = []
         if old_id is not None:
@@ -2982,33 +2992,34 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 ),
             )
 
-    def _derived_written(self, result, current):
-        """Whether the derived files are current once the files of `result` are
-        swapped in, where they were `current` before.
+    def _derived_version_after(self, result, version):
+        """The version of the data the derived files are of once the files of
+        `result` are swapped in, where they were of `version` before.
 
-        A result wrote its files with the data parameters it reports
-        (`InspectionResult.data_digest`). One that replaces all derived files
-        (`complete`) makes them current if these are the measurement's now. A
-        rerun of single steps keeps them current only if they were and it wrote
-        with the measurement's parameters: it leaves the other steps' files as
-        they are. A rerun that wrote nothing changes nothing.
+        A result's files are of the version the run reports
+        (`InspectionResult.data_version`; 0 where unknown). One that replaces
+        all derived files (`complete`) leaves them of that version. A rerun of
+        single steps leaves the other steps' files as they are: the folder is of
+        the older of the two. A rerun that wrote nothing changes nothing.
         """
-        wrote = any("files" in entry for entry in result.derived.values())
-        if not result.complete and not wrote:
-            return current
-        matches = (
-            result.data_digest is not None
-            and result.data_digest == self.inspection_parameters().data_digest()
-        )
-        return matches and (result.complete or current)
+        written = result.data_version or 0
+        if result.complete:
+            return written
+        if not any("files" in entry for entry in result.derived.values()):
+            return version
+        return min(version, written)
+
+    def derived_files_are_current(self):
+        """Whether the derived files were computed for the data as it is now
+        (`derived_version`)."""
+        return self.derived_version == self.data_version
 
     def squeezed_datafile_is_current(self):
         """Whether this measurement has a squeezed datafile that holds the heights
         `read` would compute from the raw file now: there is one, and the
-        derived files are current (`derived_current`).
-        Nothing waits for processing: where it has none, `read` reads the raw
-        file."""
-        return self.derived_current and self.squeezed_datafile_id is not None
+        derived files are current. Nothing waits for processing: where it has
+        none, `read` reads the raw file."""
+        return self.derived_files_are_current() and self.squeezed_datafile_id is not None
 
     @property
     def adapter(self):
