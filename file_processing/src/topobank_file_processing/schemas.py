@@ -344,7 +344,8 @@ class InspectionParameters(_DictAliases, pydantic.BaseModel):
         return self._digest(type(self).model_fields)
 
     #: The fields the heights a reader returns depend on: what the squeezed
-    #: datafile is written with (`data_digest`)
+    #: datafile is written with (`data_digest`). The raw file is not among them:
+    #: a measurement's data file is set when it is created and never replaced.
     DATA_FIELDS: ClassVar[Tuple[str, ...]] = (
         "kind",
         "data_source",
@@ -389,6 +390,11 @@ class InspectionResult(_DictAliases, pydantic.BaseModel):
     nothing they are computed from is changed. None if the inspection did not
     get that far.
 
+    `data_digest` is `InspectionParameters.data_digest()` of the same: what the
+    heights in the files depend on. A squeezed datafile is current only if it
+    is that of the measurement when the result is recorded (see
+    `Topography.squeezed_current`). None where unknown.
+
     `complete` tells whether the steps that ran are all the measurement has: true
     for an inspection, whose derived folder then holds exactly the files of
     `derived`; false when single steps were rerun, in which case the files of the
@@ -407,6 +413,7 @@ class InspectionResult(_DictAliases, pydantic.BaseModel):
     complete: bool = False
     run_files: List[_RunFileDict] = pydantic.Field(default_factory=list)
     parameters_digest: Optional[str] = None
+    data_digest: Optional[str] = None
 
     @pydantic.field_validator("fields")
     @classmethod
