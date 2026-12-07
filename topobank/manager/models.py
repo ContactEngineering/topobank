@@ -2185,8 +2185,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         storage = DjangoStorage(default_storage)
         # The run reads the file and writes the derived files, the folder's
         # index and its report. What failed it is in the report, with what it
-        # found up to then, and its files are deleted; it raises only if the
-        # report cannot be stored, which fails the task as it is.
+        # found up to then, and its files are deleted. Hence the call is not in
+        # the `try` below, which deals with the report: `run` raises only if
+        # the report cannot be stored, after deleting its files itself, and
+        # then there is neither a file to delete nor a result to record. The
+        # error fails the task as it is.
         report = run(
             self.processing_request(folder, task_id=task_id),
             storage,
