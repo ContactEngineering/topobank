@@ -72,20 +72,19 @@ from .files import (  # noqa: F401
 class SqueezedStep:
     """The squeezed datafile: the measurement with all its filters applied, as
     NetCDF, which `Topography.read` reads instead of the raw file while it is
-    current (of this version, and written with the measurement's parameters as
-    they are).
+    current (`Topography.squeezed_current`: written with the measurement's data
+    parameters as they are).
 
     Every deployment runs it. Its version includes SurfaceTopography's, which
-    reads the file: a reader fix makes the squeezed files out of date, so that
-    `read` goes back to the raw file at once and `reprocess_outdated` renews
-    them. A bump of the step's own number may change the values written, never
-    the layout (see the tests of the layout). Not `required`: a measurement is
-    read from its raw file without it.
+    reads the file: after a reader fix, `reprocess_outdated` renews the files,
+    and `read` keeps serving the existing ones until then. A bump of the step's
+    own number may change the values written, never the layout (see the tests
+    of the layout).
     """
 
     name = "squeezed"
     version = f"2-st{SurfaceTopography.__version__}"
-    required = False
+    required = True
 
     def applies_to(self, adapter):
         return adapter.has_canonical_file

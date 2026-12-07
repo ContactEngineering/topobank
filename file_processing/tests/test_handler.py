@@ -89,7 +89,7 @@ def test_a_run_writes_its_files_its_index_and_its_report(storage):
         "thumbnail.jpeg": "thumbnail",
     }
     assert index.steps == {
-        "squeezed": {"version": steps.SqueezedStep.version, "required": False},
+        "squeezed": {"version": steps.SqueezedStep.version, "required": True},
         "thumbnail": {"version": "1", "required": True},
     }
     # Of the measurement as it stands after the file was read: with the

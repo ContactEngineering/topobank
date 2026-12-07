@@ -335,6 +335,7 @@ def _inspect(source, params, writer, timer, label, result, reraise=()):
     )
 
     result.parameters_digest = current.digest()
+    result.data_digest = current.data_digest()
 
     # Read the file if metadata information is complete
     if heights and not current.is_metadata_complete:
