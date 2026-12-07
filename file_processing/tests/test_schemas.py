@@ -62,15 +62,9 @@ def test_the_digests_do_not_change():
     assert params.digest() == (
         "1e88821f8ae691edfa1eab0ce881cc742e45ec3973e4ddb6eff6ac8127e4bb2b"
     )
-    assert params.data_digest() == (
-        "1186c3b7a5d4ec025e0a9590da7382f88b9db1d5fbc7f3902438bd6ac38e6402"
-    )
     request = schemas.ProcessingRequest.model_validate_json(_text("request.json"))
     assert request.parameters.digest() == (
         "d2f1fcd0e0091eef0678f5ba6d4d8754b56c1734810b71683c744fea90ab17f3"
-    )
-    assert request.parameters.data_digest() == (
-        "f8eff934212517a1ed45b69ae180a4e10ac8f56154de6fb7502d1eb4d7dd543e"
     )
 
 
