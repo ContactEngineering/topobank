@@ -1,9 +1,10 @@
-"""When `Topography.read` may use the squeezed datafile (#1438).
+"""Whether a measurement's derived files are current, and when `Topography.read`
+may use the squeezed datafile (#1438).
 
-Whether the file is current is decided where it changes: a run that wrote it
-with the measurement's data parameters marks it current, an edit of these
-parameters marks it stale (`Topography.squeezed_current`). Every reader checks
-that (`squeezed_datafile_is_current`); the step version only decides what
+That is decided where the files change: a run that wrote them all with the
+measurement's data parameters marks them current, an edit of these parameters
+marks them stale (`Topography.derived_current`). Every reader checks that (e.g.
+`squeezed_datafile_is_current`); the step versions only decide what
 `reprocess_outdated` renews.
 """
 
@@ -42,7 +43,7 @@ def _reads_squeezed(topo):
 def test_a_processed_measurement_is_read_from_its_squeezed_datafile():
     topo = Topography1DFactory()
 
-    assert _fresh(topo).squeezed_current
+    assert _fresh(topo).derived_current
     assert _reads_squeezed(topo)
     assert topo not in outdated_topographies()
 
@@ -86,7 +87,7 @@ def test_an_edit_of_any_data_field_makes_the_squeezed_datafile_stale(name, value
     setattr(edited, name, value)
     edited.save()
 
-    assert not _fresh(topo).squeezed_datafile_is_current()
+    assert not _fresh(topo).derived_current
     assert topo in outdated_topographies()
 
 
@@ -145,24 +146,61 @@ def test_another_version_of_the_step_is_reprocessed_but_still_read():
         assert _reads_squeezed(topo)
 
 
-@pytest.mark.parametrize("digest", ["of other parameters", None])
+@pytest.mark.parametrize(
+    "complete,wrote,digest,before,after",
+    [
+        # A whole run makes them current if it wrote with the parameters
+        (True, True, "mine", False, True),
+        (True, True, "other", True, False),
+        (True, True, None, True, False),
+        # So it does if all its steps failed: the folder holds what it should
+        (True, False, "mine", False, True),
+        # A rerun of single steps keeps the others' files: it cannot make
+        # them current, and makes them stale unless it wrote with the
+        # parameters
+        (False, True, "mine", False, False),
+        (False, True, "mine", True, True),
+        (False, True, "other", True, False),
+        (False, True, None, True, False),
+        # A rerun that wrote nothing changes nothing
+        (False, False, None, True, True),
+        (False, False, None, False, False),
+    ],
+)
 @pytest.mark.django_db
-def test_a_squeezed_datafile_of_other_data_parameters_is_not_current(digest):
-    """The parameters changed while the file was being written, without
-    superseding the run, or the run does not report them."""
+def test_which_results_make_the_derived_files_current(
+    complete, wrote, digest, before, after
+):
     topo = _fresh(Topography1DFactory())
-    entry = {"version": SqueezedStep.version, "files": [{"filename": "squeezed.nc"}]}
+    entry = {"version": SqueezedStep.version}
+    if wrote:
+        entry["files"] = [{"filename": "squeezed.nc"}]
+    else:
+        entry["error"] = "failed"
+    if digest == "mine":
+        digest = topo.inspection_parameters().data_digest()
 
-    for complete in (True, False):
-        result = InspectionResult(
-            derived={SqueezedStep.name: entry}, complete=complete, data_digest=digest
-        )
-        assert not topo._squeezed_written(result, True)
     result = InspectionResult(
-        derived={SqueezedStep.name: entry},
-        data_digest=topo.inspection_parameters().data_digest(),
+        derived={SqueezedStep.name: entry}, complete=complete, data_digest=digest
     )
-    assert topo._squeezed_written(result, False)
+
+    assert topo._derived_written(result, before) is after
+
+
+@pytest.mark.django_db
+def test_an_edit_makes_every_derived_file_stale_until_processed_as_a_whole():
+    topo = Topography1DFactory(unit="um")
+    edited = _fresh(topo)
+    edited.unit = "nm"
+    edited.save()
+
+    # Renewing single files leaves the others as they were before the edit
+    _fresh(topo).make_squeezed()
+    _fresh(topo).make_thumbnail()
+    assert not _fresh(topo).derived_current
+
+    _fresh(topo).refresh_cache()
+    assert _fresh(topo).derived_current
 
 
 @pytest.mark.django_db
@@ -173,16 +211,19 @@ def test_a_squeezed_datafile_that_failed_to_be_written_is_not_read():
         _fresh(topo).refresh_cache()
 
     assert _fresh(topo).squeezed_datafile_id is None
+    # The other files are current; there is no squeezed datafile to read
+    assert _fresh(topo).derived_current
     assert not _fresh(topo).squeezed_datafile_is_current()
     assert not _reads_squeezed(topo)
 
 
 @pytest.mark.django_db
-def test_files_of_other_steps_renewed_alone_keep_the_squeezed_datafile_current():
+def test_files_renewed_alone_keep_the_derived_files_current():
     topo = Topography1DFactory()
 
     _fresh(topo).make_thumbnail()
 
+    assert _fresh(topo).derived_current
     assert _fresh(topo).squeezed_datafile_is_current()
 
 
@@ -234,7 +275,7 @@ def test_a_measurement_loaded_before_reprocessing_follows_a_current_file():
 def test_a_measurement_loaded_before_an_edit_does_not_follow_a_stale_file():
     stale = _fresh(Topography1DFactory())
     stale.squeezed_datafile.delete()
-    Topography.objects.filter(pk=stale.pk).update(squeezed_current=False)
+    Topography.objects.filter(pk=stale.pk).update(derived_current=False)
 
     assert stale._read_squeezed() == (None, None)
 
