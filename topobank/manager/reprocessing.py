@@ -9,13 +9,13 @@ gets mesh maps for every measurement uploaded before.
 
 Measurements that were inspected before kinds were recorded, and whose kind
 could not be told from their columns, count as out of date too. So do those
-whose derived files are not current (`Topography.derived_current`): edited
-since they were written, or written by a run that did not report the data
-parameters, or other ones than the measurement's when it was recorded.
+whose derived files are not of the current version of their data
+(`Topography.derived_version`): edited since the files were written, or
+written by a run that did not report the version.
 """
 
 from django.conf import settings
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import Exists, F, OuterRef, Q
 
 from ..settings import defaults
 from .kinds import get_adapters
@@ -67,7 +67,7 @@ def outdated_topographies(retry_failed=False):
             current = current.filter(succeeded=True)
         outdated |= Q(kind__in=kinds) & ~Exists(current)
         processed_kinds.update(kinds)
-    # Of the current versions, but not of the measurement's data parameters.
+    # Of the current step versions, but not of the current version of the data.
     # Kinds no step applies to have no derived files to be current.
-    outdated |= Q(kind__in=processed_kinds, derived_current=False)
+    outdated |= Q(kind__in=processed_kinds) & ~Q(derived_version=F("data_version"))
     return queryset.filter(outdated)

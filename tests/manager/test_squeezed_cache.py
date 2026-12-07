@@ -1,13 +1,15 @@
 """Whether a measurement's derived files are current, and when `Topography.read`
 may use the squeezed datafile (#1438).
 
-That is decided where the files change: a run that wrote them all with the
-measurement's data parameters marks them current, an edit of these parameters
-marks them stale (`Topography.derived_current`). Every reader checks that (e.g.
-`squeezed_datafile_is_current`); the step versions only decide what
-`reprocess_outdated` renews.
+A measurement's data has a version (`Topography.data_version`), which an edit of
+what the data is computed from increments. A run hands back the version it was
+given, and the derived files are recorded as of that version
+(`derived_version`): they are current while it is the measurement's. Every
+reader checks that (e.g. `squeezed_datafile_is_current`); the step versions
+only decide what `reprocess_outdated` renews.
 """
 
+import dataclasses
 from unittest import mock
 
 import pytest
@@ -29,6 +31,14 @@ def _fresh(topo):
     return Topography.objects.get(pk=topo.pk)
 
 
+_processing_request = Topography.processing_request
+
+
+def _unpatched_request(topo, folder, task_id=None):
+    """The request `Topography.processing_request` builds, unpatched."""
+    return _processing_request(topo, folder, task_id)
+
+
 def _reads_squeezed(topo):
     """Whether `read` takes the heights from the squeezed datafile."""
     topo = _fresh(topo)
@@ -43,7 +53,7 @@ def _reads_squeezed(topo):
 def test_a_processed_measurement_is_read_from_its_squeezed_datafile():
     topo = Topography1DFactory()
 
-    assert _fresh(topo).derived_current
+    assert (_fresh(topo).data_version, _fresh(topo).derived_version) == (1, 1)
     assert _reads_squeezed(topo)
     assert topo not in outdated_topographies()
 
@@ -68,6 +78,7 @@ def test_an_edit_of_the_data_is_read_at_once():
     "name,value",
     [
         ("data_source", 1),
+        ("instrument_type", Topography.INSTRUMENT_TYPE_CONTACT_BASED),
         ("size_x", 2),
         ("size_y", 2),
         ("unit", "um"),
@@ -78,7 +89,7 @@ def test_an_edit_of_the_data_is_read_at_once():
     ],
 )
 @pytest.mark.django_db
-def test_an_edit_of_any_data_field_makes_the_squeezed_datafile_stale(name, value):
+def test_an_edit_of_any_significant_field_is_a_new_version_of_the_data(name, value):
     topo = Topography2DFactory(size_x=1, size_y=1)
     assert _fresh(topo).squeezed_datafile_is_current()
     assert getattr(topo, name) != value
@@ -87,27 +98,41 @@ def test_an_edit_of_any_data_field_makes_the_squeezed_datafile_stale(name, value
     setattr(edited, name, value)
     edited.save()
 
-    assert not _fresh(topo).derived_current
+    assert _fresh(topo).data_version == 2
+    assert not _fresh(topo).derived_files_are_current()
+    assert not _fresh(topo).squeezed_datafile_is_current()
     assert topo in outdated_topographies()
 
 
-def test_the_edits_tested_are_those_of_every_data_field():
-    from topobank_file_processing.schemas import InspectionParameters
+def test_the_edits_tested_are_those_of_every_significant_field():
+    params = test_an_edit_of_any_significant_field_is_a_new_version_of_the_data
+    (mark,) = [mark for mark in params.pytestmark if mark.name == "parametrize"]
+    assert {name for name, _ in mark.args[1]} == set(Topography._significant_fields)
 
-    # `kind` is found by the inspection and never edited
-    assert set(InspectionParameters.DATA_FIELDS) - {"kind"} == {
-        "data_source",
-        "size_x",
-        "size_y",
-        "unit",
-        "height_scale",
-        "is_periodic",
-        "fill_undefined_data_mode",
-        "detrend_mode",
-    }
-    assert set(InspectionParameters.DATA_FIELDS) - {"kind"} <= set(
-        Topography._significant_fields
-    )
+
+@pytest.mark.django_db
+def test_concurrent_edits_each_count():
+    topo = Topography1DFactory(unit="um")
+    first, second = _fresh(topo), _fresh(topo)
+
+    first.unit = "nm"
+    first.save()
+    second.detrend_mode = "curvature"
+    second.save()
+
+    assert second.data_version == 3
+    assert _fresh(topo).data_version == 3
+
+
+@pytest.mark.django_db
+def test_an_edit_of_something_else_keeps_the_version():
+    topo = Topography1DFactory()
+    edited = _fresh(topo)
+    edited.description = "Another description"
+    edited.save()
+
+    assert _fresh(topo).data_version == 1
+    assert _fresh(topo).squeezed_datafile_is_current()
 
 
 @pytest.mark.django_db
@@ -119,7 +144,7 @@ def test_an_update_of_the_squeezed_datafile_after_an_edit_is_current_again():
 
     _fresh(topo).refresh_cache()
 
-    assert _fresh(topo).squeezed_datafile_is_current()
+    assert (_fresh(topo).data_version, _fresh(topo).derived_version) == (2, 2)
     assert _reads_squeezed(topo)
     assert _fresh(topo).read().unit == "nm"
 
@@ -147,29 +172,26 @@ def test_another_version_of_the_step_is_reprocessed_but_still_read():
 
 
 @pytest.mark.parametrize(
-    "complete,wrote,digest,before,after",
+    "complete,wrote,written,before,after",
     [
-        # A whole run makes them current if it wrote with the parameters
-        (True, True, "mine", False, True),
-        (True, True, "other", True, False),
-        (True, True, None, True, False),
-        # So it does if all its steps failed: the folder holds what it should
-        (True, False, "mine", False, True),
-        # A rerun of single steps keeps the others' files: it cannot make
-        # them current, and makes them stale unless it wrote with the
-        # parameters
-        (False, True, "mine", False, False),
-        (False, True, "mine", True, True),
-        (False, True, "other", True, False),
-        (False, True, None, True, False),
+        # A whole run's files are of the version it reports, or unknown
+        (True, True, 3, 2, 3),
+        (True, True, 1, 2, 1),
+        (True, True, None, 2, 0),
+        # So they are if all its steps failed: the folder holds what it should
+        (True, False, 3, 2, 3),
+        # A rerun of single steps keeps the others' files: the folder is of
+        # the older version
+        (False, True, 3, 2, 2),
+        (False, True, 2, 3, 2),
+        (False, True, None, 3, 0),
         # A rerun that wrote nothing changes nothing
-        (False, False, None, True, True),
-        (False, False, None, False, False),
+        (False, False, None, 3, 3),
     ],
 )
 @pytest.mark.django_db
-def test_which_results_make_the_derived_files_current(
-    complete, wrote, digest, before, after
+def test_the_version_of_the_derived_files_after_a_result(
+    complete, wrote, written, before, after
 ):
     topo = _fresh(Topography1DFactory())
     entry = {"version": SqueezedStep.version}
@@ -177,14 +199,48 @@ def test_which_results_make_the_derived_files_current(
         entry["files"] = [{"filename": "squeezed.nc"}]
     else:
         entry["error"] = "failed"
-    if digest == "mine":
-        digest = topo.inspection_parameters().data_digest()
 
     result = InspectionResult(
-        derived={SqueezedStep.name: entry}, complete=complete, data_digest=digest
+        derived={SqueezedStep.name: entry}, complete=complete, data_version=written
     )
 
-    assert topo._derived_written(result, before) is after
+    assert topo._derived_version_after(result, before) == after
+
+
+@pytest.mark.django_db
+def test_a_run_hands_back_the_version_it_was_given():
+    topo = Topography1DFactory(unit="um")
+    edited = _fresh(topo)
+    edited.unit = "nm"
+    edited.save()
+
+    topo = _fresh(topo)
+    request = topo.processing_request(topo.processing_folder("run"))
+    assert request.data_version == 2
+    assert request.to_dict()["data_version"] == 2
+
+
+@pytest.mark.django_db
+def test_a_run_of_an_older_version_leaves_the_files_out_of_date():
+    """Dispatched before an edit that did not supersede it, say."""
+    topo = Topography1DFactory()
+    Topography.objects.filter(pk=topo.pk).update(data_version=5)
+
+    _fresh(topo).refresh_cache()
+
+    assert _fresh(topo).derived_version == 5
+    stale = _fresh(topo)
+    with mock.patch.object(
+        Topography, "processing_request", autospec=True,
+        side_effect=lambda self, folder, task_id=None: dataclasses.replace(
+            _unpatched_request(self, folder, task_id), data_version=4
+        ),
+    ):
+        stale.refresh_cache()
+
+    assert _fresh(topo).derived_version == 4
+    assert not _fresh(topo).squeezed_datafile_is_current()
+    assert topo in outdated_topographies()
 
 
 @pytest.mark.django_db
@@ -197,10 +253,10 @@ def test_an_edit_makes_every_derived_file_stale_until_processed_as_a_whole():
     # Renewing single files leaves the others as they were before the edit
     _fresh(topo).make_squeezed()
     _fresh(topo).make_thumbnail()
-    assert not _fresh(topo).derived_current
+    assert _fresh(topo).derived_version == 1
 
     _fresh(topo).refresh_cache()
-    assert _fresh(topo).derived_current
+    assert _fresh(topo).derived_version == 2
 
 
 @pytest.mark.django_db
@@ -212,7 +268,7 @@ def test_a_squeezed_datafile_that_failed_to_be_written_is_not_read():
 
     assert _fresh(topo).squeezed_datafile_id is None
     # The other files are current; there is no squeezed datafile to read
-    assert _fresh(topo).derived_current
+    assert _fresh(topo).derived_files_are_current()
     assert not _fresh(topo).squeezed_datafile_is_current()
     assert not _reads_squeezed(topo)
 
@@ -223,7 +279,7 @@ def test_files_renewed_alone_keep_the_derived_files_current():
 
     _fresh(topo).make_thumbnail()
 
-    assert _fresh(topo).derived_current
+    assert _fresh(topo).derived_files_are_current()
     assert _fresh(topo).squeezed_datafile_is_current()
 
 
@@ -275,7 +331,7 @@ def test_a_measurement_loaded_before_reprocessing_follows_a_current_file():
 def test_a_measurement_loaded_before_an_edit_does_not_follow_a_stale_file():
     stale = _fresh(Topography1DFactory())
     stale.squeezed_datafile.delete()
-    Topography.objects.filter(pk=stale.pk).update(derived_current=False)
+    Topography.objects.filter(pk=stale.pk).update(derived_version=0)
 
     assert stale._read_squeezed() == (None, None)
 
