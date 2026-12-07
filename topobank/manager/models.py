@@ -31,7 +31,7 @@ from django.core.files import File
 from django.core.files.storage import default_storage
 from django.core.validators import MinValueValidator
 from django.db import models, transaction
-from django.db.models import OuterRef, Q, Subquery, Value
+from django.db.models import Q, Value
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from SurfaceTopography.Container.SurfaceContainer import SurfaceContainer
@@ -1239,6 +1239,15 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     # processing step, then leaves its analyses alone (see `_record_inspection`).
     data_changed = models.BooleanField(default=True, editable=False)
 
+    # Whether the squeezed datafile holds the heights `read` would compute from
+    # the raw file now: set where a run's files are recorded, if the run wrote
+    # the squeezed datafile with the data parameters the measurement has then
+    # (`InspectionResult.data_digest`); cleared where a user changes what the
+    # data is computed from (`save`). Every reader of the squeezed datafile
+    # checks it (`squeezed_datafile_is_current`); the step version does not
+    # enter: it tells `reprocess_outdated` which files to renew.
+    squeezed_current = models.BooleanField(default=False, editable=False)
+
     # The files the processing steps (`topobank.manager.steps`) derived from the
     # data file, all in one folder under names fixed by the steps: `squeezed.nc`,
     # `thumbnail.<format>`, `dzi.json` and `dzi_files/...`, and what else the
@@ -1308,10 +1317,22 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     # derived-file references, which `refresh_cache` writes. Both are written
     # with explicit `update_fields` by their owners, so an instance loaded
     # before a dispatch or a refresh cannot write a stale claim or a reference
-    # to a deleted file back over them. So is `data_changed`, which `save`
-    # writes only to set it. The other cache columns are not
+    # to a deleted file back over them. So are `data_changed`, which `save`
+    # writes only to set it, and `squeezed_current`, which it writes only to
+    # clear it. The other cache columns are not
     # protected: a stale full save may still revert what a refresh computed.
-    _OWNED_ELSEWHERE = _TASK_FIELDS | frozenset(_DERIVED_FIELDS) | {"data_changed"}
+    _OWNED_ELSEWHERE = (
+        _TASK_FIELDS
+        | frozenset(_DERIVED_FIELDS)
+        | {"data_changed", "squeezed_current"}
+    )
+
+    # The columns `_attach_derived` sets: the derived-file references, and
+    # whether the squeezed datafile among them is current
+    _DERIVED_COLUMNS = (
+        *(f"{name}_id" for name in _DERIVED_FIELDS),
+        "squeezed_current",
+    )
 
     # Whether the inspection recorded last on this instance changed the data of
     # the measurement, so that it is to be announced (`post_refresh_cache`)
@@ -1462,6 +1483,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             self.data_changed = True
             if update_fields is not None and "data_changed" not in update_fields:
                 update_fields.append("data_changed")
+            # ...and the squeezed datafile no longer holds it: `read` takes the
+            # raw file until a run writes the file anew
+            self.squeezed_current = False
+            if update_fields is not None and "squeezed_current" not in update_fields:
+                update_fields.append("squeezed_current")
 
         super().save(*args, **kwargs)
 
@@ -1649,15 +1675,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         #
         toporeader = None
         topo = None
-        # The squeezed datafile the row references now, if it is current: not
-        # the one this instance was loaded with, which reprocessing may have
-        # replaced since
-        squeezed_id = None
-        if allow_squeezed and apply_filters:
-            squeezed_id, current = self._squeezed_reference()
-            if not current:
-                squeezed_id = None
-        if squeezed_id is not None:
+        if allow_squeezed and apply_filters and self.squeezed_datafile_is_current():
             if not in_celery_worker_process() and self.size_y is not None:
                 _log.warning(
                     "You are requesting to load a (2D) topography and you are not within in a Celery worker "
@@ -1666,7 +1684,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 )
 
             # Okay, we can use the squeezed datafile, it's already there.
-            topo, toporeader = self._read_squeezed(squeezed_id)
+            topo, toporeader = self._read_squeezed()
             # In the squeezed format, these things are already applied/included:
             # unit, scaling, detrending, physical sizes
             # so don't need to provide them to the .topography() method
@@ -1694,21 +1712,23 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         else:
             return topo
 
-    def _read_squeezed(self, manifest_id):
-        """Read the squeezed datafile `manifest_id`, which the row referenced as
-        current; `(None, None)` if it has disappeared.
+    def _read_squeezed(self):
+        """Read the squeezed datafile this instance references, which it holds
+        to be current; `(None, None)` if it has disappeared.
 
         Reprocessing replaces the squeezed datafile and deletes the old one once
-        the new reference is committed. A reader can find its file gone: it then
-        follows the reference the row holds now once, if that one is current
-        too, and otherwise falls back to the original datafile.
+        the new reference is committed. A reader that loaded this measurement
+        before can find its file gone: it then follows the reference the row
+        holds now once, if that one is current too, and otherwise falls back to
+        the original datafile.
         """
         # Read through a local, so that a save of this instance never writes
         # back a reference it merely read through
-        manifest = Manifest.objects.filter(pk=manifest_id).first()
+        manifest_id = self.squeezed_datafile_id
         followed = False
-        while manifest is not None:
+        while manifest_id is not None:
             try:
+                manifest = Manifest.objects.get(pk=manifest_id)
                 toporeader = get_topography_reader(
                     manifest.file, format=SQUEEZED_DATAFILE_FORMAT
                 )
@@ -1719,16 +1739,20 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             except _MISSING_FILE_ERRORS as exc:
                 if not _is_missing_file_error(exc):
                     raise
-                reference, current = self._squeezed_reference()
+                reference, current = (
+                    Topography.all_objects.filter(pk=self.pk)
+                    .values_list("squeezed_datafile_id", "squeezed_current")
+                    .first()
+                ) or (None, False)
                 _log.info(
                     "Squeezed datafile %s of topography %s disappeared while "
                     "reading (%s); current squeezed datafile is %s.",
-                    manifest.pk,
+                    manifest_id,
                     self.id,
                     exc,
                     reference,
                 )
-                if reference == manifest.pk and not isinstance(
+                if reference == manifest_id and not isinstance(
                     exc, Manifest.DoesNotExist
                 ):
                     # Nothing replaced the file: it was lost, not superseded.
@@ -1738,14 +1762,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                         manifest,
                         manifest.file.name if manifest.file else manifest.filename,
                     )
-                if (
-                    followed
-                    or not current
-                    or reference is None
-                    or reference == manifest.pk
-                ):
+                if followed or not current or reference == manifest_id:
                     return None, None
-                manifest = Manifest.objects.filter(pk=reference).first()
+                manifest_id = reference
                 followed = True
         return None, None
 
@@ -1760,7 +1779,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             "datafile": {
                 "original": self.datafile.filename,
                 "squeezed-netcdf": (
-                    self.squeezed_datafile.filename if self.squeezed_datafile_id else None
+                    self.squeezed_datafile.filename
+                    if self.squeezed_datafile_is_current()
+                    else None
                 ),
             },
             "data_source": self.data_source,
@@ -1826,6 +1847,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         copy.thumbnail = None
         copy.deepzoom = None
         copy.squeezed_datafile = None
+        copy.squeezed_current = False
         copy.kind = None
 
         # Copy tags
@@ -1936,7 +1958,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             raise
         return writer, entry
 
-    def _attach_written(self, name, writer, entry, parameters_digest=None):
+    def _attach_written(self, name, writer, entry, data_digest=None):
         """Swap in the files the step `name` wrote (`_write_derived`), keeping the
         other steps' files, and save (a measurement without a row yet excepted).
         The files they replace are deleted once that commits. Should the save
@@ -1950,10 +1972,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         dispatched again while a run was rerunning the step, keeps what it has
         and the files written are deleted.
 
-        `parameters_digest` is `InspectionParameters.digest()` of the
-        parameters the files were written with, if known (see `_written_with`).
+        `data_digest` is `InspectionParameters.data_digest()` of the parameters
+        the files were written with, if known: a squeezed datafile is current
+        only if they are the measurement's (see `squeezed_current`).
         """
-        derived_ids = [f"{field}_id" for field in self._DERIVED_FIELDS]
+        derived_ids = list(self._DERIVED_COLUMNS)
         previous = {attname: getattr(self, attname) for attname in derived_ids}
         row = None
         superseded = False
@@ -1964,12 +1987,13 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                     superseded = row is None or not self.is_current_task_run(row)
                 if not superseded:
                     result = InspectionResult(
-                        derived={name: entry}, parameters_digest=parameters_digest
+                        derived={name: entry}, data_digest=data_digest
                     )
                     retired = self._attach_derived(result, row)
                     if self.pk is not None:
                         models.Model.save(
-                            self, update_fields=list(self._DERIVED_FIELDS)
+                            self,
+                            update_fields=[*self._DERIVED_FIELDS, "squeezed_current"],
                         )
                         self._record_steps(result)
         except BaseException:
@@ -2026,15 +2050,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         self._attach_written(name, None, entry)
 
     def _rerun_step(self, name, st_topo, none_on_error, error_class, description):
-        # Read here, the data is of this measurement's parameters as they are
-        # now (`read` takes the squeezed datafile only where it is current), so
-        # the files are recorded as written with them. Data handed in by the
-        # caller is of unknown provenance.
-        digest = (
-            self.inspection_parameters(filename=self.datafile.filename).digest()
-            if st_topo is None
-            else None
-        )
+        # Read here (by `_make_<name>`), the data is of this measurement's
+        # parameters as they are now: `read` takes the squeezed datafile only
+        # where it is current. Data handed in by the caller is of unknown
+        # provenance, and its squeezed datafile is not taken to be current.
+        digest = self.inspection_parameters().data_digest() if st_topo is None else None
         try:
             writer, entry = getattr(self, f"_make_{name}")(st_topo=st_topo)
         except SoftTimeLimitExceeded:
@@ -2057,7 +2077,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             # Not for this kind of measurement
             return
         # A failure to save is no failure to generate: the previous file stays
-        self._attach_written(name, writer, entry, parameters_digest=digest)
+        self._attach_written(name, writer, entry, data_digest=digest)
 
     def make_thumbnail(self, none_on_error=True, st_topo=None):
         """Renew the thumbnail.
@@ -2296,8 +2316,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             # back, and with it the note that the change is yet to be
             # announced (`data_changed`)
             derived = {
-                f"{name}_id": getattr(self, f"{name}_id")
-                for name in self._DERIVED_FIELDS
+                attname: getattr(self, attname) for attname in self._DERIVED_COLUMNS
             }
             try:
                 with transaction.atomic():
@@ -2463,9 +2482,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             if loaded is not None and not _same_value(field, found, loaded):
                 altered = True
 
-        previous = {
-            f"{name}_id": getattr(self, f"{name}_id") for name in self._DERIVED_FIELDS
-        }
+        previous = {attname: getattr(self, attname) for attname in self._DERIVED_COLUMNS}
         try:
             return self._record_inspection(
                 result, prefix, changed, retired, altered=altered, failed=failed
@@ -2533,14 +2550,12 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         # A save sets the `auto_now` fields, as it always has
         fields = (
             changed
-            + (list(self._DERIVED_FIELDS) if result.derived else [])
+            + ([*self._DERIVED_FIELDS, "squeezed_current"] if result.derived else [])
             + [f.name for f in self._meta.concrete_fields if getattr(f, "auto_now", False)]
         )
         self._inspection_changed_data = False
         with transaction.atomic():
-            row = self._lock_row(
-                "data_changed", *(f"{name}_id" for name in self._DERIVED_FIELDS)
-            )
+            row = self._lock_row("data_changed", *self._DERIVED_COLUMNS)
             if row is None:
                 _log.warning(
                     "refresh_cache: topography %s was deleted while it was being "
@@ -2875,11 +2890,15 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         old_id = ids["derived"]
         files = result.written_files()
         held = self._held_keys(old_id, files) if old_id is not None else set()
+        squeezed_current = (
+            self.squeezed_current if row is None else row["squeezed_current"]
+        )
         if held and held == {item["key"] for item in files}:
             # This result was applied before (a redelivery): keep its files,
             # whose objects a replacement would delete
             for field, pk in ids.items():
                 setattr(self, f"{field}_id", pk)
+            self.squeezed_current = squeezed_current
             return []
         if held:
             # Part of it was applied before: recorded as new, it would adopt
@@ -2927,6 +2946,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
 
         self.derived = new
         self._point_deprecated_fields(new)
+        self.squeezed_current = self._squeezed_written(result, squeezed_current)
 
         retired = []
         if old_id is not None:
@@ -3008,69 +3028,44 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         records = self.processing_steps.all()
         if result.complete:
             records.exclude(name__in=list(result.derived)).delete()
-        digest = self._written_with(result)
         for name, entry in result.derived.items():
             ProcessingStepRecord.objects.update_or_create(
                 topography=self,
                 name=name,
                 defaults=dict(
                     version=entry["version"],
-                    parameters_digest=digest,
                     succeeded="files" in entry,
                     error=(entry.get("error") or "")[:4000],
                 ),
             )
 
-    def _written_with(self, result):
-        """The data digest (`InspectionParameters.data_digest`) of the
-        parameters the files of `result` were written with: those of this
-        measurement as recorded, if the run was given them (its digest of all
-        parameters is theirs), else "" (unknown)."""
-        params = self.inspection_parameters(filename=self.datafile.filename)
-        if result.parameters_digest != params.digest():
-            return ""
-        return params.data_digest()
+    def _squeezed_written(self, result, current):
+        """Whether the squeezed datafile is current once the files of `result`
+        are swapped in, where it was `current` before.
+
+        A result that holds the squeezed datafile wrote it with the data
+        parameters it reports (`InspectionResult.data_digest`): the file is
+        current if these are the measurement's now. A result that ran the step
+        without writing it, or that replaces all derived files, leaves no
+        squeezed datafile. Other results keep the one there is.
+        """
+        entry = result.derived.get(SqueezedStep.name)
+        if entry is None and not result.complete:
+            return current and self.squeezed_datafile_id is not None
+        return (
+            entry is not None
+            and "files" in entry
+            and self.squeezed_datafile_id is not None
+            and result.data_digest is not None
+            and result.data_digest == self.inspection_parameters().data_digest()
+        )
 
     def squeezed_datafile_is_current(self):
-        """Whether the squeezed datafile holds the heights `read` would compute
-        from the raw file now: written by the current version of the squeezed
-        step (which includes SurfaceTopography's), with the parameters the
-        measurement has now. Nothing waits for processing: where it is not,
-        `read` reads the raw file."""
-        return self._squeezed_reference()[1]
-
-    def _squeezed_reference(self):
-        """The squeezed datafile the row references now (its id, or None), and
-        whether it is current (see `squeezed_datafile_is_current`).
-
-        The reference and the record of the step that wrote it are read in one
-        query, so that they belong together however reprocessing interleaves.
-        """
-        if self.pk is None:
-            return None, False
-        record = ProcessingStepRecord.objects.filter(
-            topography=OuterRef("pk"), name=SqueezedStep.name, succeeded=True
-        )
-        row = (
-            Topography.all_objects.filter(pk=self.pk)
-            .annotate(
-                squeezed_version=Subquery(record.values("version")[:1]),
-                squeezed_digest=Subquery(record.values("parameters_digest")[:1]),
-            )
-            .values_list("squeezed_datafile_id", "squeezed_version", "squeezed_digest")
-            .first()
-        )
-        if row is None:
-            return None, False
-        reference, version, digest = row
-        if reference is None or not digest:
-            return reference, False
-        params = self.inspection_parameters()
-        options = params.step_options.get(SqueezedStep.name)
-        return reference, (
-            version == processing.step_version(SqueezedStep, options)
-            and digest == params.data_digest()
-        )
+        """Whether this measurement has a squeezed datafile that holds the heights
+        `read` would compute from the raw file now (see `squeezed_current`).
+        Nothing waits for processing: where it has none, `read` reads the raw
+        file."""
+        return self.squeezed_current and self.squeezed_datafile_id is not None
 
     @property
     def adapter(self):
@@ -3128,10 +3123,6 @@ class ProcessingStepRecord(models.Model):
     )
     name = models.CharField(max_length=64)
     version = models.CharField(max_length=VERSION_LENGTH)
-    #: `InspectionParameters.data_digest` of the measurement the files were
-    #: written for; empty where unknown (files written before it was recorded,
-    #: or by a run whose parameters were not the measurement's when recorded)
-    parameters_digest = models.CharField(max_length=64, blank=True, default="")
     succeeded = models.BooleanField()
     error = models.TextField(blank=True, default="")
     processed_at = models.DateTimeField(auto_now=True)

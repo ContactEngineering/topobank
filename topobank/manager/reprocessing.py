@@ -8,7 +8,10 @@ options changed, or a step added: e.g. a deployment that adds a mesh-map step
 gets mesh maps for every measurement uploaded before.
 
 Measurements that were inspected before kinds were recorded, and whose kind
-could not be told from their columns, count as out of date too.
+could not be told from their columns, count as out of date too. So do those
+whose squeezed datafile is not current (`Topography.squeezed_current`), e.g.
+written before the data parameters were recorded with it, or after a run whose
+squeezed datafile was not of the measurement's parameters when it was recorded.
 """
 
 from django.conf import settings
@@ -17,7 +20,7 @@ from django.db.models import Exists, OuterRef, Q
 from ..settings import defaults
 from .kinds import get_adapters
 from .models import ProcessingStepRecord, Topography
-from .steps import resolve_steps, step_version
+from .steps import SqueezedStep, resolve_steps, step_version
 
 
 def configured_steps():
@@ -62,4 +65,11 @@ def outdated_topographies(retry_failed=False):
         if retry_failed:
             current = current.filter(succeeded=True)
         outdated |= Q(kind__in=kinds) & ~Exists(current)
+        if step.name == SqueezedStep.name:
+            # Of the current version, but not of the measurement's parameters.
+            # One the step failed to write counts as up to date (see above).
+            stale = Q(kind__in=kinds, squeezed_current=False)
+            if not retry_failed:
+                stale &= ~Exists(current.filter(succeeded=False))
+            outdated |= stale
     return queryset.filter(outdated)

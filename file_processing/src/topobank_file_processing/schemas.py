@@ -150,7 +150,8 @@ class InspectionParameters:
         ).hexdigest()
 
     #: The fields the heights a reader returns depend on: what the squeezed
-    #: datafile is written with (`data_digest`)
+    #: datafile is written with (`data_digest`). The raw file is not among them:
+    #: a measurement's data file is set when it is created and never replaced.
     DATA_FIELDS = (
         "kind",
         "data_source",
@@ -205,6 +206,11 @@ class InspectionResult:
     nothing they are computed from is changed. None if the inspection did not
     get that far.
 
+    `data_digest` is `InspectionParameters.data_digest()` of the same: what the
+    heights in the files depend on. A squeezed datafile is current only if it
+    is that of the measurement when the result is recorded (see
+    `Topography.squeezed_current`). None where unknown.
+
     `complete` tells whether the steps that ran are all the measurement has: true
     for an inspection, whose derived folder then holds exactly the files of
     `derived`; false when single steps were rerun, in which case the files of the
@@ -218,6 +224,7 @@ class InspectionResult:
     version: int = RESULT_VERSION
     run_files: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
     parameters_digest: Optional[str] = None
+    data_digest: Optional[str] = None
 
     def to_dict(self):
         """The result in a form that survives JSON."""
@@ -234,6 +241,7 @@ class InspectionResult:
             "complete": self.complete,
             "run_files": self.run_files,
             "parameters_digest": self.parameters_digest,
+            "data_digest": self.data_digest,
         }
 
     @classmethod
@@ -245,6 +253,7 @@ class InspectionResult:
             version=data.get("version"),
             run_files=list(data.get("run_files") or []),
             parameters_digest=data.get("parameters_digest"),
+            data_digest=data.get("data_digest"),
         )
 
     def written_files(self):
@@ -560,6 +569,8 @@ def _validate_report(report, request):
         result.parameters_digest is None or isinstance(result.parameters_digest, str)
     ):
         raise ValueError("An inspection result has a malformed parameters digest.")
+    if not (result.data_digest is None or isinstance(result.data_digest, str)):
+        raise ValueError("An inspection result has a malformed data digest.")
     if report.error is not None:
         if not (
             isinstance(report.error, dict)
