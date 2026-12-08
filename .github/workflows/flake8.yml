@@ -1,5 +1,8 @@
 name: Check coding conventions with flake8
 
+permissions:
+  contents: read
+
 on:
   push:
     branches:
