@@ -22,7 +22,7 @@ import hashlib
 import json
 import posixpath
 import warnings
-from typing import Annotated, Any, ClassVar, Dict, List, Literal, Optional, Tuple
+from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple
 
 import pydantic
 
@@ -342,7 +342,6 @@ class InspectionParameters(_DictAliases, pydantic.BaseModel):
         given the same measurement and the same settings. Values that compare
         equal hash equal: a size of `1` as one of `1.0`, a tuple as a list."""
         return self._digest(type(self).model_fields)
-
 
 
 class InspectionResult(_DictAliases, pydantic.BaseModel):
