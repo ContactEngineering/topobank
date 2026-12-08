@@ -52,39 +52,52 @@ TOPOBANK_VISUALIZATION_DETREND_MODE = None
 TOPOBANK_THUMBNAIL_FORMAT = "jpeg"
 
 #: Storage prefix under which the processing of a measurement writes its derived
-#: files (squeezed datafile, thumbnail, deep zoom images), one folder per
-#: measurement and run.
-#: The manifests created for them reference the files where they were written.
-TOPOBANK_PROCESSING_STORAGE_PREFIX = "data-lake/processing"
+#: files, one folder per measurement and run. This is where they stay: the
+#: manifests created for them reference the files where they were written, so
+#: that changing the prefix affects only the files written from then on.
+TOPOBANK_PROCESSING_STORAGE_PREFIX = "derived"
 
-#: Dotted path of a callable ``backend(topography, task_id)`` that runs the
-#: claimed processing of a measurement instead of the Celery task, or ``None``
-#: (the default) for the Celery task. It is called once the dispatching
-#: transaction commits, often within a web request, with the run started and the
-#: measurement as it is then; it only hands the run off (an asynchronous
-#: invocation, say) and returns, and an exception it raises fails the run. The
-#: backend takes what it needs at that point
-#: (``Topography.inspection_parameters``), inspects the data file with
-#: ``topobank_file_processing.inspection.inspect_datafile``, writing the derived files
-#: in a folder of its own for each attempt within
-#: ``Topography.processing_folder(task_id)``, so that a retried attempt cannot
-#: touch the files of one that was recorded, and ends the run with
-#: ``Topography.apply_backend_result(task_id, result)`` (in a worker, as it
-#: deletes the files the result replaces), or with ``error`` if the inspection
-#: failed. A run it never ends is failed by the custodian as lost once it is
-#: older than the task's hard time limit (see ``TOPOBANK_TASK_RECLAIM_AFTER``;
-#: the workers cannot vouch for a run the backend holds, so neither can they
-#: for a Celery run of the same model while a backend is configured), which
-#: must therefore exceed the longest a healthy run can take to end, from the
-#: hand-off through any wait before the backend runs it to the recording of
-#: its result.
+#: Dotted path of a function ``submit(request)`` that runs the claimed
+#: processing of a measurement instead of the Celery task, or ``None`` (the
+#: default) for the Celery task (see ``topobank.manager.backends``). It is called
+#: once the dispatching transaction commits, often within a web request, with
+#: the run started and the request built from the measurement as it is then
+#: (``backends.build_request``, as a JSON-safe dict); it only hands the run off
+#: (an asynchronous invocation, say) and returns, and an exception it raises
+#: fails the run. The runtime processes the data file with
+#: ``topobank_file_processing.handler.run``, in a folder of its own for each
+#: attempt within the request's folder (``backends.attempt_target``), so that a
+#: retried attempt cannot touch the files of one that was recorded, and the run's
+#: report comes back to ``backends.record_report`` (in a worker, as it deletes
+#: the files the report replaces), or, stored as ``result.json``, to
+#: ``backends.record_result_file``. A backend of the first kind,
+#: ``backend(topography, task_id)``, is still accepted, deprecated. A run that
+#: is never recorded is failed by the custodian as lost once it is older than
+#: the task's hard time limit (see ``TOPOBANK_TASK_RECLAIM_AFTER``; the workers
+#: cannot vouch for a run the backend holds, so neither can they for a Celery
+#: run of the same model while a backend is configured), which must therefore
+#: exceed the longest a healthy run can take to end, from the hand-off through
+#: any wait before the backend runs it to the recording of its result.
 TOPOBANK_PROCESSING_BACKEND = None
 
+#: Whether runs on the backend are recorded from the report they store
+#: (``result.json``, through a storage notification): the custodian then records
+#: a stored report whose notification was lost before it fails its run as lost
+#: (``backends.sweep_unrecorded_results``). Off, storage is never listed for it.
+TOPOBANK_PROCESSING_REPORTS_IN_STORAGE = False
+
+#: How long a stored report may wait for its notification before the custodian
+#: records it (a ``timedelta`` or seconds); ``None`` for five minutes
+TOPOBANK_RESULT_SWEEP_GRACE = None
+
 # The processing steps that derive files from each measurement's data file
-# (`topobank_file_processing.steps`), by the name of a built-in step ("squeezed",
-# "thumbnail", "deepzoom") or the import path of a step. "squeezed" always runs.
+# (`topobank_file_processing.steps`), by the name of a shipped step ("squeezed",
+# "thumbnail", "pyramid") or the import path of a step. "squeezed" always runs,
+# and is all that runs by default: which images a measurement needs is for the
+# deployment's frontend to say. JPEG deep zoom images are a step of the deployment
+# that shows them.
 # The files go into the measurement's `derived` folder.
-TOPOBANK_PROCESSING_STEPS = ["squeezed", "thumbnail", "deepzoom"]
+TOPOBANK_PROCESSING_STEPS = ["squeezed"]
 
 # Options handed to the processing steps, by step name. Part of the version a
 # step's files are recorded with, so changing them makes measurements out of

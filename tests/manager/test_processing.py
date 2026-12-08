@@ -28,6 +28,7 @@ from topobank.manager.models import (
     post_refresh_cache,
     processing_storage_prefix,
 )
+from topobank.manager.steps import SqueezedStep
 from topobank.taskapp import custodian, utils
 from topobank.taskapp.custodian import find_lost
 from topobank.taskapp.models import TaskRun, TaskStateModel
@@ -177,7 +178,8 @@ def test_the_derived_files_are_referenced_where_they_were_written(broker, writte
     assert stored.kind == "topography-map"
     assert sorted(stored.processing_steps.values_list("name", "version")) == [
         ("deepzoom", "2"),
-        ("squeezed", "1"),
+        ("pyramid", "1"),
+        ("squeezed", SqueezedStep.version),
         ("thumbnail", "1"),
     ]
     assert all(name.startswith(f"{prefix}/") for name in names)
@@ -188,14 +190,14 @@ def test_the_derived_files_are_referenced_where_they_were_written(broker, writte
 @pytest.fixture
 def written():
     keys = []
-    real_save = processing.StorageWriter.save
+    real_save = processing.FolderWriter.save
 
     def save(self, name, path):
         info = real_save(self, name, path)
         keys.append(info["key"])
         return info
 
-    with mock.patch.object(processing.StorageWriter, "save", save):
+    with mock.patch.object(processing.FolderWriter, "save", save):
         yield keys
 
 
@@ -378,7 +380,17 @@ def test_a_result_that_went_through_json_applies_like_one_that_did_not(
     assert a.instrument_name == "Dimension Icon"
     for name in processing.INSPECTED_FIELDS:
         assert getattr(a, name) == getattr(b, name), name
-    assert len(b.deepzoom) == len(a.deepzoom) > 0
+    # The same files, but for the index and the report of the run, which an
+    # inspection outside of `run` does not write
+
+    def names(topo):
+        return set(
+            topo.deepzoom.files.exclude(
+                filename__in=processing.RUN_FILENAMES
+            ).values_list("filename", flat=True)
+        )
+
+    assert names(b) == names(a) != set()
     assert b.thumbnail.file.read() == a.thumbnail.file.read()
 
 
@@ -1965,3 +1977,30 @@ def test_the_clean_up_after_a_deleted_measurement_empties_its_run_folder(
     )
 
     assert processing.list_keys(default_storage, folder) == []
+
+
+@pytest.mark.django_db
+def test_a_run_whose_report_cannot_be_stored_fails_and_leaves_nothing():
+    """`run` hands every error of the run back in its report, except one: a
+    report it cannot store, which it raises after deleting its files. So the
+    call is outside the cleanup in `refresh_cache`: there is nothing to clean
+    up or record, and the error fails the task."""
+    from topobank.manager.storage import DjangoStorage
+
+    topo = Topography.objects.get(pk=Topography1DFactory().pk)
+    derived = topo.derived_id
+    measurement_folder = topo.processing_folder("").rstrip("/")
+    before = processing.list_keys(default_storage, measurement_folder)
+    real_upload = DjangoStorage.upload
+
+    def upload(self, path, key):
+        if key.endswith("/result.json"):
+            raise OSError("storage is full")
+        return real_upload(self, path, key)
+
+    with mock.patch.object(DjangoStorage, "upload", upload):
+        with pytest.raises(OSError, match="storage is full"):
+            topo.refresh_cache()
+
+    assert processing.list_keys(default_storage, measurement_folder) == before
+    assert Topography.objects.get(pk=topo.pk).derived_id == derived

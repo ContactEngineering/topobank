@@ -27,6 +27,7 @@ from topobank.manager.models import Topography, processing_storage_prefix
 from topobank.taskapp.models import TaskRun, TaskStateModel
 from topobank.taskapp.utils import run_task, task_dispatch
 from topobank.testing.factories import Topography1DFactory, Topography2DFactory
+from topobank.testing.steps import DeepZoomStep
 
 
 @pytest.fixture
@@ -47,14 +48,14 @@ def broker():
 def written():
     """Storage keys of every derived file an inspection writes."""
     keys = []
-    real_save = processing.StorageWriter.save
+    real_save = processing.FolderWriter.save
 
     def save(self, name, path):
         info = real_save(self, name, path)
         keys.append(info["key"])
         return info
 
-    with mock.patch.object(processing.StorageWriter, "save", save):
+    with mock.patch.object(processing.FolderWriter, "save", save):
         yield keys
 
 
@@ -66,10 +67,16 @@ def _all_gone(keys):
     return keys and not any(default_storage.exists(key) for key in keys)
 
 
+def _step(name):
+    """The step `name` of the test settings: a shipped one, or the deep zoom
+    step as a deployment adds it (its class, whose `write` is then patched)."""
+    return steps.BUILTIN_STEPS.get(name) or {"deepzoom": DeepZoomStep}[name]
+
+
 @contextlib.contextmanager
 def _after_writing(name, hook):
     """Call `hook(None)` once the processing step `name` has written its files."""
-    step = steps.BUILTIN_STEPS[name]
+    step = _step(name)
     write = step.write
 
     def write_then_hook(*args, **kwargs):
@@ -85,7 +92,7 @@ def _failing_to_write(name, exc):
     def fail(*args, **kwargs):
         raise exc
 
-    with mock.patch.object(steps.BUILTIN_STEPS[name], "write", fail):
+    with mock.patch.object(_step(name), "write", fail):
         yield
 
 
@@ -324,7 +331,7 @@ def test_a_failing_cleanup_does_not_mask_the_error(broker):
     error = ValueError("the real one")
 
     with mock.patch(
-        "topobank.manager.models.inspect_datafile", side_effect=error
+        "topobank_file_processing.handler.inspect_datafile", side_effect=error
     ), mock.patch.object(
         Topography, "record_failed_inspection", side_effect=RuntimeError("cleanup")
     ):
@@ -333,7 +340,7 @@ def test_a_failing_cleanup_does_not_mask_the_error(broker):
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("step", steps.DEFAULT_STEPS)
+@pytest.mark.parametrize("step", ["squeezed", "thumbnail", "pyramid", "deepzoom"])
 def test_running_out_of_time_fails_the_refresh_and_deletes_its_files(
     broker, written, step
 ):
@@ -525,7 +532,8 @@ def test_a_derived_file_that_fails_partway_leaves_no_files(broker, written):
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.deepzoom_id is None
-    in_use = {stored.thumbnail.file.name, stored.squeezed_datafile.file.name}
+    in_use = set(stored.derived.files.values_list("file", flat=True))
+    assert {stored.thumbnail.file.name, stored.squeezed_datafile.file.name} < in_use
     tiles = [key for key in written if key not in in_use]
     assert tiles
     assert _all_gone(tiles)
@@ -633,7 +641,12 @@ def test_a_step_rerun_on_a_stale_instance_keeps_the_other_steps_files(broker):
 
     stored = Topography.objects.get(pk=pk)
     after = _derived_files(stored)
-    assert set(after) == set(before)
+    # But for the index and the report of the run that wrote the first folder,
+    # which describe a folder that is no more
+    assert set(processing.RUN_FILENAMES) <= set(before)
+    assert set(after) == set(before) - set(processing.RUN_FILENAMES)
+    for filename in processing.RUN_FILENAMES:
+        assert not default_storage.exists(before.pop(filename))
     # The other steps' files are the ones written before, and still there
     for filename, key in before.items():
         if not filename.startswith("thumbnail."):

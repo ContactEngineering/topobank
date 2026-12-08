@@ -8,11 +8,14 @@ options changed, or a step added: e.g. a deployment that adds a mesh-map step
 gets mesh maps for every measurement uploaded before.
 
 Measurements that were inspected before kinds were recorded, and whose kind
-could not be told from their columns, count as out of date too.
+could not be told from their columns, count as out of date too. So do those
+whose derived files are not of the current version of their data
+(`Topography.derived_version`): edited since the files were written, or
+written by a run that did not report the version.
 """
 
 from django.conf import settings
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import Exists, F, OuterRef, Q
 
 from ..settings import defaults
 from .kinds import get_adapters
@@ -52,6 +55,7 @@ def outdated_topographies(retry_failed=False):
         queryset = queryset.exclude(task_state=Topography.FAILURE)
     adapters = get_adapters()
     outdated = Q(kind__isnull=True)
+    processed_kinds = set()
     for step, version in configured_steps():
         kinds = [kind for kind, adapter in adapters.items() if step.applies_to(adapter)]
         if not kinds:
@@ -62,4 +66,8 @@ def outdated_topographies(retry_failed=False):
         if retry_failed:
             current = current.filter(succeeded=True)
         outdated |= Q(kind__in=kinds) & ~Exists(current)
+        processed_kinds.update(kinds)
+    # Of the current step versions, but not of the current version of the data.
+    # Kinds no step applies to have no derived files to be current.
+    outdated |= Q(kind__in=processed_kinds) & ~Q(derived_version=F("data_version"))
     return queryset.filter(outdated)

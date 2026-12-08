@@ -7,6 +7,7 @@ import json
 import logging
 import posixpath
 import re
+import warnings
 from collections import defaultdict
 from copy import deepcopy
 from typing import List
@@ -30,14 +31,18 @@ from django.core.files import File
 from django.core.files.storage import default_storage
 from django.core.validators import MinValueValidator
 from django.db import models, transaction
-from django.db.models import Q, Value
+from django.db.models import F, Q, Value
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
-from django.utils.module_loading import import_string
 from SurfaceTopography.Container.SurfaceContainer import SurfaceContainer
 from SurfaceTopography.IO import ReaderBase
 from SurfaceTopography.Metadata import InstrumentParametersModel
 from SurfaceTopography.Support.UnitConversion import length_units
+from topobank_file_processing.schemas import (
+    MeasurementRef,
+    RunReport,
+    validate_report,
+)
 
 from ..authorization import get_permission_model
 from ..authorization.mixins import PermissionMixin
@@ -61,19 +66,22 @@ from .processing import (
     MAX_FILENAME_LENGTH,
     RESULT_VERSION,
     SQUEEZED_DATAFILE_FORMAT,
+    RUN_FILENAMES,
+    DjangoStorage,
+    FolderWriter,
     InspectionParameters,
     InspectionResult,
-    StorageWriter,
+    ProcessingRequest,
     bandwidth_fields,
     delete_keys,
     get_topography_reader,
-    inspect_datafile,
     instrument_info,
     list_keys,
     missing_derived_files,
     read_topography,
+    run,
+    run_step,
     visualization_topography,
-    write_derived,
 )
 from .steps import (
     BUILTIN_STEPS,
@@ -81,7 +89,6 @@ from .steps import (
     SQUEEZED_FILENAME,
     SqueezedStep,
     THUMBNAIL_STEM,
-    resolve_step,
     resolve_steps,
 )
 
@@ -129,7 +136,7 @@ def processing_storage_prefix():
     if not prefix or not _confined_key(f"{prefix}/x", prefix):
         raise ImproperlyConfigured(
             "TOPOBANK_PROCESSING_STORAGE_PREFIX must be a folder name such as "
-            "'data-lake/processing'."
+            "'derived'."
         )
     return prefix
 
@@ -157,6 +164,28 @@ def _run_id(task_id):
         return str(UUID(str(task_id)))
     except ValueError:
         raise ValueError(f"'{task_id}' is not the id of a run.") from None
+
+
+def _decode_report(report):
+    """`report` (a `RunReport`, or its dict) as a `RunReport`, and why it
+    cannot be read, or None.
+
+    A dict that is no report still names its run, if it does: decoded as a
+    report of that run with nothing else, so that recording it fails the run.
+    """
+    if not isinstance(report, dict):
+        return report, None
+    try:
+        return RunReport.from_dict(report), None
+    except (TypeError, ValueError, AttributeError, KeyError) as exc:
+        return (
+            RunReport(
+                target=report.get("target"),
+                task_id=report.get("task_id"),
+                measurement=report.get("measurement"),
+            ),
+            str(exc) or type(exc).__name__,
+        )
 
 
 def _validate_inspection_result(result, prefix):
@@ -207,6 +236,22 @@ def _validate_inspection_result(result, prefix):
                 raise ValueError(
                     f"An inspection result names a malformed file for {name}."
                 )
+            if item["filename"] in RUN_FILENAMES:
+                raise ValueError(
+                    f"An inspection result names a file of the run for {name}."
+                )
+    # The files of the run itself: its index and its report
+    if not isinstance(result.run_files, list) or not all(
+        isinstance(item, dict)
+        and isinstance(item.get("key"), str)
+        and item.get("filename") in RUN_FILENAMES
+        and (
+            item.get("size") is None
+            or (isinstance(item["size"], int) and item["size"] >= 0)
+        )
+        for item in result.run_files
+    ):
+        raise ValueError("An inspection result names malformed files of the run.")
     filenames = [item["filename"] for item in result.written_files()]
     if len(set(filenames)) < len(filenames):
         raise ValueError("An inspection result names a derived file twice.")
@@ -249,7 +294,7 @@ def _validate_inspected_values(result):
 
     For a result from another process: each value must be one its field accepts.
     The measurement's channel must be one of the channels found. Checked where
-    such a result comes in (`Topography.apply_backend_result`); what an
+    such a result comes in (`Topography.record_report`); what an
     inspection in this process found is recorded as the reader reported it.
     """
     for name, value in result.fields.items():
@@ -319,7 +364,7 @@ def _processing_folder(owner, run):
 def _queue_clean_up_run(work_left):
     """Queue `Topography.clean_up_run` for `work_left` as a Celery task.
 
-    The default `clean_up` of `Topography.apply_backend_result`. Cleans up right
+    The default `clean_up` of `Topography.record_report`. Cleans up right
     here instead if the task cannot be queued, rather than leave the files.
     """
     from .tasks import clean_up_processing_run
@@ -1194,6 +1239,20 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     # processing step, then leaves its analyses alone (see `_record_inspection`).
     data_changed = models.BooleanField(default=True, editable=False)
 
+    # The version of the measurement's data: incremented where a user changes
+    # what the data is computed from (`save`). What is computed from the data
+    # records the version it was computed for, and is out of date once that is
+    # not this one.
+    data_version = models.PositiveIntegerField(default=1, editable=False)
+
+    # The version of the data the derived files (`derived`: squeezed datafile,
+    # thumbnail, deep zoom images, ...) were computed for, as the run that wrote
+    # them reports it (`InspectionResult.data_version`); 0 where unknown. They
+    # are current while it is `data_version` (see `derived_files_are_current`);
+    # the step versions do not enter: they tell `reprocess_outdated` which files
+    # to renew.
+    derived_version = models.PositiveIntegerField(default=0, editable=False)
+
     # The files the processing steps (`topobank.manager.steps`) derived from the
     # data file, all in one folder under names fixed by the steps: `squeezed.nc`,
     # `thumbnail.<format>`, `dzi.json` and `dzi_files/...`, and what else the
@@ -1263,10 +1322,22 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     # derived-file references, which `refresh_cache` writes. Both are written
     # with explicit `update_fields` by their owners, so an instance loaded
     # before a dispatch or a refresh cannot write a stale claim or a reference
-    # to a deleted file back over them. So is `data_changed`, which `save`
-    # writes only to set it. The other cache columns are not
+    # to a deleted file back over them. So are `data_changed` and
+    # `data_version`, which `save` writes only to set and increment them, and
+    # `derived_version`, which only processing writes. The other cache columns are not
     # protected: a stale full save may still revert what a refresh computed.
-    _OWNED_ELSEWHERE = _TASK_FIELDS | frozenset(_DERIVED_FIELDS) | {"data_changed"}
+    _OWNED_ELSEWHERE = (
+        _TASK_FIELDS
+        | frozenset(_DERIVED_FIELDS)
+        | {"data_changed", "data_version", "derived_version"}
+    )
+
+    # The columns `_attach_derived` sets: the derived-file references, and the
+    # version of the data the files they reference were computed for
+    _DERIVED_COLUMNS = (
+        *(f"{name}_id" for name in _DERIVED_FIELDS),
+        "derived_version",
+    )
 
     # Whether the inspection recorded last on this instance changed the data of
     # the measurement, so that it is to be announced (`post_refresh_cache`)
@@ -1284,14 +1355,18 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         # `refresh_cache` saves the fields it changed itself
         return TaskStateModel.TASK_RESULT_FIELDS
 
+    @classmethod
+    def sweep_unrecorded_results(cls):
+        # Where runs report by storing `result.json` (see `backends`)
+        from .backends import sweep_unrecorded_results
+
+        return sweep_unrecorded_results()
+
     def task_backend(self):
         # `TOPOBANK_PROCESSING_BACKEND` runs the processing elsewhere
-        path = getattr(
-            settings,
-            "TOPOBANK_PROCESSING_BACKEND",
-            defaults.TOPOBANK_PROCESSING_BACKEND,
-        )
-        return None if path is None else import_string(path)
+        from .backends import configured_backend
+
+        return configured_backend()
 
     def save(self, *args, **kwargs):
         """Save the measurement, and process it again if that is called for.
@@ -1413,8 +1488,17 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             self.data_changed = True
             if update_fields is not None and "data_changed" not in update_fields:
                 update_fields.append("data_changed")
+            # ...and the data is of a new version, which outdates what was
+            # computed from the old one: `read` takes the raw file until a run
+            # has written the derived files anew. Incremented in the database,
+            # so that concurrent edits each count.
+            self.data_version = F("data_version") + 1
+            if update_fields is not None and "data_version" not in update_fields:
+                update_fields.append("data_version")
 
         super().save(*args, **kwargs)
+        if refresh_dependent_data:
+            self.refresh_from_db(fields=["data_version"])
 
         # Check if we need to run the update task. This comes after the save, so
         # that a run which has not started yet reads the new values: a run still
@@ -1600,7 +1684,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         #
         toporeader = None
         topo = None
-        if allow_squeezed and self.squeezed_datafile_id and apply_filters:
+        if allow_squeezed and apply_filters and self.squeezed_datafile_is_current():
             if not in_celery_worker_process() and self.size_y is not None:
                 _log.warning(
                     "You are requesting to load a (2D) topography and you are not within in a Celery worker "
@@ -1638,19 +1722,22 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             return topo
 
     def _read_squeezed(self):
-        """Read the squeezed datafile; `(None, None)` if it has disappeared.
+        """Read the squeezed datafile this instance references, which it holds
+        to be current; `(None, None)` if it has disappeared.
 
         Reprocessing replaces the squeezed datafile and deletes the old one once
         the new reference is committed. A reader that loaded this measurement
-        before that commit can find its file gone: it then follows the current
-        reference once, and otherwise falls back to the original datafile.
+        before can find its file gone: it then follows the reference the row
+        holds now once, if that one is current too, and otherwise falls back to
+        the original datafile.
         """
-        # The current reference is read through a local, so that a save of this
-        # instance never writes back a reference it merely read through
-        manifest = self._derived("squeezed_datafile")
+        # Read through a local, so that a save of this instance never writes
+        # back a reference it merely read through
+        manifest_id = self.squeezed_datafile_id
         followed = False
-        while manifest is not None:
+        while manifest_id is not None:
             try:
+                manifest = Manifest.objects.get(pk=manifest_id)
                 toporeader = get_topography_reader(
                     manifest.file, format=SQUEEZED_DATAFILE_FORMAT
                 )
@@ -1661,20 +1748,21 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             except _MISSING_FILE_ERRORS as exc:
                 if not _is_missing_file_error(exc):
                     raise
-                current = (
+                reference, data_version, derived_version = (
                     Topography.all_objects.filter(pk=self.pk)
-                    .values_list("squeezed_datafile_id", flat=True)
+                    .values_list("squeezed_datafile_id", "data_version", "derived_version")
                     .first()
-                )
+                ) or (None, None, None)
+                current = derived_version == data_version
                 _log.info(
                     "Squeezed datafile %s of topography %s disappeared while "
                     "reading (%s); current squeezed datafile is %s.",
-                    manifest.pk,
+                    manifest_id,
                     self.id,
                     exc,
-                    current,
+                    reference,
                 )
-                if current == manifest.pk and not isinstance(
+                if reference == manifest_id and not isinstance(
                     exc, Manifest.DoesNotExist
                 ):
                     # Nothing replaced the file: it was lost, not superseded.
@@ -1684,9 +1772,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                         manifest,
                         manifest.file.name if manifest.file else manifest.filename,
                     )
-                if followed or current is None or current == manifest.pk:
+                if followed or not current or reference == manifest_id:
                     return None, None
-                manifest = Manifest.objects.filter(pk=current).first()
+                manifest_id = reference
                 followed = True
         return None, None
 
@@ -1701,7 +1789,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             "datafile": {
                 "original": self.datafile.filename,
                 "squeezed-netcdf": (
-                    self.squeezed_datafile.filename if self.squeezed_datafile_id else None
+                    self.squeezed_datafile.filename
+                    if self.squeezed_datafile_is_current()
+                    else None
                 ),
             },
             "data_source": self.data_source,
@@ -1767,6 +1857,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         copy.thumbnail = None
         copy.deepzoom = None
         copy.squeezed_datafile = None
+        # Data of its own, which nothing has been computed for yet
+        copy.data_version = 1
+        copy.derived_version = 0
         copy.kind = None
 
         # Copy tags
@@ -1816,6 +1909,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         -------
         None
         """
+        # Only if the deployment runs the step
+        if self._configured_step("thumbnail", builtin=False) is None:
+            return None, None
         if st_topo is None:
             st_topo = self.read()
         return self._write_derived("thumbnail", st_topo)
@@ -1827,6 +1923,10 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         -------
         None
         """
+        # Of the deployment's step of that name, if it runs one: without one,
+        # the data file is not even read
+        if self._configured_step("deepzoom", builtin=False) is None:
+            return None, None
         if st_topo is None:
             st_topo = self.read()
         return self._write_derived("deepzoom", st_topo)
@@ -1848,26 +1948,29 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         """Run the processing step `name` alone, as an inspection runs it, into a
         folder of its own. Returns the writer and the step's entry of
         `InspectionResult.derived` for `_attach_written`, or `(None, None)` if
-        the step does not apply to this kind of measurement; a failure leaves
-        nothing behind."""
+        the step does not apply to this kind of measurement or the deployment
+        has no step of that name; a failure leaves nothing behind."""
         adapter = self._adapter_of(st_topo)
-        if not resolve_step(name).applies_to(adapter):
+        step = self._configured_step(name, builtin=False)
+        if step is None or not step.applies_to(adapter):
             return None, None
-        writer = StorageWriter(default_storage, self.processing_folder(uuid4().hex))
+        writer = FolderWriter(
+            DjangoStorage(default_storage), self.processing_folder(uuid4().hex)
+        )
         try:
-            entry = write_derived(
-                name,
+            entry = run_step(
+                step,
                 st_topo,
+                adapter,
                 self.inspection_parameters(filename=self.datafile.filename),
                 writer,
-                adapter=adapter,
             )
         except BaseException:
             writer.delete()
             raise
         return writer, entry
 
-    def _attach_written(self, name, writer, entry):
+    def _attach_written(self, name, writer, entry, data_version=None):
         """Swap in the files the step `name` wrote (`_write_derived`), keeping the
         other steps' files, and save (a measurement without a row yet excepted).
         The files they replace are deleted once that commits. Should the save
@@ -1880,8 +1983,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         and its files are deleted. A measurement that was deleted meanwhile, or
         dispatched again while a run was rerunning the step, keeps what it has
         and the files written are deleted.
+
+        `data_version` is the version of the data the files were computed for,
+        if known (see `_derived_version_after`).
         """
-        derived_ids = [f"{field}_id" for field in self._DERIVED_FIELDS]
+        derived_ids = list(self._DERIVED_COLUMNS)
         previous = {attname: getattr(self, attname) for attname in derived_ids}
         row = None
         superseded = False
@@ -1891,11 +1997,14 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                     row = self._lock_row(*derived_ids)
                     superseded = row is None or not self.is_current_task_run(row)
                 if not superseded:
-                    result = InspectionResult(derived={name: entry})
+                    result = InspectionResult(
+                        derived={name: entry}, data_version=data_version
+                    )
                     retired = self._attach_derived(result, row)
                     if self.pk is not None:
                         models.Model.save(
-                            self, update_fields=list(self._DERIVED_FIELDS)
+                            self,
+                            update_fields=[*self._DERIVED_FIELDS, "derived_version"],
                         )
                         self._record_steps(result)
         except BaseException:
@@ -1940,7 +2049,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         kept, and the step's old files deleted once that commits (see
         `_attach_written`).
         """
-        step = resolve_step(name)
+        step = self._configured_step(name)
+        if step is None:
+            return
         options = self.inspection_parameters().step_options.get(step.name)
         entry = {
             "version": processing.step_version(step, options),
@@ -1950,6 +2061,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         self._attach_written(name, None, entry)
 
     def _rerun_step(self, name, st_topo, none_on_error, error_class, description):
+        # Read here (by `_make_<name>`), the data is of this measurement's
+        # parameters as they are now: `read` takes the squeezed datafile only
+        # where it is current. Data handed in by the caller is of unknown
+        # provenance, and the files written from it are not taken to be current.
+        data_version = self._persisted_data_version() if st_topo is None else None
         try:
             writer, entry = getattr(self, f"_make_{name}")(st_topo=st_topo)
         except SoftTimeLimitExceeded:
@@ -1972,7 +2088,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             # Not for this kind of measurement
             return
         # A failure to save is no failure to generate: the previous file stays
-        self._attach_written(name, writer, entry)
+        self._attach_written(name, writer, entry, data_version=data_version)
 
     def make_thumbnail(self, none_on_error=True, st_topo=None):
         """Renew the thumbnail.
@@ -1993,7 +2109,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         )
 
     def make_deepzoom(self, none_on_error=True, st_topo=None):
-        """Renew deep zoom image files (of a map; a line scan has none).
+        """Renew the files of the deployment's step `deepzoom` (of a map; a line
+        scan has none). Does nothing where no such step is configured: the JPEG
+        deep zoom images are a step of the deployment that shows them.
 
         Parameters
         ----------
@@ -2088,14 +2206,70 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             ),
         )
 
+    def measurement_ref(self, id=None, ref=None):
+        """A reference to this measurement for a reader without database access.
+
+        A workflow runner outside of Django reads measurements from locations it
+        is handed. With this reference it reads the raw data file the way
+        `read` does without the squeezed datafile: with the parameters the user
+        set (size, unit, height scale, detrending, undefined-data fill,
+        periodicity, instrument). It never waits for processing::
+
+            ref = topography.measurement_ref(ref=location)
+            data = ref.model_dump(mode="json")
+            ...
+            # In the runner, with `topobank_file_processing`
+            topography = MeasurementRef.model_validate(data).read(file)
+
+        The parameters are those the measurement has now; a runner reads the
+        same heights as topobank for as long as they are not edited.
+
+        Parameters
+        ----------
+        id : str, optional
+            The label the runner identifies the measurement by; it treats it as
+            opaque. (Default: the id of this measurement)
+        ref : str, optional
+            The location of the data file, as the runner opens it (a storage URI,
+            say). (Default: the URL of the data file, `Manifest.url`)
+
+        Returns
+        -------
+        topobank_file_processing.schemas.MeasurementRef
+            `id`, `ref`, `name` (of the measurement), `datafile_format` (None
+            to detect the format), `with_instrument_info` and `parameters` (the
+            `InspectionParameters`). Validated when built, and again by a runner
+            that validates what it is handed.
+
+        Raises
+        ------
+        ValueError
+            The measurement has no data file yet.
+        """
+        # An upload that has arrived but was not confirmed yet is confirmed,
+        # as `read` does (which looks in storage only then)
+        if self.datafile is None or not self.datafile.confirm_upload():
+            raise ValueError(f"Measurement {self.pk} has no data file.")
+        return MeasurementRef(
+            id=str(self.pk if id is None else id),
+            ref=self.datafile.url if ref is None else ref,
+            name=self.name,
+            datafile_format=self.datafile_format,
+            # An unprocessed measurement is read with the file's instrument
+            # information (see `has_instrument_info`)
+            with_instrument_info=self.has_instrument_info,
+            parameters=self.inspection_parameters(filename=self.datafile.filename),
+        )
+
     def refresh_cache(self, timer=None):
         """
         Inspect datafile and renew cached properties, in particular database entries on
         resolution, size etc. and the squeezed NetCDF representation of the data.
 
-        The two halves of processing, run here in turn: `processing.inspect_datafile`
-        reads the file and writes the derived files under a fresh storage prefix,
-        and `apply_inspection` records what it found.
+        The two halves of processing, run here in turn:
+        `topobank_file_processing.handler.run` reads the file and writes the
+        derived files into a fresh storage folder, and `apply_inspection`
+        records what it found.
         """
         if timer is None:
             timer = Timer("refresh_cache")
@@ -2117,39 +2291,50 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         # Within a run, under the run's folder, so that what the run leaves
         # behind is found by its task id; in a folder of its own for each
         # attempt, as a redelivered message runs again under the same task id
-        if self._task_run is None:
+        task_id = None if self._task_run is None else self._task_run.task_id
+        if task_id is None:
             folder = self.processing_folder(uuid4().hex)
         else:
-            folder = f"{self.processing_folder(self._task_run.task_id)}/{uuid4().hex}"
-        writer = StorageWriter(default_storage, folder)
-        # Filled in as the inspection goes, so that a failed one leaves what it
-        # found up to then
-        result = InspectionResult()
+            folder = f"{self.processing_folder(task_id)}/{uuid4().hex}"
+        storage = DjangoStorage(default_storage)
+        # The run reads the file and writes the derived files, the folder's
+        # index and its report. What failed it is in the report, with what it
+        # found up to then, and its files are deleted. Hence the call is not in
+        # the `try` below, which deals with the report: `run` raises only if
+        # the report cannot be stored, after deleting its files itself, and
+        # then there is neither a file to delete nor a result to record. The
+        # error fails the task as it is.
+        report = run(
+            self.processing_request(folder, task_id=task_id),
+            storage,
+            timer=timer,
+            # The worker is out of time, which is no fault of the file
+            reraise=(SoftTimeLimitExceeded,),
+        )
+        result = report.result
+        if report.failed:
+            try:
+                # Records what the run found, without its files, and raises
+                # the error that failed it; a data file missing in storage is
+                # reported to the admins
+                with missing_file_guard(self.datafile):
+                    self._record_report(report, folder)
+            finally:
+                # The run deleted the files of its steps; its report is
+                # referenced by nothing
+                storage.delete(result.written_keys())
         try:
-            # A data file missing in storage is reported to the admins
-            with missing_file_guard(self.datafile):
-                inspect_datafile(
-                    self.datafile.file,
-                    self.inspection_parameters(filename=self.datafile.filename),
-                    writer,
-                    timer=timer,
-                    label=self.id,
-                    result=result,
-                    # The worker is out of time, which is no fault of the file
-                    reraise=(SoftTimeLimitExceeded,),
-                )
             # The result and the signal that announces the change are one
-            # transaction, as in `apply_backend_result`: a receiver that fails
-            # (the analyses of the measurement not invalidated) rolls the
-            # recording back, and with it the note that the change is yet to
-            # be announced (`data_changed`)
+            # transaction, as in `record_report`: a receiver that fails (the
+            # analyses of the measurement not invalidated) rolls the recording
+            # back, and with it the note that the change is yet to be
+            # announced (`data_changed`)
             derived = {
-                f"{name}_id": getattr(self, f"{name}_id")
-                for name in self._DERIVED_FIELDS
+                attname: getattr(self, attname) for attname in self._DERIVED_COLUMNS
             }
             try:
                 with transaction.atomic():
-                    saved = self.apply_inspection(result, prefix=writer.prefix)
+                    saved = self._record_report(report, folder)
                     if saved and self._inspection_changed_data:
                         self._announcement_owed = True
                         _log.debug(
@@ -2162,32 +2347,108 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 for attname, pk in derived.items():
                     setattr(self, attname, pk)
                 raise
+            if saved and not result.derived:
+                # No step ran (the metadata is incomplete), so there is no
+                # folder to hold the run's report
+                storage.delete(result.written_keys())
         except Exception:
-            # Whether the inspection, recording it or announcing it failed, the
-            # files it wrote are referenced by nothing and must go. What it
-            # found is still recorded, without them.
-            writer.delete()
-            self._record_failed_inspection_safely(
-                InspectionResult(fields=result.fields), writer.prefix
-            )
+            # Whether recording or announcing failed, the files the run wrote
+            # are referenced by nothing and must go. What it found is still
+            # recorded, without them.
+            storage.delete(result.written_keys())
+            self._record_partial(result, folder)
             raise
         finally:
             self._announcement_owed = False
 
-    def _record_failed_inspection_safely(self, result, prefix):
-        """`record_failed_inspection`, without masking the inspection's error.
+    def processing_request(self, folder, task_id=None):
+        """The request to process this measurement's data file, writing into
+        the storage folder `folder` (see `processing_folder`): what
+        `topobank_file_processing.handler.run` is given, here or elsewhere."""
+        return ProcessingRequest(
+            task_id=None if task_id is None else str(task_id),
+            measurement=self.pk,
+            source=self.datafile.file.name,
+            target=folder,
+            parameters=self.inspection_parameters(filename=self.datafile.filename),
+            data_version=self._persisted_data_version(),
+        )
 
-        The error is the task's result, so nothing here may replace it: a failure
-        of this itself (e.g. a database transaction the error has already broken)
-        is only logged.
+    # The columns the data is computed from: those whose change is a new
+    # version of the data (see `save`)
+    _DATA_FIELDS = (*sorted(_significant_fields), "instrument_parameters")
+
+    def _persisted_data_version(self):
+        """The version of the data this instance's parameters are of: that of
+        the row, if the row has the parameters this instance has; else None
+        (unknown), e.g. for an instance edited but not saved, or loaded before
+        another one saved an edit. Read in one query, so that the version and
+        the parameters it is compared with belong together. A measurement
+        without a row yet is of its first version."""
+        if self.pk is None:
+            return self.data_version
+        row = (
+            type(self)
+            .all_objects.filter(pk=self.pk)
+            .values("data_version", *self._DATA_FIELDS)
+            .first()
+        )
+        if row is None or not all(
+            _same_value(self._meta.get_field(name), row[name], getattr(self, name))
+            for name in self._DATA_FIELDS
+        ):
+            return None
+        return row["data_version"]
+
+    def _record_report(self, report, prefix, retired=None, checked=False):
+        """Record the run `report` describes, whose files are in the run folder
+        `prefix`: the one recording path of every run, in this process
+        (`refresh_cache`) or elsewhere (`record_report`).
+
+        A run that failed has what it found recorded, without files (see
+        `_record_partial`), and its error raised: the error itself, for a run
+        in this process (`RunReport.exception`), else a `TaskBackendError`
+        with the run's message and traceback. A run that succeeded is recorded
+        in a savepoint (`apply_inspection`), its replaced files added to
+        `retired` if given; returns whether it was. The values of a `checked`
+        report, from another process, are checked first (a ValueError).
         """
+        result = report.result
+        if report.failed:
+            self._record_partial(result, prefix, checked=checked)
+            if report.exception is not None:
+                raise report.exception
+            raise TaskBackendError(
+                report.error.get("message") or "The processing failed.",
+                report.error.get("traceback"),
+            )
+        if result is None:
+            raise ValueError("A run that did not fail hands back its result.")
+        if checked:
+            _validate_inspected_values(result)
+        with transaction.atomic():
+            return self.apply_inspection(result, prefix=prefix, retired=retired)
+
+    def _record_partial(self, result, prefix, checked=False):
+        """Record the fields a run that failed found (`record_failed_inspection`),
+        in a savepoint, without masking the run's error: a failure of this
+        itself (a value refused, a transaction the error has broken) is only
+        logged. Values of a `checked` result, from another process, are
+        checked first."""
+        if result is None:
+            return
+        found = InspectionResult(fields=result.fields, version=result.version)
         try:
-            self.record_failed_inspection(result, prefix=prefix)
-        except Exception:
-            _log.exception(
-                "refresh_cache: recording the failed inspection of topography %s "
-                "failed as well",
+            if checked:
+                _validate_inspected_values(found)
+            with transaction.atomic():
+                self.record_failed_inspection(found, prefix=prefix)
+        except Exception as exc:
+            # The run's error is what matters, not this one
+            _log.warning(
+                "Not recording what the failed run of topography %s found: %s",
                 self.id,
+                exc,
             )
 
     def _own_run_folder(self, prefix):
@@ -2252,6 +2513,10 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         # before the field existed gets it without its data having changed, and
         # a new measurement is announced anyway (`data_changed`).
         altered = False
+        # Whether it found other values of what the data is computed from: a
+        # new version of the data, unless the result brings files computed
+        # from them
+        data_altered = False
         for name, value in result.fields.items():
             field = self._meta.get_field(name)
             loaded = _snapshot(getattr(self, field.attname))
@@ -2261,13 +2526,19 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 changed.append(name)
             if loaded is not None and not _same_value(field, found, loaded):
                 altered = True
+            if name in self._DATA_FIELDS and not _same_value(field, found, loaded):
+                data_altered = True
 
-        previous = {
-            f"{name}_id": getattr(self, f"{name}_id") for name in self._DERIVED_FIELDS
-        }
+        previous = {attname: getattr(self, attname) for attname in self._DERIVED_COLUMNS}
         try:
             return self._record_inspection(
-                result, prefix, changed, retired, altered=altered, failed=failed
+                result,
+                prefix,
+                changed,
+                retired,
+                altered=altered,
+                failed=failed,
+                data_altered=data_altered,
             )
         except BaseException:
             # Back to the derived files the database still has: the ones this
@@ -2303,7 +2574,14 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         return version != entry["version"], "files" in entry, not succeeded
 
     def _record_inspection(
-        self, result, prefix, changed, retired_to=None, altered=False, failed=False
+        self,
+        result,
+        prefix,
+        changed,
+        retired_to=None,
+        altered=False,
+        failed=False,
+        data_altered=False,
     ):
         """Record `result` under the row lock (see `apply_inspection`).
 
@@ -2332,14 +2610,12 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         # A save sets the `auto_now` fields, as it always has
         fields = (
             changed
-            + (list(self._DERIVED_FIELDS) if result.derived else [])
+            + ([*self._DERIVED_FIELDS, "derived_version"] if result.derived else [])
             + [f.name for f in self._meta.concrete_fields if getattr(f, "auto_now", False)]
         )
         self._inspection_changed_data = False
         with transaction.atomic():
-            row = self._lock_row(
-                "data_changed", *(f"{name}_id" for name in self._DERIVED_FIELDS)
-            )
+            row = self._lock_row("data_changed", "data_version", *self._DERIVED_COLUMNS)
             if row is None:
                 _log.warning(
                     "refresh_cache: topography %s was deleted while it was being "
@@ -2358,6 +2634,12 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 self._discard(result.written_keys(), prefix, row)
                 return False
             retired = self._attach_derived(result, row)
+            if data_altered and (failed or not result.derived):
+                # Values found that the derived files kept were not computed
+                # from (a failed run, or one that found the metadata
+                # incomplete): the data is of a new version, which they are not
+                self.data_version = row["data_version"] + 1
+                fields.append("data_version")
             missing = missing_derived_files(result)
             if missing:
                 # A measurement with complete metadata is expected to have these;
@@ -2392,7 +2674,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             self._record_steps(result)
             self._inspection_changed_data = announce
             if retired_to is not None:
-                # The caller deletes them (see `apply_backend_result`)
+                # The caller deletes them (see `record_report`)
                 retired_to.extend(retired)
             else:
                 transaction.on_commit(lambda: _delete_all(retired))
@@ -2432,69 +2714,102 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             )
         transaction.on_commit(lambda: delete_keys(default_storage, sorted(keys)))
 
-    def apply_backend_result(
-        self, task_id, result=None, error=None, traceback=None, clean_up=None
-    ):
-        """End the run `task_id` that the processing backend carried out.
+    def record_report(self, report, clean_up=None):
+        """End the run that `report` (a `RunReport`, or its dict) describes,
+        carried out by the processing backend: the run `report.task_id` of
+        this measurement, its files in a folder of their own for each attempt
+        within `processing_folder(task_id)`.
 
-        `result` is the `InspectionResult` the backend found, with its files in
-        `processing_folder(task_id)` (in a folder of their own for each
-        attempt). `error` is the message of an inspection that failed, and
-        `traceback` the backend's account of it; what its `result` (if any)
-        found is recorded all the same, without its files. A result for a run
-        that is no longer in progress (superseded by a newer dispatch, failed as
-        lost, or ended already) is discarded, and so are the files of a result
-        that cannot be recorded.
+        The report is checked first (that its dict can be decoded,
+        `validate_report`, its folder within the run's, its values): a report
+        that is none fails the run, and the ValueError is raised. A run that failed is recorded as failed, with
+        what it found but without its files. A report for a run that is no
+        longer in progress (superseded by a newer dispatch, failed as lost, or
+        ended already) is discarded, and so are the files of one that cannot be
+        recorded.
 
-        Recording does not touch storage: the result's files are confined to the
-        run's folder, and one that was never stored is found when it is read.
-        Cleaning up afterwards -- deleting the derived files the result replaces,
-        and whatever else the run stored -- may take a while: it is described by
-        a JSON-safe dict handed, once the transaction commits, to `clean_up`,
-        which runs `Topography.clean_up_run` with it. By default that is queued as
-        a Celery task (`tasks.clean_up_processing_run`).
+        Recording does not touch storage: the files are confined to the run's
+        folder, and one that was never stored is found when it is read.
+        Cleaning up afterwards -- deleting the derived files the report
+        replaces, and whatever else the run stored -- may take a while: it is
+        described by a JSON-safe dict handed, once the transaction commits, to
+        `clean_up`, which runs `Topography.clean_up_run` with it. By default
+        that is queued as a Celery task (`tasks.clean_up_processing_run`).
 
         The end of the run, its result and the signal that announces the change
         (`post_refresh_cache`) are one transaction: a receiver that fails (the
         analyses of the measurement not invalidated) fails the recording, which
         is rolled back, the run stays in progress, and the caller can deliver
-        the result again. Returns whether the end of the run was recorded here.
-        See `TOPOBANK_PROCESSING_BACKEND`.
+        the report again. Returns whether the end of the run was recorded here.
+        See `TOPOBANK_PROCESSING_BACKEND` and `topobank.manager.backends`.
         """
+        report, unreadable = _decode_report(report)
+        task_id = _run_id(report.task_id)
+        if report.measurement != self.pk:
+            raise ValueError(
+                f"The report of measurement {report.measurement!r} is not one of "
+                f"topography {self.id}."
+            )
+
+        def check():
+            if unreadable is not None:
+                raise ValueError(f"The report cannot be read: {unreadable}")
+            validate_report(report)
+            if not _confined_key(report.target, self.processing_folder(task_id)):
+                raise ValueError(
+                    f"The report names the folder '{report.target}', which is not "
+                    f"one of run {task_id}."
+                )
+
+        return self._end_backend_run(task_id, report, clean_up, check=check)
+
+    def apply_backend_result(
+        self, task_id, result=None, error=None, traceback=None, clean_up=None
+    ):
+        """End the run `task_id` with the `result` the backend found, or the
+        `error` (and `traceback`) that failed it.
+
+        Deprecated: a backend hands its report to `record_report`.
+        """
+        warnings.warn(
+            "Topography.apply_backend_result is deprecated; hand the run's report "
+            "to Topography.record_report.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         task_id = _run_id(task_id)
+        report = RunReport(
+            target=self.processing_folder(task_id),
+            result=result,
+            error=None
+            if error is None
+            else {
+                "exception_class_path": "",
+                "message": str(error),
+                "traceback": traceback or "",
+            },
+            task_id=task_id,
+            measurement=self.pk,
+        )
+        return self._end_backend_run(task_id, report, clean_up)
+
+    def _end_backend_run(self, task_id, report, clean_up=None, check=None):
+        """End the run `task_id` with `report` (see `record_report`), after
+        `check`, which raises a ValueError for a report that is none."""
         prefix = self.processing_folder(task_id)
         # Whether `apply_inspection` recorded the result
         settled = []
 
         def work():
-            # The result comes from another process: its values are checked
-            # here, as `apply_inspection` checks its fields and files. Each
-            # recording runs in a savepoint, so that a statement the database
-            # refuses leaves the transaction usable for recording the failure.
-            if error is not None:
-                if result is not None:
-                    found = InspectionResult(fields=result.fields, version=result.version)
-                    try:
-                        _validate_inspected_values(found)
-                        with transaction.atomic():
-                            self.record_failed_inspection(found, prefix=prefix)
-                    except Exception as exc:
-                        # The backend's error is the run's, not this one
-                        _log.warning(
-                            "Not recording the partial result of failed run %s of "
-                            "topography %s: %s",
-                            task_id,
-                            self.id,
-                            exc,
-                        )
-                raise TaskBackendError(error, traceback)
-            if result is None:
-                raise ValueError("A run that did not fail hands back its result.")
-            _validate_inspected_values(result)
-            with transaction.atomic():
-                settled.append(
-                    self.apply_inspection(result, prefix=prefix, retired=retired)
-                )
+            if check is not None:
+                check()
+            # The report comes from another process: its values are checked
+            # (`checked`). Each recording runs in a savepoint, so that a
+            # statement the database refuses leaves the transaction usable for
+            # recording the failure.
+            settled.append(
+                self._record_report(report, prefix, retired=retired, checked=True)
+            )
 
         # The files the result replaces, deleted once the end of the run is
         # recorded (see `clean_up_run`)
@@ -2537,7 +2852,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
 
     @staticmethod
     def clean_up_run(work_left):
-        """Clean up after a run that `apply_backend_result` ended.
+        """Clean up after a run that `record_report` ended.
 
         Deletes the derived manifests and folders the run's result replaced, and
         whatever the run stored that its measurement does not reference (see
@@ -2641,11 +2956,15 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         old_id = ids["derived"]
         files = result.written_files()
         held = self._held_keys(old_id, files) if old_id is not None else set()
+        derived_version = (
+            self.derived_version if row is None else row["derived_version"]
+        )
         if held and held == {item["key"] for item in files}:
             # This result was applied before (a redelivery): keep its files,
             # whose objects a replacement would delete
             for field, pk in ids.items():
                 setattr(self, f"{field}_id", pk)
+            self.derived_version = derived_version
             return []
         if held:
             # Part of it was applied before: recorded as new, it would adopt
@@ -2684,12 +3003,16 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 for pk, filename in Manifest.objects.filter(folder_id=old_id)
                 .exclude(filename__in=[item["filename"] for item in files])
                 .values_list("pk", "filename")
-                if not any(step.owns(filename) for step in rerun)
+                # The index and the report of the run that wrote the old folder
+                # describe a folder that is no more
+                if filename not in RUN_FILENAMES
+                and not any(step.owns(filename) for step in rerun)
             ]
             Manifest.objects.filter(pk__in=keep).update(folder=new)
 
         self.derived = new
         self._point_deprecated_fields(new)
+        self.derived_version = self._derived_version_after(result, derived_version)
 
         retired = []
         if old_id is not None:
@@ -2741,12 +3064,17 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         )
         self.deepzoom_id = folder.pk if DEEPZOOM_FILENAME in manifests else None
 
-    def _configured_step(self, name):
-        """The configured (or built-in) processing step called `name`, or None."""
+    def _configured_step(self, name, builtin=True):
+        """The configured processing step called `name`, or None.
+
+        With `builtin`, a built-in step of that name stands in for one the
+        deployment does not run: its files may still be in the folder, and it
+        tells which they are. Writing files takes a step the deployment runs.
+        """
         for step in resolve_steps(self.inspection_parameters().steps):
             if step.name == name:
                 return step
-        return BUILTIN_STEPS.get(name)
+        return BUILTIN_STEPS.get(name) if builtin else None
 
     def _held_keys(self, folder_id, files):
         """The storage keys of the written `files` that the derived folder
@@ -2776,6 +3104,35 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                     error=(entry.get("error") or "")[:4000],
                 ),
             )
+
+    def _derived_version_after(self, result, version):
+        """The version of the data the derived files are of once the files of
+        `result` are swapped in, where they were of `version` before.
+
+        A result's files are of the version the run reports
+        (`InspectionResult.data_version`; 0 where unknown). One that replaces
+        all derived files (`complete`) leaves them of that version. A rerun of
+        single steps leaves the other steps' files as they are: the folder is of
+        the older of the two. A rerun that wrote nothing changes nothing.
+        """
+        written = result.data_version or 0
+        if result.complete:
+            return written
+        if not any("files" in entry for entry in result.derived.values()):
+            return version
+        return min(version, written)
+
+    def derived_files_are_current(self):
+        """Whether the derived files were computed for the data as it is now
+        (`derived_version`)."""
+        return self.derived_version == self.data_version
+
+    def squeezed_datafile_is_current(self):
+        """Whether this measurement has a squeezed datafile that holds the heights
+        `read` would compute from the raw file now: there is one, and the
+        derived files are current. Nothing waits for processing: where it has
+        none, `read` reads the raw file."""
+        return self.derived_files_are_current() and self.squeezed_datafile_id is not None
 
     @property
     def adapter(self):

@@ -145,6 +145,13 @@ CC_LICENSE_INFOS = {
 TOPOBANK_MANAGER_QUEUE = "manager"
 TOPOBANK_ANALYSIS_QUEUE = "analysis"
 TOPOBANK_THUMBNAIL_FORMAT = "jpeg"
+# What the tests exercise: the shipped steps, and one as a deployment adds it
+TOPOBANK_PROCESSING_STEPS = [
+    "squeezed",
+    "thumbnail",
+    "pyramid",
+    "topobank.testing.steps.DeepZoomStep",
+]
 TOPOBANK_DELETE_DELAY = timedelta(days=7)
 TOPOBANK_TEMPORARY_DELAY = timedelta(days=3)
 TOPOBANK_ANALYSIS_DELETE_DELAY = timedelta(days=183)

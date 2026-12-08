@@ -134,9 +134,10 @@ def _write_container(zf, surfaces, extra_metadata, progress_recorder) -> int:
             zf.writestr(name_in_container, topography.datafile.read())
 
             #
-            # Also add squeezed netcdf file, if possible
+            # Also add squeezed netcdf file, if it holds the heights the
+            # metadata describes
             #
-            if topography.squeezed_datafile:
+            if topography.squeezed_datafile_is_current():
                 squeezed_name_in_container = (
                     f"{surface_prefix}{topography_prefix}{slugified_name}-squeezed.nc"
                 )

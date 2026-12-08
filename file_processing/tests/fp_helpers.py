@@ -33,6 +33,28 @@ class LocalWriter:
             self.keys.remove(key)
 
 
+class DeepZoomStep:
+    """A step as a deployment provides one: JPEG deep zoom images of a map."""
+
+    name = "deepzoom"
+    version = "2"
+    required = True
+
+    def applies_to(self, adapter):
+        return adapter.has_deepzoom
+
+    def owns(self, filename):
+        return filename.split("/", 1)[0] in ("dzi.json", "dzi_files")
+
+    def write(self, data, adapter, params, options, save):
+        adapter.write_deepzoom(data, save)
+
+
+#: Every shipped step but the pyramid, which needs the `pyramid` extra, and a
+#: deployment's own
+STEPS = ("squeezed", "thumbnail", "fp_helpers.DeepZoomStep")
+
+
 def parameters(**values):
     defaults = dict(
         name="measurement",
@@ -47,6 +69,7 @@ def parameters(**values):
         detrend_mode="center",
         instrument_name="",
         instrument_parameters={},
+        steps=STEPS,
     )
     defaults.update(values)
     return schemas.InspectionParameters(**defaults)

@@ -3,14 +3,16 @@
 Inspecting a data file has two parts. Reading its metadata (channels, sizes,
 units, instrument, bandwidth, ...) is the same for every deployment and lives in
 `inspection`. Which derived files are generated from the data
-depends on what the deployment's frontend needs: contact.engineering shows
-thumbnails and deep zoom images, surface.design additionally computes mesh maps.
+depends on what the deployment's frontend needs: a thumbnail, a zoomable view of
+the heights, JPEG deep zoom images, mesh maps. Only the squeezed datafile is
+written for every deployment; this module ships a thumbnail and a height pyramid
+step besides, and a deployment adds its own.
 Each such file (or set of files) is written by a *step*, and the steps a
 deployment runs are listed in the setting ``TOPOBANK_PROCESSING_STEPS``.
 
 All files of a measurement's steps go into one folder, `Topography.derived`, under
-names that are fixed per step (`thumbnail.<format>`, `squeezed.nc`, `dzi.json`
-and `dzi_files/...`, ...). A step names the files it owns with `owns`, so that one
+names that are fixed per step (`squeezed.nc`, `thumbnail.<format>`,
+`pyramid.ozx`, ...). A step names the files it owns with `owns`, so that one
 step's files can be regenerated without the others'.
 
 A step is any object with these attributes (no base class is required, so a
@@ -32,6 +34,9 @@ package can provide a step without depending on topobank):
     (see `kinds`).
 ``owns(filename) -> bool``
     Whether `filename` in the derived folder is one of the step's files.
+``check() -> None`` (optional)
+    Raise if the step cannot run here (a package it needs is missing). Called
+    when the step is resolved, so that a run fails before it reads the file.
 ``write(data, adapter, params, options, save) -> None``
     Write the step's files for the data object `data`, handing each local file to
     `save(filename, path)`. `params` are the measurement's
@@ -49,7 +54,10 @@ Like the rest of this package, this module imports no Django.
 import hashlib
 import importlib
 import json
+import os
 import tempfile
+
+import SurfaceTopography
 
 from .files import (  # noqa: F401
     CANONICAL_DATAFILE_FORMAT,
@@ -57,18 +65,25 @@ from .files import (  # noqa: F401
     PYRAMID_FILENAME,
     SQUEEZED_FILENAME,
     THUMBNAIL_STEM,
+    thumbnail_filename,
 )
 
 
 class SqueezedStep:
     """The squeezed datafile: the measurement with all its filters applied, as
-    NetCDF, which `Topography.read` reads instead of the raw file.
+    NetCDF, which `Topography.read` reads instead of the raw file while the
+    derived files are current (`Topography.derived_version`: of the version of
+    the measurement's data it has now).
 
-    Every deployment runs it: analyses rely on it.
+    Every deployment runs it. Its version includes SurfaceTopography's, which
+    reads the file: after a reader fix, `reprocess_outdated` renews the files,
+    and `read` keeps serving the existing ones until then. A bump of the step's
+    own number may change the values written, never the layout (see the tests
+    of the layout).
     """
 
     name = "squeezed"
-    version = "1"
+    version = f"2-st{SurfaceTopography.__version__}"
     required = True
 
     def applies_to(self, adapter):
@@ -108,52 +123,62 @@ class ThumbnailStep:
         with tempfile.NamedTemporaryFile() as tmp:
             tmp.write(image.getvalue())
             tmp.flush()
-            save(f"{THUMBNAIL_STEM}.{params.thumbnail_format}", tmp.name)
+            save(thumbnail_filename(params.thumbnail_format), tmp.name)
 
 
-class DeepZoomStep:
-    """Deep zoom images of a map: the JPEG tiles (`dzi.json`, `dzi_files/...`)
-    and the height values as a zoomable pyramid in a single file
-    (`pyramid.ozx`). The NetCDF tiles written before version 2 (`dzi-nc.json`,
-    `dzi-nc_files/...`) are still owned, so that a rerun removes them."""
+class PyramidStep:
+    """The height pyramid of a map: its height values at every zoom level in a
+    single file (`pyramid.ozx`, a zipped OME-Zarr), which an interactive viewer
+    reads with HTTP range requests. Shows the map as the thumbnail does
+    (`rendering.visualization_topography`).
 
-    name = "deepzoom"
-    version = "2"
+    Needs the `pyramid` extra (zarr).
+    """
+
+    name = "pyramid"
+    version = "1"
     required = True
+
+    def check(self):
+        try:
+            import SurfaceTopography.IO.ZarrPyramid  # noqa: F401
+            import zarr  # noqa: F401
+        except ImportError as exc:
+            raise ImportError(
+                "The processing step 'pyramid' needs zarr: install "
+                "topobank-file-processing[pyramid]."
+            ) from exc
 
     def applies_to(self, adapter):
         return adapter.has_deepzoom
 
     def owns(self, filename):
-        return filename.split("/", 1)[0] in (
-            "dzi.json",
-            "dzi_files",
-            PYRAMID_FILENAME,
-            "dzi-nc.json",
-            "dzi-nc_files",
-        )
+        return filename == PYRAMID_FILENAME
 
     def write(self, data, adapter, params, options, save):
         from .rendering import visualization_topography
 
-        adapter.write_deepzoom(
-            visualization_topography(
-                data, params.detrend_mode, params.visualization_detrend_mode
-            ),
-            save,
+        data = visualization_topography(
+            data, params.detrend_mode, params.visualization_detrend_mode
         )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, PYRAMID_FILENAME)
+            data.to_zarr_pyramid(path)
+            save(PYRAMID_FILENAME, path)
 
 
 #: The built-in steps, by name
 BUILTIN_STEPS = {
-    step.name: step for step in (SqueezedStep(), ThumbnailStep(), DeepZoomStep())
+    step.name: step for step in (SqueezedStep(), ThumbnailStep(), PyramidStep())
 }
 
 #: The steps every deployment runs, whatever it configures
 MANDATORY_STEPS = (SqueezedStep.name,)
 
-#: The steps of a deployment that configures none (`TOPOBANK_PROCESSING_STEPS`)
-DEFAULT_STEPS = (SqueezedStep.name, ThumbnailStep.name, DeepZoomStep.name)
+#: The steps of a deployment that configures none (`TOPOBANK_PROCESSING_STEPS`).
+#: Which images a measurement needs is for its frontend to say: the thumbnail
+#: and the pyramid are shipped, and listed by the deployments that show them.
+DEFAULT_STEPS = (SqueezedStep.name,)
 
 
 def _import(path):
@@ -168,19 +193,24 @@ _resolved = {}
 
 def resolve_step(spec):
     """The step `spec` names: a built-in step's name, or the import path of a step
-    object (or of a class, which is instantiated once)."""
-    if spec in BUILTIN_STEPS:
-        return BUILTIN_STEPS[spec]
+    object (or of a class, which is instantiated once). Raises what the step's
+    `check` raises, if it cannot run here."""
     try:
         return _resolved[spec]
     except KeyError:
         pass
-    step = _import(spec)
-    if isinstance(step, type):
-        step = step()
-    for attribute in ("name", "version", "applies_to", "owns", "write"):
-        if not hasattr(step, attribute):
-            raise TypeError(f"Processing step '{spec}' has no `{attribute}`.")
+    if spec in BUILTIN_STEPS:
+        step = BUILTIN_STEPS[spec]
+    else:
+        step = _import(spec)
+        if isinstance(step, type):
+            step = step()
+        for attribute in ("name", "version", "applies_to", "owns", "write"):
+            if not hasattr(step, attribute):
+                raise TypeError(f"Processing step '{spec}' has no `{attribute}`.")
+    check = getattr(step, "check", None)
+    if check is not None:
+        check()
     _resolved[spec] = step
     return step
 
