@@ -136,8 +136,10 @@ def _write_container(zf, surfaces, extra_metadata, progress_recorder) -> int:
 
             #
             # Also add squeezed netcdf file, if it holds the heights the
-            # metadata describes
+            # metadata describes. Named only once it is bundled: reprocessing
+            # may have replaced the derived folder since `to_dict`.
             #
+            topo_dict["datafile"]["squeezed-netcdf"] = None
             squeezed = (
                 topography.derived_file(SQUEEZED_FILENAME)
                 if topography.squeezed_datafile_is_current()
