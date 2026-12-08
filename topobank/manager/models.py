@@ -211,7 +211,8 @@ def _validate_inspection_result(result, prefix):
     the contract has them, by validating it anew (`InspectionResult`): it may
     have been changed since it was built. What only the database knows is
     checked here: that its step versions fit their records, and that its files
-    lie under `prefix`.
+    lie under `prefix`. Returns the result as validated, which is what is
+    recorded.
     """
     result = InspectionResult.model_validate(result.model_dump(warnings=False))
     for name, entry in result.derived.items():
@@ -225,6 +226,7 @@ def _validate_inspection_result(result, prefix):
                 f"An inspection result references '{key}', which is not under "
                 f"'{prefix}/'."
             )
+    return result
 
 
 def _inspected_value(field, value):
@@ -2446,7 +2448,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         was recorded.
         """
         self._own_run_folder(prefix)
-        _validate_inspection_result(result, prefix)
+        result = _validate_inspection_result(result, prefix)
         return self._record(result, prefix, retired)
 
     def record_failed_inspection(self, result, *, prefix):
@@ -2459,7 +2461,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         Returns whether anything was recorded.
         """
         self._own_run_folder(prefix)
-        _validate_inspection_result(result, prefix)
+        result = _validate_inspection_result(result, prefix)
         self._discard(result.written_keys(), prefix)
         if self._task_run is None:
             return False

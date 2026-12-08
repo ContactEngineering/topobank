@@ -183,6 +183,23 @@ def test_a_step_cannot_claim_a_file_of_the_run():
 
 
 @pytest.mark.django_db
+def test_a_result_changed_after_it_was_built_is_refused_not_coerced():
+    """`"false"` would validate as False, but is a truthy string to whatever
+    records the result unchecked: the steps a whole run did not rerun would
+    lose their files and records."""
+    topo = Topography1DFactory()
+    steps = sorted(topo.processing_steps.values_list("name", "version"))
+    result = processing.InspectionResult(complete=False)
+    # Not built so: changed after
+    result.complete = "false"
+
+    with pytest.raises(ValueError, match="complete"):
+        topo.apply_inspection(result, prefix=topo.processing_folder("x"))
+
+    assert sorted(topo.processing_steps.values_list("name", "version")) == steps
+
+
+@pytest.mark.django_db
 def test_the_files_of_a_run_are_confined_to_its_folder():
     topo = Topography1DFactory()
     result = processing.InspectionResult(

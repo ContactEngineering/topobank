@@ -109,6 +109,43 @@ class _DictAliases:
         return cls.model_validate(data)
 
 
+#: The validation context of what is read rather than built in Python
+_READ = "topobank_file_processing.read"
+
+
+class _Versioned(pydantic.BaseModel):
+    """A contract class with a `version`: required in what is read
+    (`model_validate`, `model_validate_json`, `from_dict`), also in a result
+    read as part of a report, so that JSON of no version is refused; the
+    current one where the class is built in Python."""
+
+    @classmethod
+    def model_validate(cls, obj, *, context=None, **kwargs):
+        return super().model_validate(obj, context=_reading(context), **kwargs)
+
+    @classmethod
+    def model_validate_json(cls, json_data, *, context=None, **kwargs):
+        return super().model_validate_json(
+            json_data, context=_reading(context), **kwargs
+        )
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def _says_its_version(cls, data, info):
+        if (
+            info.context
+            and info.context.get(_READ)
+            and isinstance(data, dict)
+            and "version" not in data
+        ):
+            raise ValueError(f"A {cls.__name__} read has no version.")
+        return data
+
+
+def _reading(context):
+    return {**(context or {}), _READ: True}
+
+
 #
 # The shapes of what a run hands back
 #
@@ -344,7 +381,7 @@ class InspectionParameters(_DictAliases, pydantic.BaseModel):
         return self._digest(type(self).model_fields)
 
 
-class InspectionResult(_DictAliases, pydantic.BaseModel):
+class InspectionResult(_DictAliases, _Versioned):
     """What an inspection found, and the derived files it wrote.
 
     `fields` holds the measurement's fields the inspection determined, by name
@@ -389,7 +426,7 @@ class InspectionResult(_DictAliases, pydantic.BaseModel):
     version: Literal[RESULT_VERSION] = RESULT_VERSION
     fields: Dict[str, Any] = pydantic.Field(default_factory=dict)
     derived: Dict[StepName, _StepEntryDict] = pydantic.Field(default_factory=dict)
-    complete: bool = False
+    complete: pydantic.StrictBool = False
     run_files: List[_RunFileDict] = pydantic.Field(default_factory=list)
     parameters_digest: Optional[str] = None
     data_version: Optional[Annotated[pydantic.StrictInt, pydantic.Field(ge=0)]] = None
@@ -447,7 +484,7 @@ class InspectionResult(_DictAliases, pydantic.BaseModel):
 #
 
 
-class ProcessingRequest(_DictAliases, pydantic.BaseModel):
+class ProcessingRequest(_DictAliases, _Versioned):
     """What a run needs: which data file to read, with which parameters, and
     the folder its files go to.
 
@@ -518,7 +555,7 @@ class MeasurementRef(pydantic.BaseModel):
         )
 
 
-class RunReport(_DictAliases, pydantic.BaseModel):
+class RunReport(_DictAliases, _Versioned):
     """What a run hands back, and stores as `RESULT_FILENAME` in its folder.
 
     `result` holds what the inspection found and the files the run wrote, all
@@ -577,7 +614,7 @@ class RunReport(_DictAliases, pydantic.BaseModel):
         return self.model_dump() == other.model_dump()
 
 
-class DerivedIndex(_DictAliases, pydantic.BaseModel):
+class DerivedIndex(_DictAliases, _Versioned):
     """The index of a derived folder, stored in it as `INDEX_FILENAME`.
 
     `files` lists the folder's files, each `{"filename", "key", "size",
@@ -625,13 +662,15 @@ def validate_report(report, request=None):
     ValueError, also for a report of the wrong structure (a list where a dict
     belongs, say).
     """
-    if request is not None and (
-        report.target != request.target
-        or report.task_id != request.task_id
-        or report.measurement != request.measurement
-    ):
-        raise ValueError("A run report does not answer the request it was read for.")
     try:
+        if request is not None and (
+            report.target != request.target
+            or report.task_id != request.task_id
+            or report.measurement != request.measurement
+        ):
+            raise ValueError(
+                "A run report does not answer the request it was read for."
+            )
         checked = RunReport.model_validate(report.model_dump(warnings=False))
     except (TypeError, AttributeError, KeyError) as exc:
         raise ValueError(

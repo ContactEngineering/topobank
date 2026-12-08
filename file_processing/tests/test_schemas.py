@@ -208,3 +208,52 @@ def test_what_was_written_before_the_data_version_is_read():
 
     assert schemas.ProcessingRequest.model_validate(request).data_version is None
     assert schemas.RunReport.model_validate(report).result.data_version is None
+
+
+@pytest.mark.parametrize("report", [None, 7, "result.json", ["a"]])
+def test_a_malformed_report_checked_against_a_request_raises_value_error(report):
+    request = schemas.ProcessingRequest.model_validate_json(_text("request.json"))
+
+    with pytest.raises(ValueError):
+        schemas.validate_report(report, request)
+
+
+def test_a_result_flag_as_text_is_refused():
+    data = json.loads(_text("report.json"))
+    data["result"]["complete"] = "false"
+
+    with pytest.raises(ValueError, match="complete"):
+        schemas.RunReport.model_validate(data)
+
+
+def _without_version(name, where):
+    data = json.loads(_text(name))
+    del where(data)["version"]
+    return data
+
+
+@pytest.mark.parametrize(
+    "model, name, where",
+    [
+        pytest.param(schemas.ProcessingRequest, "request.json", lambda d: d, id="request"),
+        pytest.param(schemas.RunReport, "report.json", lambda d: d, id="report"),
+        pytest.param(
+            schemas.RunReport, "report.json", lambda d: d["result"], id="result"
+        ),
+        pytest.param(schemas.DerivedIndex, "index.json", lambda d: d, id="index"),
+    ],
+)
+def test_what_is_read_must_say_its_version(model, name, where):
+    data = _without_version(name, where)
+
+    with pytest.raises(ValueError, match="version"):
+        model.model_validate(data)
+    with pytest.raises(ValueError, match="version"):
+        model.model_validate_json(json.dumps(data))
+
+
+def test_what_is_built_in_python_is_of_the_current_version():
+    assert schemas.InspectionResult().version == schemas.RESULT_VERSION
+    assert schemas.RunReport(target="t", task_id="x", measurement=1).version == (
+        schemas.REPORT_VERSION
+    )
