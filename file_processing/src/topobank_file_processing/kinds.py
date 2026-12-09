@@ -30,10 +30,7 @@ import abc
 import io
 import logging
 
-import matplotlib
 import numpy as np
-import PIL
-from matplotlib.figure import Figure
 
 from .files import CANONICAL_DATAFILE_FORMAT  # noqa: F401
 
@@ -287,6 +284,10 @@ class LineScanAdapter(SurfaceTopographyAdapter):
         # child side of a fork, which the ObjC runtime aborts with SIGABRT.
         # A bare `Figure` renders through Agg and keeps no global state, so
         # it also removes the need to close the figure (see issue 898).
+        # matplotlib only where a thumbnail is drawn: importing it is most of
+        # what loading this module would otherwise cost (SD-1230)
+        from matplotlib.figure import Figure
+
         fig = Figure(figsize=[width / dpi, height / dpi])
         ax = fig.subplots()
         x, y = data.positions_and_heights()
@@ -328,6 +329,9 @@ class TopographyMapAdapter(SurfaceTopographyAdapter):
             heights = np.zeros_like(heights)
         else:
             heights = (heights - mn) / span
+        import matplotlib
+        import PIL.Image
+
         # `matplotlib.colormaps` is the pyplot-free lookup; `None` selects the
         # default, as `pyplot.get_cmap` did.
         if cmap is None:

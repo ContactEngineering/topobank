@@ -104,3 +104,22 @@ def test_a_line_scan_thumbnail_is_a_plot():
         UniformLineScan(np.sin(np.arange(16.0)), 1), format="png"
     )
     assert image.getvalue().startswith(b"\x89PNG")
+
+
+def _loaded_after(code, modules=("matplotlib", "PIL")):
+    """Modules of `modules` loaded after running `code` in a fresh interpreter."""
+    import json
+    import subprocess
+    import sys
+
+    script = f"import json, sys\n{code}\nprint(json.dumps([m for m in {list(modules)!r} if m in sys.modules]))"
+    out = subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True).stdout
+    return json.loads(out.splitlines()[-1])
+
+
+def test_import_does_not_load_plotting():
+    # matplotlib and PIL only where a thumbnail is drawn. SurfaceTopography up
+    # to 1.29.0 loads matplotlib on import itself.
+    if _loaded_after("import SurfaceTopography"):
+        pytest.skip("SurfaceTopography loads matplotlib on import")
+    assert _loaded_after("import topobank_file_processing.kinds") == []
