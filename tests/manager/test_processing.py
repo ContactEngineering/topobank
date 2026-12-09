@@ -369,8 +369,8 @@ def test_a_result_that_went_through_json_applies_like_one_that_did_not(
     inline.refresh_cache()
     task_id = _start(remote)
     result, _ = _inspect(Topography.objects.get(pk=remote.pk), run=task_id)
-    restored = processing.InspectionResult.from_dict(
-        json.loads(json.dumps(result.to_dict()))
+    restored = processing.InspectionResult.model_validate(
+        json.loads(json.dumps(result.model_dump(mode="json")))
     )
 
     assert Topography.objects.get(pk=remote.pk).apply_backend_result(task_id, restored)

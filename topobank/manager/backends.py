@@ -66,13 +66,13 @@ def attempt_target(request, attempt):
     of its run: the same, writing into the folder `attempt` within the run's.
 
     A retried attempt cannot then touch the files of one that was recorded."""
-    import dataclasses
-
     from topobank_file_processing.schemas import ProcessingRequest
 
-    if isinstance(request, dict):
-        request = ProcessingRequest.from_dict(request)
-    return dataclasses.replace(request, target=f"{request.target}/{attempt}")
+    if not isinstance(request, dict):
+        request = request.model_dump()
+    return ProcessingRequest.model_validate(
+        {**request, "target": f"{request['target']}/{attempt}"}
+    )
 
 
 def _takes_request(function):
@@ -116,7 +116,7 @@ def configured_backend():
         return function
 
     def backend(topography, task_id):
-        function(build_request(topography, task_id).to_dict())
+        function(build_request(topography, task_id).model_dump(mode="json"))
 
     backend.submit = function
     return backend
@@ -190,7 +190,7 @@ def fail_run(topography, task_id, message, traceback="", clean_up=None):
         result=None,
         error={
             "exception_class_path": "",
-            "message": _text(message),
+            "message": _text(message) or "",
             "traceback": _text(traceback) or "",
         },
         task_id=task_id,
@@ -288,7 +288,7 @@ def read_result_file(name, topography_id, task_id):
             data = json.load(fobj)
         if not isinstance(data, dict):
             raise ValueError("it is no JSON object")
-        report = RunReport.from_dict(data)
+        report = RunReport.model_validate(data)
         if (
             report.task_id != task_id
             or report.measurement != topography_id
@@ -312,7 +312,9 @@ def read_result_file(name, topography_id, task_id):
             }
         return report
     except (ValueError, TypeError, AttributeError, KeyError) as exc:
-        raise ValueError(str(exc) or type(exc).__name__) from exc
+        from .models import error_reason
+
+        raise ValueError(error_reason(exc)) from exc
 
 
 def record_result_file(name, topography_id=None, task_id=None, clean_up=None):

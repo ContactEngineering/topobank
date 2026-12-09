@@ -1,0 +1,40 @@
+{
+  "data_version": null,
+  "measurement": 7,
+  "parameters": {
+    "data_source": null,
+    "detrend_mode": "center",
+    "filename": "example3.di",
+    "fill_undefined_data_mode": "do-not-fill",
+    "height_scale": null,
+    "instrument_name": "",
+    "instrument_parameters": {
+      "tip_radius": {
+        "unit": "nm",
+        "value": 2
+      }
+    },
+    "is_periodic": null,
+    "kind": null,
+    "name": "measurement",
+    "reject_incomplete_metadata": false,
+    "size_x": null,
+    "size_y": null,
+    "step_options": {
+      "thumbnail": {
+        "size": 100
+      }
+    },
+    "steps": [
+      "squeezed",
+      "thumbnail"
+    ],
+    "thumbnail_format": "jpeg",
+    "unit": null,
+    "visualization_detrend_mode": null
+  },
+  "source": "raw/example3.di",
+  "target": "derived/7/e3c1a3a2-55a7-4b0c-8f3e-0d8f6a3f6b11/1",
+  "task_id": "e3c1a3a2-55a7-4b0c-8f3e-0d8f6a3f6b11",
+  "version": 1
+}

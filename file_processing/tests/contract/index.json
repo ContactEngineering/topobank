@@ -1,0 +1,29 @@
+{
+  "files": [
+    {
+      "filename": "squeezed.nc",
+      "key": "derived/7/e3c1a3a2-55a7-4b0c-8f3e-0d8f6a3f6b11/1/squeezed.nc",
+      "size": 530120,
+      "step": "squeezed"
+    },
+    {
+      "filename": "thumbnail.jpeg",
+      "key": "derived/7/e3c1a3a2-55a7-4b0c-8f3e-0d8f6a3f6b11/1/thumbnail.jpeg",
+      "size": 7147,
+      "step": "thumbnail"
+    }
+  ],
+  "parameters_digest": "f988883b96fcd3a1973f6ade077c728353d6fc7f003a843423fc2de806141a02",
+  "steps": {
+    "squeezed": {
+      "required": false,
+      "version": "2-st1.28.0.dev13+g753a2612"
+    },
+    "thumbnail": {
+      "required": true,
+      "version": "1+867a172f0d17"
+    }
+  },
+  "version": 1,
+  "written_at": "2026-12-06T12:43:45.511696+00:00"
+}

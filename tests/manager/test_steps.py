@@ -265,8 +265,8 @@ def test_the_steps_travel_with_the_parameters():
         steps=("squeezed", MARKER),
         step_options={"marker": {"scales": [1]}},
     )
-    restored = processing.InspectionParameters.from_dict(
-        json.loads(json.dumps(params.to_dict()))
+    restored = processing.InspectionParameters.model_validate(
+        json.loads(json.dumps(params.model_dump(mode="json")))
     )
     assert restored == params
 

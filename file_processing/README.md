@@ -45,7 +45,7 @@ listed in the request by its import path.
 | Module | Holds |
 | --- | --- |
 | `handler` | `run(request, storage)` |
-| `schemas` | the contract, which survives JSON: `ProcessingRequest`, `InspectionParameters`, `InspectionResult`, `RunReport`, `DerivedIndex`; `validate_report` |
+| `schemas` | the contract, as pydantic models that survive JSON (`model_dump(mode="json")`, `model_validate`): `ProcessingRequest`, `InspectionParameters`, `InspectionResult`, `RunReport`, `DerivedIndex`, `MeasurementRef`; `validate_report` |
 | `storage`, `s3` | `Storage`; `LocalStorage`, `S3Storage`; `clean_filename` |
 | `files` | names of the derived files |
 | `readers` | opening a data file and reading it with the user's parameters |

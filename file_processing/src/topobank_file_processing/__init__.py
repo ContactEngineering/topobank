@@ -13,7 +13,7 @@ finds; `topobank.manager.processing`, `.kinds` and `.steps` re-export this
 package under the names it had there.
 
 - `handler`: `run(request, storage)`, the entry point of every runtime
-- `schemas`: the contract: `ProcessingRequest`, `InspectionParameters`,
+- `schemas`: the contract, as pydantic models: `ProcessingRequest`, `InspectionParameters`,
   `InspectionResult`, `RunReport`, `DerivedIndex`, and `MeasurementRef` for
   readers without database access
 - `storage`, `s3`: `Storage`, with `LocalStorage` and `S3Storage`

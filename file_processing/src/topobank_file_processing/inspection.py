@@ -12,7 +12,6 @@ in a writer into the run's folder, and reports. topobank's
 """
 
 import contextlib
-import dataclasses
 import logging
 import posixpath
 from typing import Any, Dict, List, Optional, Protocol
@@ -323,9 +322,8 @@ def _inspect(source, params, writer, timer, label, result, reraise=()):
             set_field("instrument_type", INSTRUMENT_TYPE_UNDEFINED)
 
     # The measurement as it stands after what the file said
-    current = dataclasses.replace(
-        params,
-        **{
+    current = params.model_copy(
+        update={
             name: fields[name]
             for name in ("kind", "data_source", "size_x", "size_y", "unit",
                          "height_scale", "is_periodic", "instrument_name",

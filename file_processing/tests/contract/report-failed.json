@@ -1,0 +1,61 @@
+{
+  "error": {
+    "exception_class_path": "builtins.RuntimeError",
+    "message": "broken",
+    "traceback": "Traceback (most recent call last):\n  ...\nRuntimeError: broken\n"
+  },
+  "measurement": 7,
+  "result": {
+    "complete": false,
+    "data_version": null,
+    "derived": {},
+    "fields": {
+      "channel_names": [
+        [
+          "ZSensor",
+          "nm"
+        ],
+        [
+          "AmplitudeError",
+          null
+        ],
+        [
+          "Phase",
+          null
+        ],
+        [
+          "Height",
+          "nm"
+        ]
+      ],
+      "data_source": 0,
+      "datafile_format": "di",
+      "height_scale": 0.29638271279074097,
+      "height_scale_editable": false,
+      "instrument_name": "Dimension Icon",
+      "instrument_type": "undefined",
+      "is_periodic": false,
+      "is_periodic_editable": true,
+      "kind": "topography-map",
+      "measurement_date": "2014-12-15T13:33:51",
+      "resolution_x": 256,
+      "resolution_y": 256,
+      "size_editable": false,
+      "size_x": 10000.0,
+      "size_y": 10000.0,
+      "unit": "nm",
+      "unit_editable": false
+    },
+    "parameters_digest": "915542b422c8b5e84b8b917e3ad467034003afb4ad2713c3f70d352c8898fc94",
+    "run_files": [
+      {
+        "filename": "result.json",
+        "key": "derived/7/e3c1a3a2-55a7-4b0c-8f3e-0d8f6a3f6b11/1x/result.json"
+      }
+    ],
+    "version": 2
+  },
+  "target": "derived/7/e3c1a3a2-55a7-4b0c-8f3e-0d8f6a3f6b11/1x",
+  "task_id": "e3c1a3a2-55a7-4b0c-8f3e-0d8f6a3f6b11",
+  "version": 1
+}
