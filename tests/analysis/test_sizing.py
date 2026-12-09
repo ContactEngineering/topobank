@@ -12,7 +12,7 @@ workflow was refused with a TB-scale prediction regardless of its actual size.
 import types
 
 import pytest
-from django.core.cache import cache
+from django.core.cache.backends.locmem import LocMemCache
 from topobank_file_processing import kinds
 
 from topobank.analysis import sizing
@@ -31,11 +31,10 @@ GIB = 1024**3
 
 
 @pytest.fixture(autouse=True)
-def _fresh_coefficients():
-    """Learned coefficients are cached process-wide; isolate each test."""
-    cache.delete(sizing.CACHE_KEY)
-    yield
-    cache.delete(sizing.CACHE_KEY)
+def _fresh_coefficients(monkeypatch):
+    """Learned coefficients are cached process-wide, under a key that depends on
+    the settings; give each test a cache of its own."""
+    monkeypatch.setattr(sizing, "cache", LocMemCache("test-sizing", {}))
 
 
 @pytest.fixture(autouse=True)
@@ -318,3 +317,40 @@ def test_a_kind_that_declares_no_equation_is_not_sized(monkeypatch):
 
     monkeypatch.setattr(sizing, "get_adapters", lambda: {"spectrum": Spectrum()})
     assert sizing._points_expression() is None
+
+
+class _Equation:
+    def __init__(self, fields, factor=1):
+        self.data_point_fields = fields
+        self.data_point_factor = factor
+
+
+def test_the_cache_key_follows_the_equations(monkeypatch):
+    """Coefficients learned under one equation are not read under another:
+    doubling the data points of a kind would double its predictions."""
+    monkeypatch.setattr(
+        sizing, "get_adapters", lambda: {"scan": _Equation(("resolution_x",))}
+    )
+    before = sizing.cache_key()
+    assert sizing.cache_key() == before
+    monkeypatch.setattr(
+        sizing, "get_adapters", lambda: {"scan": _Equation(("resolution_x",), 2)}
+    )
+    assert sizing.cache_key() != before
+
+
+def test_the_cache_key_follows_the_learning_settings(settings):
+    before = sizing.cache_key()
+    settings.TOPOBANK_ANALYSIS_MEMORY_BASELINE = sizing.DEFAULT_BASELINE + 1
+    assert sizing.cache_key() != before
+
+
+@pytest.mark.django_db
+def test_cached_coefficients_of_another_equation_are_not_used(monkeypatch):
+    sizing.cache.set(sizing.cache_key(), {WORKFLOW: 1e9}, sizing.CACHE_SECONDS)
+    monkeypatch.setattr(
+        sizing,
+        "get_adapters",
+        lambda: {MAP: _Equation(("resolution_x", "resolution_y"), 3)},
+    )
+    assert WORKFLOW not in sizing.observed_bytes_per_point()

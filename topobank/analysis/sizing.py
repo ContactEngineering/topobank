@@ -66,6 +66,7 @@ cases: a false rejection costs a user a result they could have had, while a
 false acceptance costs no more than what already happens today.
 """
 
+import hashlib
 import logging
 import math
 from collections import defaultdict
@@ -87,7 +88,9 @@ from .exceptions import AnalysisTooLargeError
 
 _log = logging.getLogger(__name__)
 
-CACHE_KEY = "analysis-sizing-bytes-per-point"
+#: The learned coefficients are cached under this prefix and a digest of what
+#: they depend on; see `cache_key`.
+CACHE_KEY_PREFIX = "analysis-sizing-bytes-per-point"
 
 #: Coefficients change only when an implementation changes, so this can be long.
 CACHE_SECONDS = 3600
@@ -125,6 +128,50 @@ DEFAULT_MIN_POINTS = 16 * 1024**2
 
 def _setting(name, default):
     return getattr(settings, name, default)
+
+
+def _learning_settings():
+    """The settings the coefficients are learned with, by name."""
+    return {
+        "window_days": _setting(
+            "TOPOBANK_ANALYSIS_MEMORY_WINDOW_DAYS", DEFAULT_WINDOW_DAYS
+        ),
+        "baseline": _setting("TOPOBANK_ANALYSIS_MEMORY_BASELINE", DEFAULT_BASELINE),
+        "min_points": _setting(
+            "TOPOBANK_ANALYSIS_MEMORY_MIN_POINTS", DEFAULT_MIN_POINTS
+        ),
+        "percentile": _setting(
+            "TOPOBANK_ANALYSIS_MEMORY_PERCENTILE", DEFAULT_PERCENTILE
+        ),
+        "min_samples": _setting(
+            "TOPOBANK_ANALYSIS_MEMORY_MIN_SAMPLES", DEFAULT_MIN_SAMPLES
+        ),
+    }
+
+
+def cache_key(learning_settings=None):
+    """
+    Cache key of the learned coefficients.
+
+    A coefficient is bytes per data point, so it is only valid with the
+    equations that counted the data points it was learned from, and with the
+    settings it was learned with. The key carries a digest of both: a
+    deployment that changes the equation of a kind, installs or removes one,
+    or changes a learning setting reads from a new key instead of predicting
+    for up to `CACHE_SECONDS` with coefficients learned under the old ones.
+    (Doubling the data points of nonuniform line scans, for instance, would
+    otherwise double their predicted variable memory.)
+    """
+    if learning_settings is None:
+        learning_settings = _learning_settings()
+    equations = sorted(
+        (kind, tuple(adapter.data_point_fields), adapter.data_point_factor)
+        for kind, adapter in get_adapters().items()
+        if adapter.data_point_fields
+    )
+    state = repr((equations, sorted(learning_settings.items())))
+    digest = hashlib.sha256(state.encode()).hexdigest()[:16]
+    return f"{CACHE_KEY_PREFIX}:{digest}"
 
 
 def _percentile(values, fraction):
@@ -199,16 +246,18 @@ def observed_bytes_per_point(use_cache=True):
     is when its memory was measured. It is set on both the success and the
     failure path, so completed runs always carry one.
     """
+    learning_settings = _learning_settings()
+    key = cache_key(learning_settings)
     if use_cache:
-        cached = cache.get(CACHE_KEY)
+        cached = cache.get(key)
         if cached is not None:
             return cached
 
     from .models import WorkflowResult
 
-    window_days = _setting("TOPOBANK_ANALYSIS_MEMORY_WINDOW_DAYS", DEFAULT_WINDOW_DAYS)
-    baseline = _setting("TOPOBANK_ANALYSIS_MEMORY_BASELINE", DEFAULT_BASELINE)
-    min_points = _setting("TOPOBANK_ANALYSIS_MEMORY_MIN_POINTS", DEFAULT_MIN_POINTS)
+    window_days = learning_settings["window_days"]
+    baseline = learning_settings["baseline"]
+    min_points = learning_settings["min_points"]
     points_expression = _points_expression("subject_topography__")
     rows = []
     if points_expression is not None:
@@ -234,14 +283,14 @@ def observed_bytes_per_point(use_cache=True):
         if points and task_memory > baseline:
             ratios[workflow_name].append((task_memory - baseline) / points)
 
-    percentile = _setting("TOPOBANK_ANALYSIS_MEMORY_PERCENTILE", DEFAULT_PERCENTILE)
-    min_samples = _setting("TOPOBANK_ANALYSIS_MEMORY_MIN_SAMPLES", DEFAULT_MIN_SAMPLES)
+    percentile = learning_settings["percentile"]
+    min_samples = learning_settings["min_samples"]
     coefficients = {
         name: _percentile(values, percentile)
         for name, values in ratios.items()
         if len(values) >= min_samples
     }
-    cache.set(CACHE_KEY, coefficients, CACHE_SECONDS)
+    cache.set(key, coefficients, CACHE_SECONDS)
     return coefficients
 
 
