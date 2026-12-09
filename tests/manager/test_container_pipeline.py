@@ -16,6 +16,7 @@ small and assert several related things per test.
 import pytest
 
 from topobank.manager.models import Topography
+from topobank.manager.steps import SQUEEZED_FILENAME
 from topobank.testing.factories import UserFactory
 from topobank.testing.utils import import_container_from_url_or_skip
 
@@ -56,13 +57,13 @@ def test_full_inspection_via_task_runner(imported_surface):
     topo.task_state = Topography.NOTRUN
     topo.data_source = None  # forces first-read metadata population
     topo.datafile_format = None
-    topo.squeezed_datafile = None
+    topo.derived = None
     topo.save(
         update_fields=[
             "task_state",
             "data_source",
             "datafile_format",
-            "squeezed_datafile",
+            "derived",
         ]
     )
 
@@ -88,8 +89,8 @@ def test_full_inspection_via_task_runner(imported_surface):
     assert topo.size_x is not None and topo.size_x > 0
     assert topo.bandwidth_lower is not None
     # ... and regenerated the squeezed NetCDF representation.
-    assert topo.squeezed_datafile is not None
-    assert topo.squeezed_datafile.exists()
+    assert topo.derived_file(SQUEEZED_FILENAME) is not None
+    assert topo.derived_file(SQUEEZED_FILENAME).exists()
 
     # Human-readable undefined-data status is derivable.
     status = topo.get_undefined_data_status()

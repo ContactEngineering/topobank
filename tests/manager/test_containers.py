@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import zipfile
+from unittest import mock
 
 import pytest
 from notifications.models import Notification
@@ -14,6 +15,7 @@ import topobank
 from topobank.manager.export_zip import export_container_zip
 from topobank.manager.import_zip import import_container_zip, load_container_metadata
 from topobank.manager.models import Surface, Topography
+from topobank.manager.steps import SQUEEZED_FILENAME
 from topobank.testing.factories import (
     PropertyFactory,
     SurfaceFactory,
@@ -221,6 +223,34 @@ def test_container_without_extra_metadata_omits_key():
             meta = json.load(zf.open("index.json"))
             assert "extra" not in meta
             assert load_container_metadata(zf).extra is None
+    finally:
+        os.remove(outfile.name)
+
+
+@pytest.mark.django_db
+def test_a_squeezed_file_gone_since_the_metadata_is_not_named():
+    """Reprocessing may replace the derived folder while the container is
+    written: the metadata names only a squeezed file the container holds."""
+    topo = Topography1DFactory()
+    assert topo.squeezed_datafile_is_current()
+    to_dict = Topography.to_dict
+
+    def to_dict_then_reprocessed(self):
+        result = to_dict(self)
+        self.derived_file(SQUEEZED_FILENAME).delete()
+        return result
+
+    outfile = tempfile.NamedTemporaryFile(mode="wb", delete=False)
+    with mock.patch.object(Topography, "to_dict", to_dict_then_reprocessed):
+        export_container_zip(outfile, [topo.surface])
+    outfile.close()
+
+    try:
+        with zipfile.ZipFile(outfile.name, mode="r") as zf:
+            meta = json.load(zf.open("index.json"))
+            (topo_meta,) = meta["surfaces"][0]["topographies"]
+            assert "squeezed-netcdf" not in topo_meta["datafile"]
+            assert not any(n.endswith("-squeezed.nc") for n in zf.namelist())
     finally:
         os.remove(outfile.name)
 

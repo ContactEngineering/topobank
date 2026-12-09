@@ -67,16 +67,18 @@ def _referrers(manifest) -> list[str]:
     from ..manager.models import Surface, Topography
 
     lines = []
-    for topography in Topography.all_objects.filter(
-        Q(datafile=manifest) | Q(squeezed_datafile=manifest) | Q(thumbnail=manifest)
-    ):
+    measurements = Q(datafile=manifest)
+    if manifest.folder_id is not None:
+        # A file derived from the measurement's data file
+        measurements |= Q(derived_id=manifest.folder_id)
+    for topography in Topography.all_objects.filter(measurements):
         lines.append(
             f"Measurement {topography.pk} ('{topography.name}') "
             f"of dataset {topography.surface_id}"
         )
     if manifest.folder_id is not None:
         for topography in Topography.all_objects.filter(
-            Q(attachments_id=manifest.folder_id) | Q(deepzoom_id=manifest.folder_id)
+            attachments_id=manifest.folder_id
         ):
             lines.append(
                 f"Folder of measurement {topography.pk} ('{topography.name}') "

@@ -28,13 +28,14 @@ from topobank.manager.models import (
     post_refresh_cache,
     processing_storage_prefix,
 )
-from topobank.manager.steps import SqueezedStep
+from topobank.manager.steps import DEEPZOOM_FILENAME, SQUEEZED_FILENAME, SqueezedStep
 from topobank.taskapp import custodian, utils
 from topobank.taskapp.custodian import find_lost
 from topobank.taskapp.models import TaskRun, TaskStateModel
 from topobank.taskapp.utils import claim_started, run_task, task_dispatch
 from topobank.testing.data import FIXTURE_DATA_DIR
 from topobank.testing.factories import Topography1DFactory, Topography2DFactory
+from topobank.testing.utils import deepzoom_id, squeezed_id, thumbnail_id
 
 
 class LocalWriter:
@@ -170,11 +171,11 @@ def test_the_derived_files_are_referenced_where_they_were_written(broker, writte
     names = [m.file.name for m in stored.derived.files.all()]
     assert sorted(names) == sorted(written)
     # The deprecated fields point into the derived folder
-    assert stored.thumbnail.folder == stored.derived
-    assert stored.squeezed_datafile.folder == stored.derived
-    assert stored.deepzoom == stored.derived
-    assert stored.thumbnail.filename == "thumbnail.jpeg"
-    assert stored.squeezed_datafile.filename == "squeezed.nc"
+    assert stored.thumbnail_file().folder == stored.derived
+    assert stored.derived_file(SQUEEZED_FILENAME).folder == stored.derived
+    assert stored.derived_file(DEEPZOOM_FILENAME) is not None
+    assert stored.thumbnail_file().filename == "thumbnail.jpeg"
+    assert stored.derived_file(SQUEEZED_FILENAME).filename == "squeezed.nc"
     assert stored.kind == "topography-map"
     assert sorted(stored.processing_steps.values_list("name", "version")) == [
         ("deepzoom", "2"),
@@ -183,8 +184,8 @@ def test_the_derived_files_are_referenced_where_they_were_written(broker, writte
         ("thumbnail", "1"),
     ]
     assert all(name.startswith(f"{prefix}/") for name in names)
-    assert stored.squeezed_datafile.size_bytes == stored.squeezed_datafile.file.size
-    assert stored.thumbnail.confirmed_at is not None
+    assert stored.derived_file(SQUEEZED_FILENAME).size_bytes == stored.derived_file(SQUEEZED_FILENAME).file.size
+    assert stored.thumbnail_file().confirmed_at is not None
 
 
 @pytest.fixture
@@ -385,13 +386,13 @@ def test_a_result_that_went_through_json_applies_like_one_that_did_not(
 
     def names(topo):
         return set(
-            topo.deepzoom.files.exclude(
+            topo.derived.files.exclude(
                 filename__in=processing.RUN_FILENAMES
             ).values_list("filename", flat=True)
         )
 
     assert names(b) == names(a) != set()
-    assert b.thumbnail.file.read() == a.thumbnail.file.read()
+    assert b.thumbnail_file().file.read() == a.thumbnail_file().file.read()
 
 
 @pytest.mark.django_db(transaction=True)
@@ -448,7 +449,7 @@ def test_a_backend_result_for_unchanged_data_announces_no_change(broker, backend
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.SUCCESS
-    assert stored.thumbnail.file.name in result.written_keys()
+    assert stored.thumbnail_file().file.name in result.written_keys()
     assert refreshed == []
 
 
@@ -520,9 +521,9 @@ def test_a_run_whose_analyses_cannot_be_invalidated_is_not_recorded(broker, back
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.STARTED
-    assert (stored.thumbnail_id, stored.squeezed_datafile_id) == (
-        topo.thumbnail_id,
-        topo.squeezed_datafile_id,
+    assert (thumbnail_id(stored), squeezed_id(stored)) == (
+        thumbnail_id(topo),
+        squeezed_id(topo),
     )
     assert cleaned_up == []
 
@@ -556,7 +557,7 @@ def test_a_run_recorded_outside_a_transaction_is_not_recorded_either_if_the_rece
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.STARTED
-    assert stored.thumbnail_id == topo.thumbnail_id
+    assert thumbnail_id(stored) == thumbnail_id(topo)
     assert cleaned_up == []
     assert all(default_storage.exists(key) for key in result.written_keys())
 
@@ -588,13 +589,13 @@ def test_a_statement_the_database_refuses_while_recording_fails_the_run(
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.FAILURE
     assert "duplicate key" in stored.task_error
-    assert stored.thumbnail_id == topo.thumbnail_id
+    assert thumbnail_id(stored) == thumbnail_id(topo)
 
 
 @pytest.mark.django_db(transaction=True)
 def test_a_failed_backend_run_ends_as_a_failure(broker, backend):
     topo = Topography1DFactory()
-    old_ids = (topo.thumbnail_id, topo.squeezed_datafile_id)
+    old_ids = (thumbnail_id(topo), squeezed_id(topo))
     Topography.objects.filter(pk=topo.pk).update(resolution_x=None)
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
@@ -609,7 +610,7 @@ def test_a_failed_backend_run_ends_as_a_failure(broker, backend):
     assert stored.task_traceback == "Traceback (remote)"
     # What it found is recorded; its files are not
     assert stored.resolution_x is not None
-    assert (stored.thumbnail_id, stored.squeezed_datafile_id) == old_ids
+    assert (thumbnail_id(stored), squeezed_id(stored)) == old_ids
     assert not any(default_storage.exists(key) for key in result.written_keys())
     assert len(backend) == 1
 
@@ -632,7 +633,7 @@ def test_a_backend_run_can_fail_without_a_result(broker, backend):
 def test_a_backend_result_must_lie_in_the_folder_of_its_run(broker, backend):
     """Files of another run (another measurement's, say) cannot be claimed."""
     topo = Topography1DFactory()
-    old_ids = (topo.thumbnail_id, topo.squeezed_datafile_id)
+    old_ids = (thumbnail_id(topo), squeezed_id(topo))
     task_id = _start(topo)
     result, writer = _inspect(Topography.objects.get(pk=topo.pk), run="another-run")
 
@@ -641,7 +642,7 @@ def test_a_backend_result_must_lie_in_the_folder_of_its_run(broker, backend):
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.FAILURE
-    assert (stored.thumbnail_id, stored.squeezed_datafile_id) == old_ids
+    assert (thumbnail_id(stored), squeezed_id(stored)) == old_ids
     # ...and the other run's files are left alone
     assert all(default_storage.exists(key) for key in result.written_keys())
     writer.delete()
@@ -650,7 +651,7 @@ def test_a_backend_result_must_lie_in_the_folder_of_its_run(broker, backend):
 @pytest.mark.django_db(transaction=True)
 def test_an_edit_during_a_backend_run_supersedes_it(broker, backend):
     topo = Topography1DFactory(detrend_mode="center")
-    old_ids = (topo.thumbnail_id, topo.squeezed_datafile_id)
+    old_ids = (thumbnail_id(topo), squeezed_id(topo))
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
 
@@ -668,14 +669,14 @@ def test_an_edit_during_a_backend_run_supersedes_it(broker, backend):
     assert stored.task_state == TaskStateModel.STARTED
     assert str(stored.task_id) == rerun
     assert stored.detrend_mode == "height"
-    assert (stored.thumbnail_id, stored.squeezed_datafile_id) == old_ids
+    assert (thumbnail_id(stored), squeezed_id(stored)) == old_ids
     assert not any(default_storage.exists(key) for key in result.written_keys())
 
 
 @pytest.mark.django_db(transaction=True)
 def test_a_late_result_of_a_replaced_run_is_discarded(broker, backend):
     topo = Topography1DFactory()
-    old_ids = (topo.thumbnail_id, topo.squeezed_datafile_id)
+    old_ids = (thumbnail_id(topo), squeezed_id(topo))
     replaced = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=replaced)
     # A forced recompute claims the measurement before the result comes back
@@ -686,7 +687,7 @@ def test_a_late_result_of_a_replaced_run_is_discarded(broker, backend):
     )
 
     stored = Topography.objects.get(pk=topo.pk)
-    assert (stored.thumbnail_id, stored.squeezed_datafile_id) == old_ids
+    assert (thumbnail_id(stored), squeezed_id(stored)) == old_ids
     assert not any(default_storage.exists(key) for key in result.written_keys())
 
 
@@ -704,8 +705,8 @@ def test_a_result_delivered_twice_is_recorded_once(broker, backend):
     )
 
     again = Topography.objects.get(pk=topo.pk)
-    assert again.thumbnail_id == applied.thumbnail_id
-    assert again.squeezed_datafile_id == applied.squeezed_datafile_id
+    assert thumbnail_id(again) == thumbnail_id(applied)
+    assert squeezed_id(again) == squeezed_id(applied)
     assert again.task_end_time == applied.task_end_time
     assert all(default_storage.exists(key) for key in result.written_keys())
 
@@ -733,7 +734,7 @@ def test_a_result_repeating_part_of_the_applied_one_is_refused(broker):
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.derived_id == applied.derived_id
-    assert stored.thumbnail_id == applied.thumbnail_id
+    assert thumbnail_id(stored) == thumbnail_id(applied)
     assert all(
         default_storage.exists(m.file.name) for m in stored.derived.files.all()
     )
@@ -755,7 +756,7 @@ def test_a_late_redelivery_of_an_applied_result_keeps_its_files(broker, backend)
 
     # The files are still the measurement's until the new run replaces them
     stored = Topography.objects.get(pk=topo.pk)
-    assert stored.thumbnail.file.name in result.written_keys()
+    assert stored.thumbnail_file().file.name in result.written_keys()
     assert all(default_storage.exists(key) for key in result.written_keys())
 
 
@@ -937,7 +938,7 @@ def test_without_a_backend_the_celery_task_is_sent(broker, settings):
 @pytest.mark.django_db(transaction=True)
 def test_a_backend_result_that_cannot_be_recorded_leaves_no_files(broker, backend):
     topo = Topography1DFactory()
-    old_ids = (topo.thumbnail_id, topo.squeezed_datafile_id)
+    old_ids = (thumbnail_id(topo), squeezed_id(topo))
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
 
@@ -949,7 +950,7 @@ def test_a_backend_result_that_cannot_be_recorded_leaves_no_files(broker, backen
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.FAILURE
-    assert (stored.thumbnail_id, stored.squeezed_datafile_id) == old_ids
+    assert (thumbnail_id(stored), squeezed_id(stored)) == old_ids
     assert not any(default_storage.exists(key) for key in result.written_keys())
 
 
@@ -1507,7 +1508,7 @@ def test_a_result_without_a_run_id_is_refused_and_deletes_nothing(
     broker, backend, task_id
 ):
     other = Topography1DFactory()
-    files = [other.thumbnail.file.name, other.squeezed_datafile.file.name]
+    files = [other.thumbnail_file().file.name, other.derived_file(SQUEEZED_FILENAME).file.name]
     topo = Topography1DFactory()
     _start(topo)
 
@@ -1532,7 +1533,7 @@ def test_a_result_for_another_measurement_leaves_that_measurement_alone(
     assert not Topography.objects.get(pk=b.pk).apply_backend_result(task_id, result)
 
     stored = Topography.objects.get(pk=a.pk)
-    assert stored.thumbnail.file.name in result.written_keys()
+    assert stored.thumbnail_file().file.name in result.written_keys()
     assert all(default_storage.exists(key) for key in result.written_keys())
 
 
@@ -1540,7 +1541,7 @@ def test_a_result_for_another_measurement_leaves_that_measurement_alone(
 def test_a_result_after_the_run_was_failed_as_lost_is_not_recorded(broker, backend):
     """The custodian fails the run once its result has been checked."""
     topo = Topography1DFactory()
-    old_ids = (topo.thumbnail_id, topo.squeezed_datafile_id)
+    old_ids = (thumbnail_id(topo), squeezed_id(topo))
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
     real_apply = Topography.apply_inspection
@@ -1556,7 +1557,7 @@ def test_a_result_after_the_run_was_failed_as_lost_is_not_recorded(broker, backe
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.FAILURE
-    assert (stored.thumbnail_id, stored.squeezed_datafile_id) == old_ids
+    assert (thumbnail_id(stored), squeezed_id(stored)) == old_ids
     assert not Manifest.objects.filter(file__in=result.written_keys()).exists()
     assert _run_folder(topo, task_id) == []
 
@@ -1610,7 +1611,7 @@ def test_cleaning_up_a_run_waits_for_its_result_being_recorded(broker, backend):
     assert errors == []
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.SUCCESS
-    assert stored.thumbnail.file.name in result.written_keys()
+    assert stored.thumbnail_file().file.name in result.written_keys()
     assert all(default_storage.exists(key) for key in result.written_keys())
 
 
@@ -1661,7 +1662,7 @@ def test_a_result_recorded_twice_in_one_run_keeps_its_files(broker, backend):
     def record_twice():
         for _ in range(2):
             assert instance.apply_inspection(result, prefix=prefix)
-            ids.append(Topography.objects.get(pk=topo.pk).thumbnail_id)
+            ids.append(thumbnail_id(Topography.objects.get(pk=topo.pk)))
 
     assert instance.complete_task(task_id, record_twice)
 
@@ -1674,7 +1675,7 @@ def test_a_recorded_result_invalidates_analyses_however_the_run_ends(broker, bac
     """The custodian fails the run between recording its result and its end."""
     topo = Topography1DFactory()
     _edited(topo)
-    old_thumbnail = topo.thumbnail_id
+    old_thumbnail = thumbnail_id(topo)
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
     real_apply = Topography.apply_inspection
@@ -1699,7 +1700,7 @@ def test_a_recorded_result_invalidates_analyses_however_the_run_ends(broker, bac
 
     stored = Topography.objects.get(pk=topo.pk)
     assert refreshed == [topo.pk]
-    assert stored.thumbnail.file.name in result.written_keys()
+    assert stored.thumbnail_file().file.name in result.written_keys()
     assert all(default_storage.exists(key) for key in result.written_keys())
     assert not Manifest.objects.filter(pk=old_thumbnail).exists()
 
@@ -1709,7 +1710,7 @@ def test_the_replaced_files_are_deleted_after_the_end_of_the_run_is_recorded(
     broker, backend
 ):
     topo = Topography1DFactory()
-    old_thumbnail = topo.thumbnail_id
+    old_thumbnail = thumbnail_id(topo)
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
     real_save = TaskStateModel._save_task_result
@@ -1887,7 +1888,7 @@ def test_a_retried_attempt_cannot_touch_the_files_of_the_one_recorded(
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.SUCCESS
-    assert stored.thumbnail.file.name in first.written_keys()
+    assert stored.thumbnail_file().file.name in first.written_keys()
     assert all(default_storage.exists(key) for key in first.written_keys())
     assert sorted(_run_folder(topo, task_id)) == sorted(first.written_keys())
 
@@ -1905,7 +1906,7 @@ def test_the_squeezed_file_has_a_fixed_name_whatever_the_data_file(tmp_path):
 @pytest.mark.django_db(transaction=True)
 def test_the_clean_up_can_be_left_to_a_worker(broker, backend):
     topo = Topography1DFactory()
-    old_thumbnail = topo.thumbnail_id
+    old_thumbnail = thumbnail_id(topo)
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
     leftover = default_storage.save(
@@ -1921,7 +1922,7 @@ def test_the_clean_up_can_be_left_to_a_worker(broker, backend):
     # Recorded, with nothing deleted yet
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.SUCCESS
-    assert stored.thumbnail.file.name in result.written_keys()
+    assert stored.thumbnail_file().file.name in result.written_keys()
     assert Manifest.objects.filter(pk=old_thumbnail).exists()
     assert default_storage.exists(leftover)
     (work_left,) = handed
@@ -1940,23 +1941,26 @@ def test_the_clean_up_deletes_nothing_in_use_or_uploaded(broker):
     topo = Topography2DFactory(size_x=1, size_y=1)
     files = [
         topo.datafile.file.name,
-        topo.thumbnail.file.name,
-        *(m.file.name for m in topo.deepzoom.files.all()),
+        topo.thumbnail_file().file.name,
+        *(m.file.name for m in topo.derived.files.all()),
     ]
 
     Topography.clean_up_run(
         {
             "topography": topo.pk,
             "task_id": str(uuid.uuid4()),
-            "manifests": [topo.datafile_id, topo.thumbnail_id],
-            "folders": [topo.deepzoom_id, topo.attachments_id],
+            "manifests": [topo.datafile_id, thumbnail_id(topo)],
+            "folders": [deepzoom_id(topo), topo.attachments_id],
         }
     )
 
     stored = Topography.objects.get(pk=topo.pk)
-    assert (stored.datafile_id, stored.thumbnail_id) == (topo.datafile_id, topo.thumbnail_id)
-    assert (stored.deepzoom_id, stored.attachments_id) == (
-        topo.deepzoom_id,
+    assert (stored.datafile_id, thumbnail_id(stored)) == (
+        topo.datafile_id,
+        thumbnail_id(topo),
+    )
+    assert (deepzoom_id(stored), stored.attachments_id) == (
+        deepzoom_id(topo),
         topo.attachments_id,
     )
     assert all(default_storage.exists(name) for name in files)

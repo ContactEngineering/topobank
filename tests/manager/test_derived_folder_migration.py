@@ -1,10 +1,17 @@
 """The data migration that moves derived files into the `derived` folder
-(`manager/0089_backfill_derived_folder_and_kind`), run on legacy rows."""
+(`manager/0089_backfill_derived_folder_and_kind`), run on legacy rows.
+
+The fields it moved the files out of (`thumbnail`, `squeezed_datafile`,
+`deepzoom`) are gone since `manager/0093_remove_deprecated_derived_fields`: the
+tests that need them migrate the database back to before that migration and
+work with the models of that state (`legacy_apps`)."""
 
 import importlib
 
 import pytest
 from django.apps import apps
+from django.db import connection
+from django.db.migrations.executor import MigrationExecutor
 
 from topobank.files.models import Manifest
 from topobank.manager.models import ProcessingStepRecord, Topography
@@ -20,32 +27,59 @@ pyramid_migration = importlib.import_module(
     "topobank.manager.migrations.0091_pyramid_step_records"
 )
 
+removal_migration = importlib.import_module(
+    "topobank.manager.migrations.0093_remove_deprecated_derived_fields"
+)
 
-def _make_legacy(topo):
+#: The last migration before the deprecated fields were removed
+BEFORE_REMOVAL = ("manager", "0092_topography_data_version")
+
+
+@pytest.fixture
+def legacy_apps(transactional_db):
+    """The apps of the state before the deprecated fields were removed, with the
+    database migrated back to it for the test."""
+    executor = MigrationExecutor(connection)
+    latest = executor.loader.graph.leaf_nodes()
+    # The other apps as they are now
+    before = [node for node in latest if node[0] != "manager"] + [BEFORE_REMOVAL]
+    executor.migrate([BEFORE_REMOVAL])
+    yield executor.loader.project_state(before).apps
+    executor = MigrationExecutor(connection)
+    executor.migrate(latest)
+
+
+def _make_legacy(legacy_apps, topo):
     """Back to the state before the migration: thumbnail and squeezed file
     outside any folder, under their old names, the deep zoom folder on its own,
-    no derived folder, no kind, no step records."""
-    Manifest.objects.filter(pk=topo.thumbnail_id).update(
+    no derived folder, no kind, no step records. Returns the measurement as a
+    model of `legacy_apps`."""
+    LegacyTopography = legacy_apps.get_model("manager", "Topography")
+    LegacyManifest = legacy_apps.get_model("files", "Manifest")
+    # The deprecated fields, as they pointed into the derived folder
+    removal_migration.point_into_derived_folder(legacy_apps, None)
+    legacy = LegacyTopography.objects.get(pk=topo.pk)
+    LegacyManifest.objects.filter(pk=legacy.thumbnail_id).update(
         folder=None, filename="thumbnail.jpeg"
     )
-    Manifest.objects.filter(pk=topo.squeezed_datafile_id).update(
-        folder=None, filename=f"{topo.name}-squeezed.nc"
+    LegacyManifest.objects.filter(pk=legacy.squeezed_datafile_id).update(
+        folder=None, filename=f"{legacy.name}-squeezed.nc"
     )
-    Topography.objects.filter(pk=topo.pk).update(derived=None, kind=None)
+    LegacyTopography.objects.filter(pk=topo.pk).update(derived=None, kind=None)
     topo.processing_steps.all().delete()
-    return Topography.objects.get(pk=topo.pk)
+    return LegacyTopography.objects.get(pk=topo.pk)
 
 
-@pytest.mark.django_db
-def test_a_map_gets_its_deep_zoom_folder_as_derived_folder():
-    topo = _make_legacy(Topography2DFactory(size_x=1, size_y=1))
+def test_a_map_gets_its_deep_zoom_folder_as_derived_folder(legacy_apps):
+    topo = _make_legacy(legacy_apps, Topography2DFactory(size_x=1, size_y=1))
     ids = topo.thumbnail_id, topo.squeezed_datafile_id, topo.deepzoom_id
+    assert None not in ids
     keys = {m.file.name for m in Manifest.objects.filter(pk__in=ids[:2])}
 
-    migration.backfill_kind(apps, None)
-    migration.move_into_derived_folder(apps, None)
+    migration.backfill_kind(legacy_apps, None)
+    migration.move_into_derived_folder(legacy_apps, None)
 
-    topo = Topography.objects.get(pk=topo.pk)
+    topo = type(topo).objects.get(pk=topo.pk)
     assert (topo.thumbnail_id, topo.squeezed_datafile_id, topo.deepzoom_id) == ids
     assert topo.derived_id == topo.deepzoom_id
     assert topo.thumbnail.folder_id == topo.derived_id
@@ -60,20 +94,16 @@ def test_a_map_gets_its_deep_zoom_folder_as_derived_folder():
         ("squeezed", "1"),
         ("thumbnail", "1"),
     ]
-    # The deprecated fields are found again by a refresh
-    topo.refresh_cache()
-    assert Topography.objects.get(pk=topo.pk).deepzoom_id is not None
 
 
-@pytest.mark.django_db
-def test_a_line_scan_gets_a_new_derived_folder():
-    topo = _make_legacy(Topography1DFactory())
+def test_a_line_scan_gets_a_new_derived_folder(legacy_apps):
+    topo = _make_legacy(legacy_apps, Topography1DFactory())
     assert topo.deepzoom_id is None
 
-    migration.backfill_kind(apps, None)
-    migration.move_into_derived_folder(apps, None)
+    migration.backfill_kind(legacy_apps, None)
+    migration.move_into_derived_folder(legacy_apps, None)
 
-    topo = Topography.objects.get(pk=topo.pk)
+    topo = type(topo).objects.get(pk=topo.pk)
     assert sorted(topo.derived.files.values_list("filename", flat=True)) == [
         "squeezed.nc",
         "thumbnail.jpeg",
@@ -83,14 +113,13 @@ def test_a_line_scan_gets_a_new_derived_folder():
     assert topo.kind == "nonuniform-line-scan"
 
 
-@pytest.mark.django_db
-def test_the_migration_can_be_reversed():
-    topo = _make_legacy(Topography1DFactory())
-    migration.move_into_derived_folder(apps, None)
+def test_the_migration_can_be_reversed(legacy_apps):
+    topo = _make_legacy(legacy_apps, Topography1DFactory())
+    migration.move_into_derived_folder(legacy_apps, None)
 
-    migration.move_out_of_derived_folder(apps, None)
+    migration.move_out_of_derived_folder(legacy_apps, None)
 
-    topo = Topography.objects.get(pk=topo.pk)
+    topo = type(topo).objects.get(pk=topo.pk)
     assert topo.derived_id is None
     assert topo.thumbnail.folder_id is None
     assert topo.squeezed_datafile.folder_id is None
@@ -106,18 +135,22 @@ def test_an_uninspected_measurement_keeps_no_kind():
     assert Topography.objects.get(pk=topo.pk).kind is None
 
 
-@pytest.mark.django_db
-def test_a_deep_zoom_folder_without_the_height_pyramid_is_out_of_date(settings):
+def test_a_deep_zoom_folder_without_the_height_pyramid_is_out_of_date(
+    legacy_apps, settings
+):
     """Written before version 2 of the step: recorded as version 1, so that the
     measurement gets its pyramid when it is processed again."""
     from topobank.manager.reprocessing import outdated_topographies
 
-    with_pyramid = _make_legacy(Topography2DFactory(size_x=1, size_y=1))
-    without = _make_legacy(Topography2DFactory(size_x=1, size_y=1))
+    with_pyramid = _make_legacy(legacy_apps, Topography2DFactory(size_x=1, size_y=1))
+    without = _make_legacy(legacy_apps, Topography2DFactory(size_x=1, size_y=1))
     Manifest.objects.filter(folder_id=without.deepzoom_id, filename="pyramid.ozx").delete()
 
-    migration.backfill_kind(apps, None)
-    migration.move_into_derived_folder(apps, None)
+    migration.backfill_kind(legacy_apps, None)
+    migration.move_into_derived_folder(legacy_apps, None)
+
+    def outdated():
+        return [topo.pk for topo in outdated_topographies()]
 
     def version(topo):
         return topo.processing_steps.get(name="deepzoom").version
@@ -128,9 +161,9 @@ def test_a_deep_zoom_folder_without_the_height_pyramid_is_out_of_date(settings):
     # The pyramid became a step of its own, whose version 1 writes the file
     # that version 2 of the deep zoom step wrote
     settings.TOPOBANK_PROCESSING_STEPS = ["squeezed", "thumbnail", "pyramid"]
-    assert set(outdated_topographies()) == {with_pyramid, without}
-    pyramid_migration.record_pyramids(apps, None)
-    pyramid_migration.record_pyramids(apps, None)  # again: no duplicates
+    assert set(outdated()) == {with_pyramid.pk, without.pk}
+    pyramid_migration.record_pyramids(legacy_apps, None)
+    pyramid_migration.record_pyramids(legacy_apps, None)  # again: no duplicates
     assert with_pyramid.processing_steps.get(name="pyramid").version == "1"
     assert not without.processing_steps.filter(name="pyramid").exists()
     # Both squeezed datafiles are of a version before the current one, which
@@ -138,11 +171,11 @@ def test_a_deep_zoom_folder_without_the_height_pyramid_is_out_of_date(settings):
     ProcessingStepRecord.objects.filter(name="squeezed").update(
         version=SqueezedStep.version
     )
-    assert list(outdated_topographies()) == [without]
+    assert outdated() == [without.pk]
 
     # A deployment that keeps the JPEG images lists a step of the old name
     settings.TOPOBANK_PROCESSING_STEPS += ["topobank.testing.steps.DeepZoomStep"]
-    assert list(outdated_topographies()) == [without]
+    assert outdated() == [without.pk]
 
 
 @pytest.mark.django_db

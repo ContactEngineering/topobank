@@ -11,6 +11,7 @@ import pytest
 from django.core.management import call_command
 
 from topobank.manager.models import Topography
+from topobank.manager.steps import SQUEEZED_FILENAME
 from topobank.taskapp.models import TaskStateModel
 from topobank.taskapp.utils import run_task
 from topobank.testing.factories import Topography1DFactory
@@ -107,8 +108,8 @@ def test_factory_path_still_dispatches():
     topo = Topography1DFactory()
     # Topography1DFactory calls refresh_cache() in post_generation; the guard is
     # transparent there (state is NOTRUN), so derived files are present.
-    assert topo.thumbnail is not None
-    assert topo.squeezed_datafile is not None
+    assert topo.thumbnail_file() is not None
+    assert topo.derived_file(SQUEEZED_FILENAME) is not None
 
 
 @pytest.mark.django_db

@@ -17,6 +17,7 @@ from django.utils import formats
 
 from topobank.files.models import ManifestSet
 from topobank.manager.models import Surface, Tag, Topography
+from topobank.manager.steps import DEEPZOOM_FILENAME, SQUEEZED_FILENAME
 
 _log = logging.getLogger(__name__)
 
@@ -336,3 +337,26 @@ def import_container_from_url_or_skip(user, url, tag=None):
         requests.exceptions.RequestException,
     ) as exc:  # pragma: no cover - network
         pytest.skip(f"Could not download container from {url}: {exc}")
+
+
+def _pk(obj):
+    return None if obj is None else obj.pk
+
+
+def thumbnail_id(topography: Topography):
+    """Id of the thumbnail in the derived folder of `topography`, or None."""
+    return _pk(topography.thumbnail_file())
+
+
+def squeezed_id(topography: Topography):
+    """Id of the squeezed datafile in the derived folder of `topography`, or
+    None."""
+    return _pk(topography.derived_file(SQUEEZED_FILENAME))
+
+
+def deepzoom_id(topography: Topography):
+    """Id of the derived folder of `topography` if it holds deep zoom images
+    (`dzi.json`), else None."""
+    if topography.derived_file(DEEPZOOM_FILENAME) is None:
+        return None
+    return topography.derived_id

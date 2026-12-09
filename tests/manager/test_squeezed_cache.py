@@ -15,6 +15,7 @@ import pytest
 
 from topobank_file_processing.schemas import InspectionResult
 
+from topobank.files.models import Manifest
 from topobank.manager import models
 from topobank.manager.models import Topography
 from topobank.manager.reprocessing import outdated_topographies
@@ -260,7 +261,7 @@ def test_a_squeezed_datafile_that_failed_to_be_written_is_not_read():
     with mock.patch.object(SqueezedStep, "write", side_effect=RuntimeError("no")):
         _fresh(topo).refresh_cache()
 
-    assert _fresh(topo).squeezed_datafile_id is None
+    assert _fresh(topo).derived_file("squeezed.nc") is None
     # The other files are current; there is no squeezed datafile to read
     assert _fresh(topo).derived_files_are_current()
     assert not _fresh(topo).squeezed_datafile_is_current()
@@ -305,26 +306,26 @@ def test_a_measurement_loaded_before_reprocessing_follows_a_current_file():
     """A reader whose file reprocessing has replaced and deleted reads the one
     that replaced it."""
     stale = _fresh(Topography1DFactory())
-    old = stale.squeezed_datafile_id
+    old = stale.derived_file("squeezed.nc").pk
 
     _fresh(stale).make_squeezed()
-    new = _fresh(stale).squeezed_datafile_id
+    new = _fresh(stale).derived_file("squeezed.nc").pk
     assert new != old
-    stale.squeezed_datafile.delete()
+    Manifest.objects.filter(pk=old).delete()
 
     with mock.patch(
         "topobank.manager.models.get_topography_reader",
         wraps=models.get_topography_reader,
     ) as reader:
         stale.read()
-    current = _fresh(stale).squeezed_datafile.file.name
+    current = _fresh(stale).derived_file("squeezed.nc").file.name
     assert [call.args[0].name for call in reader.call_args_list] == [current]
 
 
 @pytest.mark.django_db
 def test_a_measurement_loaded_before_an_edit_does_not_follow_a_stale_file():
     stale = _fresh(Topography1DFactory())
-    stale.squeezed_datafile.delete()
+    stale.derived_file("squeezed.nc").delete()
     Topography.objects.filter(pk=stale.pk).update(derived_version=0)
 
     assert stale._read_squeezed() == (None, None)
