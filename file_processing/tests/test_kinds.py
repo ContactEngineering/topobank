@@ -123,3 +123,24 @@ def test_import_does_not_load_plotting():
     if _loaded_after("import SurfaceTopography"):
         pytest.skip("SurfaceTopography loads matplotlib on import")
     assert _loaded_after("import topobank_file_processing.kinds") == []
+
+
+@pytest.mark.parametrize(
+    "kind, resolution_x, resolution_y, points",
+    [
+        ("topography-map", 1000, 500, 500_000),
+        ("uniform-line-scan", 1000, None, 1000),
+        # The positions are held as well as the heights
+        ("nonuniform-line-scan", 1000, None, 2000),
+        # Not inspected yet
+        ("topography-map", 1000, None, None),
+        ("uniform-line-scan", None, None, None),
+    ],
+)
+def test_how_many_data_points_a_measurement_holds(
+    kind, resolution_x, resolution_y, points
+):
+    measurement = types.SimpleNamespace(
+        resolution_x=resolution_x, resolution_y=resolution_y
+    )
+    assert kinds.get_adapter(kind).nb_data_points(measurement) == points

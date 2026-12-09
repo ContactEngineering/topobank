@@ -160,8 +160,35 @@ class MeasurementAdapter(abc.ABC):
     #: Whether undefined data points can be filled in
     can_fill_undefined_data = False
 
+    #: How many data points a measurement of this kind holds in memory, which
+    #: the memory guard of analyses (``topobank.analysis.sizing``) predicts
+    #: their memory from: the product of these columns of `Topography`, times
+    #: `data_point_factor`. Declared rather than computed, so that the guard
+    #: derives both its Python form (one measurement, `nb_data_points`) and
+    #: its SQL form (the largest measurement of a dataset, and the learning of
+    #: its coefficients from past runs) from one equation, and the two cannot
+    #: disagree. None (the default): the kind is not sized, and the guard
+    #: abstains for its measurements.
+    data_point_fields = None
+    #: See `data_point_fields`
+    data_point_factor = 1
+
     def __str__(self):
         return self.Meta.display_name or self.Meta.name
+
+    def nb_data_points(self, measurement):
+        """How many data points `measurement` holds (see `data_point_fields`),
+        read from its fields: None if the kind is not sized, or if a field is
+        not known yet (the measurement has not been inspected)."""
+        if not self.data_point_fields:
+            return None
+        points = self.data_point_factor
+        for field in self.data_point_fields:
+            value = getattr(measurement, field, None)
+            if value is None:
+                return None
+            points *= value
+        return points
 
     @classmethod
     @abc.abstractmethod
@@ -305,6 +332,7 @@ class TopographyMapAdapter(SurfaceTopographyAdapter):
 
     dim = 2
     has_deepzoom = True
+    data_point_fields = ("resolution_x", "resolution_y")
 
     def render_thumbnail(self, data, width=400, height=400, cmap=None, format="jpeg"):
         image_file = io.BytesIO()
@@ -359,6 +387,7 @@ class UniformLineScanAdapter(LineScanAdapter):
         display_name = "Uniform line scan"
 
     is_uniform = True
+    data_point_fields = ("resolution_x",)
 
 
 @register_adapter
@@ -372,6 +401,9 @@ class NonuniformLineScanAdapter(LineScanAdapter):
     is_uniform = False
     # Nonuniform data cannot be interpolated
     can_fill_undefined_data = False
+    # The positions are held as well as the heights
+    data_point_fields = ("resolution_x",)
+    data_point_factor = 2
 
 
 def adapter_of_data(data):
