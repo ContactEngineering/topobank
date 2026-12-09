@@ -376,12 +376,6 @@ class ThumbnailGenerationException(Exception):
         return self._message
 
 
-class DZIGenerationException(ThumbnailGenerationException):
-    """Failure while generating DZI files for a topography."""
-
-    pass
-
-
 class SqueezedDatafileGenerationException(ThumbnailGenerationException):
     """Failure while generating squeezed data files for a topography."""
 
@@ -1749,7 +1743,6 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         return None, None
 
     lazy_read = read  # For compatibility with datasets that implement `lazy_read`
-    topography = read  # Renaming this, mark `topography` as deprecated before v2
 
     def to_dict(self):
         """Create dictionary for export of metadata to json or yaml"""
@@ -1882,21 +1875,6 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         if st_topo is None:
             st_topo = self.read()
         return self._write_derived("thumbnail", st_topo)
-
-    def _make_deepzoom(self, st_topo=None):
-        """Renew deep zoom images.
-
-        Returns
-        -------
-        None
-        """
-        # Of the deployment's step of that name, if it runs one: without one,
-        # the data file is not even read
-        if self._configured_step("deepzoom", builtin=False) is None:
-            return None, None
-        if st_topo is None:
-            st_topo = self.read()
-        return self._write_derived("deepzoom", st_topo)
 
     def _make_squeezed(self, st_topo=None):
         if st_topo is None:
@@ -2073,26 +2051,6 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         self._rerun_step(
             "thumbnail", st_topo, none_on_error, ThumbnailGenerationException,
             "thumbnail",
-        )
-
-    def make_deepzoom(self, none_on_error=True, st_topo=None):
-        """Renew the files of the deployment's step `deepzoom` (of a map; a line
-        scan has none). Does nothing where no such step is configured: the JPEG
-        deep zoom images are a step of the deployment that shows them.
-
-        Parameters
-        ----------
-        none_on_error: bool
-            If True (default), do not raise an exception if there are any errors.
-            If False, exceptions have to be caught outside.
-
-        Raises
-        ------
-        DZIGenerationException
-        """
-        self._rerun_step(
-            "deepzoom", st_topo, none_on_error, DZIGenerationException,
-            "deep zoom images",
         )
 
     def make_squeezed(self, none_on_error=True, st_topo=None):
