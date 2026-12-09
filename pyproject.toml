@@ -278,6 +278,7 @@ showcontent = true
 # The style .github/check_changelog_fragments.py checks fragments against;
 # see changelog.d/README.md. `wrap` must match the template.
 wrap = 80
+max-chars = 200
 
 [tool.black]
 line-length = 88

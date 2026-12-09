@@ -37,8 +37,9 @@ printf 'Django 5.2.18\n' > changelog.d/1411.dep.md
 Keep to these so entries stay uniform. The fragment check enforces the ones
 marked (checked).
 
-- One bullet per change a user, operator or downstream developer would notice.
-  No bullet or prefix of your own (checked).
+- One bullet per change a user, operator or downstream developer would notice,
+  at most about 200 characters including its `- TYPE: ` prefix and the
+  `(#<PR>)` reference (checked). No bullet or prefix of your own (checked).
 - Say what changed and, if useful, why. Settings, public functions and classes
   may be named in backticks.
 - No trailing period (checked).

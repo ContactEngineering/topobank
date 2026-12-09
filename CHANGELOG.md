@@ -5,8 +5,8 @@ here with towncrier. File names, style and the release steps are in
 changelog.d/README.md.
 
 Style, in short: newest version first, headed `# X.Y.Z (YYYY-MM-DD)`. One
-bullet per change a user, operator or downstream developer would notice,
-starting with API:, ENH:, BUG:, PERF:, SECURITY:, DEP:, BUILD:, MAINT:,
+bullet per change a user, operator or downstream developer would notice, of
+at most about 200 characters, starting with API:, ENH:, BUG:, PERF:, SECURITY:, DEP:, BUILD:, MAINT:,
 UPSTREAM:, TST:, DOC: or CI: (the prefixes of CONTRIBUTING.md), wrapped at 80
 columns, ending in the pull request's reference, e.g. (#1447), and with no
 trailing period.
@@ -18,12 +18,9 @@ trailing period.
 
 # 1.75.0 (2026-12-09)
 
-- API: `TaskStateModel.all_objects` holds every row, including those a
-  subclass's `objects` hides, and the task machinery goes through it. A
-  downstream subclass that declares its own `Meta` must extend
-  `TaskStateModel.Meta` (`class Meta(TaskStateModel.Meta)`), or its default
-  manager silently becomes `all_objects`; migrations `manager/0087` and
-  `analysis/0067` record the managers (#1423, #1426)
+- API: A subclass of `TaskStateModel` that declares its own `Meta` must extend
+  `TaskStateModel.Meta`, or its default manager becomes `all_objects`, which
+  holds every row (#1423, #1426)
 - API: `TOPOBANK_PROCESSING_STORAGE_PREFIX` defaults to `derived`;
   `DjangoStorage` replaces `StorageWriter` (#1458)
 - API: `TOPOBANK_PROCESSING_STEPS` defaults to `["squeezed"]`; `thumbnail` and
@@ -32,148 +29,88 @@ trailing period.
 - API: Processing backends are functions `submit(request)` handed the request as
   JSON, and report through `backends.record_report`; `backend(topography,
   task_id)` is deprecated (#1460)
-- API: Every squeezed datafile is out of date after this release, and
-  `reprocess_outdated` renews them; `Topography.read` keeps reading them until
-  then. `ProcessingRequest` and `InspectionResult` carry `data_version`, which a
+- API: Every squeezed datafile is out of date after this release;
+  `reprocess_outdated` renews them, and `Topography.read` keeps reading them
+  until then (#1461)
+- API: `ProcessingRequest` and `InspectionResult` carry `data_version`, which a
   run hands back unchanged (#1461)
-- API: `Topography.thumbnail`, `squeezed_datafile` and `deepzoom` are removed
-  (migration `manager/0093`); look the files up in the `derived` folder by name,
-  with `derived_file(name)` or `thumbnail_file()` (#1463)
+- API: `Topography.thumbnail`, `squeezed_datafile` and `deepzoom` are removed;
+  use `derived_file(name)` or `thumbnail_file()` (#1463)
 - API: The `to_dict` and `from_dict` methods of the processing contract classes
-  (`ProcessingRequest`, `InspectionParameters`, `InspectionResult`, `RunReport`,
-  `DerivedIndex`) are removed; use `model_dump(mode="json")` and
-  `model_validate` (#1465)
-- ENH: Processing a measurement is split into an inspection, which reads the
-  data file and writes the derived files under a folder of its own
-  (`topobank.manager.processing.inspect_datafile`, free of Django), and the
-  recording of its result (`Topography.apply_inspection`,
-  `Topography.record_failed_inspection`), so that the inspection can run in
-  another process. The derived files are stored where they were written, under
-  `TOPOBANK_PROCESSING_STORAGE_PREFIX`, and the manifests reference them there;
-  a result is checked before it is recorded, and its files are accepted only
-  under a run folder of the measurement. `TOPOBANK_THUMBNAIL_FORMAT` sets the
-  thumbnail's image format (#1423, #1426)
-- ENH: `TOPOBANK_PROCESSING_BACKEND` names a callable that runs the processing
-  of a measurement outside the Celery worker (on AWS Lambda, say) and ends the
-  run through `Topography.apply_backend_result`; the custodian fails a run the
-  backend never ends, and cleans up after it. On an S3 storage the files of a
-  run are listed and deleted in batches rather than one request per folder and
-  file (#1423, #1426)
+  are removed; use `model_dump(mode="json")` and `model_validate` (#1465)
+- ENH: Processing is split into an inspection, which reads the data file and
+  writes the derived files, and the recording of its result, so the inspection
+  can run in another process (#1423, #1426)
+- ENH: `TOPOBANK_THUMBNAIL_FORMAT` sets the image format of thumbnails (#1423,
+  #1426)
+- ENH: `TOPOBANK_PROCESSING_BACKEND` names a callable that processes
+  measurements outside the Celery worker, e.g. on AWS Lambda; the custodian
+  fails runs it never ends (#1423, #1426)
 - ENH: All derived files of a measurement are in one folder,
-  `Topography.derived`, under fixed names (`squeezed.nc`, `thumbnail.<format>`,
-  `dzi.json`, `dzi_files/...` and `pyramid.ozx`); each processing replaces the
-  folder as a whole. A migration moves the existing files there without copying
-  them in storage (#1426)
-- ENH: Measurement adapters (`topobank.manager.kinds`, ported from the
-  measurement-model work, without its JSON metadata) handle what depends on the
-  kind of measurement: topography map, uniform or nonuniform line scan. The
-  inspection records the kind in `Topography.kind` (#1426)
-- ENH: Which derived files are generated is configurable: each is written by a
-  processing step (`topobank.manager.steps`), and `TOPOBANK_PROCESSING_STEPS`
-  lists the steps a deployment runs, including steps from other packages.
-  Metadata is still read centrally. `ProcessingStepRecord` records which version
-  of each step a measurement's files are of; `manage.py reprocess_outdated`
-  processes again those that are out of date (#1426)
+  `Topography.derived`, under fixed names; a migration moves existing files
+  there without copying them (#1426)
+- ENH: Measurement adapters handle what depends on the kind of measurement
+  (topography map, uniform or nonuniform line scan); the inspection records it
+  in `Topography.kind` (#1426)
+- ENH: `TOPOBANK_PROCESSING_STEPS` selects the processing steps, and with them
+  the derived files; `manage.py reprocess_outdated` reprocesses measurements
+  whose files are outdated (#1426)
 - ENH: The zoomable height pyramid of a map is written as a single zipped OME-
   Zarr file, `pyramid.ozx`, next to the JPG pyramid; it replaces the `dzi-nc`
   pyramid of one NetCDF file per tile (#1446)
 - ENH: Deleting a manifest no longer saves the row it is about to delete (one
   UPDATE per file, per deepzoom tile when a measurement is purged) (#1451)
 - ENH: The custodians log how many rows they deleted (#1451)
-- ENH: Categorical property values that differ only in case or in whitespace at
-  the ends are one category: its key is stored in `Property.category_key`, kept
-  in sync by `Property.save()`; `manage.py repair_category_keys` recomputes
-  stale keys (#1456)
+- ENH: Categorical property values that differ only in case or surrounding
+  whitespace are one category; `manage.py repair_category_keys` recomputes stale
+  keys (#1456)
 - ENH: `topobank_file_processing.handler.run(request, storage)` processes a
   measurement on any runtime and leaves `index.json` and `result.json` in its
   folder (#1458)
-- ENH: The custodian records stored processing reports whose notification was
-  lost instead of failing their runs, where
-  `TOPOBANK_PROCESSING_REPORTS_IN_STORAGE` is set; a run whose report could not
-  be looked for is not failed as lost (#1460)
-- ENH: `Topography.data_version` counts the changes of a measurement's data, and
-  `derived_version` tells which version its derived files (squeezed datafile,
-  thumbnail, deep zoom images) were computed for: an edit makes them out of date
-  until processing has renewed them, and the squeezed datafile is read only
-  while they are current (#1461)
+- ENH: With `TOPOBANK_PROCESSING_REPORTS_IN_STORAGE`, the custodian records
+  stored processing reports whose notification was lost instead of failing their
+  runs (#1460)
+- ENH: `Topography.data_version` counts changes of a measurement's data; derived
+  files computed for an older version are not read until processing renews them
+  (#1461)
 - ENH: `Topography.measurement_ref` gives workflow runners without database
-  access the location of the raw data file together with the parameters to read
-  it as topobank does, as a `MeasurementRef` (a pydantic model in
-  `topobank_file_processing.schemas` that validates what a runner is handed and
-  reads the measurement) (#1462)
-- ENH: The processing contract of `topobank-file-processing`
-  (`ProcessingRequest`, `InspectionParameters`, `InspectionResult`, `RunReport`,
-  `DerivedIndex`) is written as pydantic models (`model_dump(mode="json")`,
-  `model_validate`); the JSON on the wire, the format versions and the parameter
-  digests are unchanged (#1465)
-- BUG: A row `run_task` claimed whose message was never sent (the process died
-  before the on-commit hook ran) reads as failed once the claim is older than
-  the task's hard time limit, and can be dispatched again; Celery reports an id
-  it has never seen as pending, so the row would otherwise stay pending for
-  good. A message of `task_dispatch` delivered after that time does not run and
-  fails the row, so work still queued then never runs alongside a new dispatch;
-  the message itself carries no expiry, so the redelivery of a crashed run can
-  still take the run over (#1423)
-- BUG: An upload is confirmed and its processing started exactly once: whoever
-  confirms it (`Manifest.confirm_upload`, through the storage's notification,
-  `topobank.manager.uploads.confirm_and_dispatch`, or a read of the file)
-  dispatches its processing in the same transaction (`upload_confirmed`), so no
-  upload is left confirmed but never processed. A data file stored by the
-  application (ZIP import, copy) is not dispatched by it, nor is a measurement
-  whose own processing confirms the upload. The custodian confirms and processes
-  uploads that arrived without a notification (`sweep_unconfirmed_uploads`)
-  before it deletes the manifests of uploads that never arrived, and it now
-  deletes those whose file is `""` as well as `NULL`. `Manifest.exists` only
-  checks the manifest (#1423)
-- BUG: Each dispatch of a measurement is processed exactly once: the dispatch
-  claims the row with a task id, the worker starts the run against that claim,
-  and a run that was superseded by a newer dispatch discards its results and
-  files instead of recording them. `refresh_cache` writes what it computed
-  through `models.Model.save` and dispatches nothing. A `save()` of an existing
-  `Topography` without `update_fields` no longer writes the task columns or the
-  derived-file references (nor deferred fields), so an instance loaded before a
-  dispatch or a refresh cannot revert them; a value set on the instance for one
-  of them is written only when named in `update_fields`, and the admin shows
-  them read-only. `TOPOBANK_TASK_RECLAIM_AFTER` sets when a redelivered message
-  may take over a stalled run (#1423, #1426)
-- BUG: The custodian deletes only the manifests of uploads the sweep found
-  missing from storage; an upload the storage could not be asked about
-  (unreachable, throttled) waits for the next pass instead of losing its
-  manifest, and with it the measurement's data file. The sweep covers every kind
-  of upload but the archive of a ZIP container, which whoever handles the
-  container confirms and imports (#1423, #1426)
-- BUG: `Topography.apply_backend_result` records the end of the run and sends
-  `post_refresh_cache` in one transaction, also for a caller in autocommit mode:
-  a receiver that fails leaves the run in progress for the result to be
-  delivered again, rather than recorded with its analyses never invalidated
+  access the raw data file and the parameters to read it, as a pydantic
+  `MeasurementRef` (#1462)
+- ENH: The processing contract of `topobank-file-processing` is written as
+  pydantic models; the JSON on the wire, format versions and parameter digests
+  are unchanged (#1465)
+- BUG: A task whose message was never sent reads as failed once older than the
+  task's hard time limit and can be dispatched again, instead of staying pending
+  for good (#1423)
+- BUG: A dispatch message delivered after the task's hard time limit fails its
+  row instead of running alongside a newer dispatch (#1423)
+- BUG: Every upload is confirmed and its processing started exactly once,
+  whether through the storage's notification, the custodian's sweep or a read of
+  the file (#1423)
+- BUG: The custodian also deletes the manifests of uploads that never arrived
+  whose file is `""` rather than `NULL` (#1423)
+- BUG: Each dispatch of a measurement is processed exactly once; a run
+  superseded by a newer dispatch discards its results instead of recording them
   (#1423, #1426)
-- BUG: The migration to the derived folder records a deep zoom folder that holds
-  the height pyramid (`pyramid.ozx`) as written by version 2 of the deep zoom
-  step. It was recorded as version 1, so that the measurement would have been
-  processed again for a file it has (#1426)
+- BUG: Saving a `Topography` loaded before a dispatch no longer reverts its task
+  state or derived files; the admin shows them read-only (#1423, #1426)
+- BUG: The custodian keeps the manifest of an upload that storage could not be
+  asked about, instead of losing the measurement's data file (#1423, #1426)
+- BUG: A backend result whose `post_refresh_cache` receiver fails is not
+  recorded and can be delivered again, instead of being recorded with stale
+  analyses (#1423, #1426)
+- BUG: The migration to the derived folder records height pyramids as version 2
+  of the deep zoom step, so these measurements are not processed again (#1426)
 - BUG: `manage.py reprocess_outdated` skips measurements whose last processing
-  failed, unless `--retry-failed` is given. An inspection that fails before any
-  step runs records no step, so such a measurement was dispatched by every run
-  of the command (#1426)
-- BUG: Processing a measurement again no longer outdates its analyses unless its
-  data changed: a user changed what the data is computed from, the inspection
-  found something else than before, or the squeezed datafile is of another
-  version of its step. `manage.py reprocess_outdated`, which processes
-  measurements for the files of a new or changed processing step, would
-  otherwise have outdated the analyses of every measurement it touched.
-  `Topography.data_changed` records a change that is yet to be announced.
-  Recording an inspection and announcing its change are one transaction, so a
-  change that could not be announced is announced by the next inspection (#1426)
-- BUG: A workflow whose dependency is pending or running again when its chord
-  fires (another run's forced submit renewed the shared dependency in place)
-  waits for it instead of failing with "Dependency '<key>' failed." for a
-  dependency that then succeeds; `execute_workflow` re-queues itself every 30 s,
-  for up to 6 h, before failing with a message naming the dependency and its
-  state. A dependency that failed without an error is now named too. Each poll
-  persists when the next one is due (`WorkflowResult.task_wait_deadline`), and
-  the lost-task custodian fails a workflow whose poll is over an hour late (its
-  worker was lost); a workflow's task is named on its row before it is published
-  (#1427)
+  failed unless `--retry-failed` is given, instead of dispatching them on every
+  run (#1426)
+- BUG: Processing a measurement again outdates its analyses only if its data
+  changed, so `manage.py reprocess_outdated` no longer outdates every analysis
+  (#1426)
+- BUG: A workflow whose dependency runs again when its chord fires waits for it,
+  up to 6 h, instead of failing with "Dependency '<key>' failed." (#1427)
+- BUG: The lost-task custodian fails a workflow whose dependency poll is over an
+  hour late (#1427)
 - BUG: Analyses are computed again after a measurement changes, e.g. its
   instrument parameters, instead of showing stale results to users who had run
   them before (#1428)
@@ -181,39 +118,28 @@ trailing period.
   should exist is missing, and reading it raises a clear error (#1431)
 - BUG: A container export that fails part-way no longer leaves its archive open
   (#1431)
-- BUG: The custodians purge in committed batches (10 datasets or measurements,
-  100 workflow results) instead of one transaction for everything. A large
-  backlog used to run into the Celery time limit and roll back as a whole, after
-  its files had already been removed from storage, so no run ever made progress.
-  Each run now stops its purges after `TOPOBANK_CUSTODIAN_TIME_BUDGET` (default
-  15 minutes) and leaves the rest for the next run (#1451)
+- BUG: The custodians purge in batches and stop after
+  `TOPOBANK_CUSTODIAN_TIME_BUDGET`, so a large backlog no longer hits the time
+  limit and rolls back as a whole (#1451)
 - BUG: The dataset custodian deletes temporary ZIP containers and unlinked
   manifests before the purges, so a slow purge can no longer starve them (#1451)
 - BUG: The custodians also skip rows protected by a downstream PROTECT foreign
   key (e.g. a dataset published with topobank-publication) instead of aborting
   the run (#1451)
-- BUG: A row found protected by a downstream RESTRICT foreign key is skipped for
-  `TOPOBANK_CUSTODIAN_PROTECTED_TTL` seconds (default one day, remembered in the
-  Django cache) instead of being probed again on every run (#1451)
+- BUG: A row protected by a downstream RESTRICT foreign key is skipped for
+  `TOPOBANK_CUSTODIAN_PROTECTED_TTL` (default one day) instead of on every run
+  (#1451)
+- PERF: On S3, the files of a run are listed and deleted in batches rather than
+  with one request per file (#1423, #1426)
 - PERF: The file processing imports matplotlib and PIL only where it draws
   thumbnails, which shortens the import of the processing function (#1471)
 - BUILD: Python 3.10 is no longer supported; the minimum is 3.11, as for
   SurfaceTopography 1.29 (#1446)
 - BUILD: `topobank_file_processing` also builds as the distribution `topobank-
   file-processing`, for processing runtimes without topobank (#1457)
-- MAINT: Of a model that hands its runs to a task backend the custodian gives a
-  run up as lost only once it is older than the task's hard time limit
-  (`TOPOBANK_TASK_RECLAIM_AFTER`): past it no worker holds a Celery run and the
-  backend has had as long to end its run, so a run that old is dead whichever
-  runner had it, with or without an answer from the workers. A model without a
-  backend is judged by the workers alone, as before, and only the run judged
-  lost is failed, not one a forced dispatch or a redelivery started since. The
-  files of a lost run are deleted once it can no longer record (a backend run at
-  once, a Celery run once past the hard time limit, kept without one) rather
-  than by a task queued with a countdown, which a worker would hold in flight
-  for the whole wait. A deferred cleanup is remembered in the new `LostRun`
-  table, so a recompute in the meantime does not leave the lost run's files
-  behind (#1423)
+- MAINT: The custodian gives a run of a task backend up as lost only once it is
+  older than the task's hard time limit, and deletes its files once it can no
+  longer record (#1423)
 - MAINT: The inspection result of a processing backend is of version 2: its
   `derived` holds an entry per processing step (#1426)
 - MAINT: The processing code that needs no Django is a package of its own,
@@ -224,17 +150,14 @@ trailing period.
 - BUG: A new management command repairs the attachments of datasets published before
   February 2025, which could not be listed
 - ENH: `TOPOBANK_WORKFLOW_DISPATCHER` names a callable that every submit path
-  hands a pending `WorkflowResult` to (`dispatch_workflow`), so a deployment
-  can run some workflows outside Celery; unset, workflows are submitted to
-  Celery as before. A path that does not import fails Django's system checks
-- ENH: `ManifestSet.register_stored_files` adds manifests for files already
-  in storage, without copying them, for a workflow run elsewhere that writes
-  its outputs straight into storage. Keys and file names must be relative
-  paths with no `.` or `..` segment, and an empty folder prefix admits no key
-- BUG: The dataset custodian skips measurements and datasets protected by a
-  downstream RESTRICT foreign key instead of aborting, so one protected row
-  no longer stops every soft-deleted dataset from being purged;
-  `delete_tolerating_restrict` moves to `topobank.taskapp.utils`
+  hands pending workflows to, so a deployment can run some workflows outside
+  Celery
+- ENH: `ManifestSet.register_stored_files` adds manifests for files already in
+  storage without copying them, for workflows run elsewhere that write straight
+  into storage
+- BUG: The dataset custodian skips rows protected by a downstream RESTRICT
+  foreign key, so one protected row no longer stops all soft-deleted datasets
+  from being purged
 
 # 1.73.0 (2026-10-14)
 
@@ -246,65 +169,32 @@ trailing period.
 
 # 1.72.0 (2026-09-10)
 
-- ENH: `topobank.files.upload.get_upload_instructions` presigns a direct-to-S3
-  POST for any user-uploaded `Manifest`. The policy carries the size ceiling
-  and the stored content type, so storage enforces both: measurements (`raw`)
-  are capped by `TOPOBANK_MAX_MEASUREMENT_UPLOAD_BYTES` (default 5 GiB, the
-  S3 single-object limit) and stored as `binary/octet-stream`; attachments
-  (`att`) are capped by `TOPOBANK_MAX_ATTACHMENT_UPLOAD_BYTES` (default
-  100 MiB) and stored as the type their extension maps to in
-  `TOPOBANK_INLINE_PREVIEW_TYPES`, or `TOPOBANK_OPAQUE_CONTENT_TYPE` otherwise.
-  `TOPOBANK_UPLOAD_EXPIRE_SECONDS` and `TOPOBANK_MAX_ATTACHMENTS_PER_SURFACE`
-  round out the settings, and all six are documented in
-  `docs/configuration.rst`
-- ENH: New `topobank.settings.defaults` module holds the default value of every
-  `TOPOBANK_*` setting, so a fallback is one named constant rather than a
-  literal repeated at the point of use. A deployment defines only the settings
-  it wants to change
-- ENH: `Manifest` carries a `note`, `size_bytes` and `content_type`, the three
-  fields a user-uploaded attachment needs: a user's own annotation, the size the
-  client reported before uploading (overwritten from storage on confirmation) and
-  the MIME type the stored object is served with, which decides whether a bare
-  presigned GET renders inline. All three survive `Surface.deepcopy()` (#1400)
-- ENH: Attachments (`kind="att"`) are stored under the `uploads/` prefix like raw
-  datafiles, so the storage-upload webhook confirms them instead of relying on
-  the client calling back; a client that died after the bytes landed no longer
-  leaves an orphaned object. The `kind` documentation now records that the field
-  distinguishes *who produced the file*: `raw` and `att` are uploaded by a
-  person, `der` is written by the system (#1400)
+- ENH: `get_upload_instructions` presigns a direct-to-S3 POST for any user
+  upload; storage enforces its size limit and content type, set by settings
+  documented in `docs/configuration.rst`
+- ENH: `topobank.settings.defaults` holds the default of every `TOPOBANK_*`
+  setting; a deployment defines only the settings it changes
+- ENH: `Manifest` carries a `note`, `size_bytes` and `content_type`, the fields
+  a user-uploaded attachment needs; all three survive `Surface.deepcopy()`
+  (#1400)
+- ENH: Attachments are stored under `uploads/` like raw datafiles, so the
+  storage webhook confirms them and a client that dies after uploading leaves no
+  orphaned object (#1400)
 - API: Presigned PUT uploads are gone, and with them the `UPLOAD_METHOD`
   setting and the `TOPOBANK_UPLOAD_METHOD` environment variable
-- API: The `USE_S3_STORAGE` setting is gone; it was a second source of truth for
-  something the configured storage already knows. `get_upload_instructions` now
-  asks the storage whether it can be presigned against and still returns `None`
-  when it cannot, and `Manifest.finish_upload` drops its non-S3 branch, since
-  the route that finished an upload through Django no longer exists and the
-  lookup it guarded works on any backend. The storage backend is configured
+- API: The `USE_S3_STORAGE` setting is gone; the storage backend is configured
   through `STORAGES["default"]["BACKEND"]` alone
-- BUG: The memory guard learned its bytes-per-point coefficients from raw peak
-  RSS, which includes the several hundred MB that the interpreter, Django and
-  the scientific libraries occupy before any data is loaded. A completed run on
-  a subject of a few hundred points therefore taught it *megabytes* per point,
-  and once such runs entered the learning window, every following analysis of
-  that workflow was refused with a TB-scale prediction regardless of its actual
-  size (#1393). Coefficients are now learned with an assumed process baseline
-  (`TOPOBANK_ANALYSIS_MEMORY_BASELINE`, added back when predicting) subtracted,
-  and only from subjects of at least `TOPOBANK_ANALYSIS_MEMORY_MIN_POINTS` grid
-  points, which bounds what an error in the assumed baseline can contribute
-- BUG: Deleting a workflow result whose `permissions` is `None` no longer raises
-  `AttributeError` in `post_delete_analysis`, and its folder and stored files are
-  still removed; the same applied to deleting a measurement that cascades into
-  such a result (#1399)
-- ENH: The custodian fails workflow results whose task was dispatched but that
-  are still pending past `TOPOBANK_ANALYSIS_PENDING_HORIZON` (default 7 days).
-  Such a row's message is gone - acknowledged by a worker that died with it,
-  dropped in a broker restart, or revoked - and neither the lost-task reaper
-  (which only trusts worker answers about *started* tasks) nor the
-  launch-failure sweep (which only covers rows that never got a task id) would
-  ever move it
-- ENH: Workflow results carry a soft-delete stamp (`deleted_at`/`deleted_by`),
-  mirroring datasets and measurements, and the custodian hard-deletes stamped
-  rows once their `TOPOBANK_DELETE_DELAY` retention window has closed
+- BUG: The memory guard subtracts a process baseline before learning bytes per
+  point, so small runs no longer make it refuse every later analysis with a
+  TB-scale estimate (#1393)
+- BUG: Deleting a workflow result whose `permissions` is `None`, directly or
+  with its measurement, no longer raises `AttributeError` and removes its stored
+  files (#1399)
+- ENH: The custodian fails workflow results still pending
+  `TOPOBANK_ANALYSIS_PENDING_HORIZON` (default 7 days) after dispatch, whose
+  task message was lost
+- ENH: Workflow results are soft-deleted like datasets and measurements, and
+  hard-deleted by the custodian after `TOPOBANK_DELETE_DELAY`
 - ENH: Datasets and measurements record who soft-deleted them (`deleted_by`),
   so a recycle-bin view can report who deleted what while the objects are
   still recoverable
@@ -312,45 +202,24 @@ trailing period.
 - ENH: `UserFactory(create_orcid_account=False)` builds a user without an ORCID
   iD, for testing behaviour that depends on the identity a user signed in with.
   The factory previously always attached one
-- MAINT: CI runs its S3 tests against SeaweedFS instead of Minio, which is the
-  S3 implementation the development stack uses. The bucket is created with
-  `boto3` instead of a separately downloaded `mc` client
-- TST: The test settings are defined once. There were two near-identical copies,
-  `topobank/test_settings.py` and a top-level `test_settings.py`, and only the
-  latter is what `DJANGO_SETTINGS_MODULE=test_settings` resolves to. The storage
-  configuration had been added to the former, so the S3 job ran the whole suite
-  against `FileSystemStorage` and never executed the direct-to-object-store upload
-  path. The package module is now the definition and the top-level one re-exports
-  it, so the two cannot drift again
-- BUILD: Dropped four unmaintained dependencies. `backports.entry-points-selectable`
-  backports an API that is in the standard library on every Python we support,
-  `dj-inmemorystorage` (last release 2020) and `py` (retired, and no longer a
-  pytest dependency) were declared but never imported, and `mergedeep` (dormant
-  since 2021) is replaced by a local recursive merge in `analysis.utils`
-- BUILD: `django-notifications-hq` is pinned to a commit instead of tracking the
-  default branch, so a build no longer depends on what upstream master happens to
-  be at install time. Renovate cannot see `git+https` references, so a custom
-  manager now tracks that commit; it is deliberately not applied to the
-  `django-tagulous` fork pin, whose commit is ahead of that fork's default branch
-- BUILD: Removed the `urllib3`, `lxml`, `jinja2`, `cryptography`, `Pillow`,
-  `sqlparse` and `pyjwt` lower bounds. They carried 2020-2023 CVE mitigations that
-  every currently resolvable version satisfies, and none of them are imported
-  directly, so they read as active security controls while constraining nothing.
-  Raised the `django-allauth` floor to the major version actually in use and
-  dropped the undocumented `Sphinx` upper cap
+- MAINT: CI runs its S3 tests against SeaweedFS, as the development stack does,
+  instead of Minio
+- TST: The test settings are defined once; the S3 job had run against
+  `FileSystemStorage` because the storage configuration was in an unused copy
+- BUILD: Dropped four unused or unmaintained dependencies:
+  `backports.entry-points-selectable`, `dj-inmemorystorage`, `py` and
+  `mergedeep`
+- BUILD: `django-notifications-hq` is pinned to a commit, tracked by Renovate,
+  instead of following upstream's default branch
+- BUILD: Removed obsolete lower bounds of indirect dependencies (`urllib3`,
+  `lxml`, `jinja2`, `cryptography`, `Pillow`, `sqlparse`, `pyjwt`) and the
+  `Sphinx` cap; raised the `django-allauth` floor
 - TST: The test settings honor `STORAGE_BACKEND` and `TOPOBANK_UPLOAD_METHOD`
-  again, and derive `USE_S3_STORAGE` from the configured backend. Both were
-  hardcoded, so the S3 configuration in CI had no effect and every job silently
-  ran against `FileSystemStorage`
-- TST: `test_analysis_container_uses_spooled_temporary_file_with_setting` checks
-  that the container requests its spool size, rather than that it is the only
-  caller of `tempfile.SpooledTemporaryFile`. The S3 storage backend spools the
-  files it reads, so it also shows up in the globally patched mock
-- DOC: Authentication is documented by the site that implements it, not here.
-  `docs/orcid.rst` and the provider fixture templates moved to ce-ui, and the
-  installation, deployment and publishing documents now describe what topobank
-  requires -- a user model and, for social sign-in, a `socialaccount.socialapp`
-  row -- without naming a provider
+  again, so the S3 configuration in CI takes effect
+- TST: The spooled-file test of the analysis container checks the container's
+  own spool size, so the S3 backend's spooling no longer breaks it
+- DOC: Authentication is documented by the site that implements it; the ORCID
+  documentation and provider fixtures moved to ce-ui
 
 # 1.71.0 (2026-08-03)
 
@@ -367,32 +236,20 @@ trailing period.
   disappeared instead of leaving them "running" forever
 - ENH: Analyses predicted to exceed `TOPOBANK_ANALYSIS_MEMORY_BUDGET` fail with
   an explanatory message instead of being killed by the OOM killer
-- BUILD: Anchored the `data/` pattern in `.gitignore` to the repository root; it
-  matched `topobank/testing/data/` and kept the test fixtures out of the wheel,
-  which a `force-include` worked around. That workaround is removed, since it now
-  adds every file of that directory a second time and fails the build
-- BUG: `has_undefined_data` describes the measured data again. It was read from
-  the filtered topography, which reports no undefined data by definition once
-  filling is enabled, so enabling filling erased the very information the fill
-  mode was chosen in response to
-- TST: `Topography1DFactory` and `Topography2DFactory` now build measurements in
-  `task_state` SUCCESS, which is what their `refresh_cache()` call actually
-  performs. Pass `task_state` to build a measurement in another state. Previously
-  the resulting state was an artifact of save ordering and the two factories
-  disagreed (`pending` vs `success`), because only one of them sets
-  `skip_postgeneration_save`
+- BUILD: The test fixtures are in the wheel again: `data/` in `.gitignore` is
+  anchored to the repository root, and the `force-include` workaround is removed
+- BUG: `has_undefined_data` describes the measured data again, not the filtered
+  topography, which reports no undefined data once filling is enabled
+- TST: `Topography1DFactory` and `Topography2DFactory` build measurements in
+  `task_state` SUCCESS; pass `task_state` for another state
 
 # 1.70.1 (2026-08-02)
 
-- BUG: Every analysis failed with `get() returned more than one Version` once two
-  workers had concurrently registered the same dependency version. `Version` was
-  guarded by a `unique_together` over nullable `micro`/`extra` columns, and
-  PostgreSQL treats NULLs as distinct in a UNIQUE constraint, so the guard never
-  applied to ordinary release numbers (`1.70.0` parses to `extra=None`)
-- MAINT: `Version` uniqueness is now a `UniqueConstraint` with
-  `nulls_distinct=False` (requires PostgreSQL 15+); a data migration merges
-  pre-existing duplicates and repoints `Configuration.versions` at the surviving
-  rows
+- BUG: Analyses no longer fail with `get() returned more than one Version` after
+  two workers registered the same dependency version concurrently
+- MAINT: `Version` uniqueness is a `UniqueConstraint` with
+  `nulls_distinct=False` (PostgreSQL 15+); a migration merges existing
+  duplicates
 - MAINT: `get_package_version` tolerates duplicate `Version` rows left behind by
   older databases instead of failing the task
 
@@ -415,9 +272,8 @@ trailing period.
 
 - ENH: Workflow task time limits are read from the `CELERY_TASK_SOFT_TIME_LIMIT` /
   `CELERY_TASK_TIME_LIMIT` settings (falling back to a 6-hour hard limit)
-- ENH: Persist per-stage task timing (`task_timer`) when a workflow fails —
-  previously only successful runs recorded it, so timeouts (e.g.
-  `SoftTimeLimitExceeded`) left no way to tell which stage consumed the budget
+- ENH: Persist per-stage task timing when a workflow fails, so a timeout shows
+  which stage used up the budget
 
 # 1.69.2 (2026-07-22)
 
@@ -1076,11 +932,8 @@ trailing period.
   analysis collection
 - MAINT: Close figures after generating plots from 1D
   measurements (#898)
-- MAINT: Added plugin system, moved statistical analysis 
-  functions and contact mechanics to individual plugins
-  (topobank-statistics, topobank-contact), allows to 
-  add other functionality via plugins without changing the
-  main application
+- MAINT: Added a plugin system; statistical analyses and contact mechanics moved
+  to the plugins topobank-statistics and topobank-contact
 - MAINT: Update for package SurfaceTopography (#911,#923)
 - MAINT: Update for package ContactMechanics (#872)
 - MAINT: Update of django because of security issue
@@ -1122,11 +975,8 @@ trailing period.
 
 ## 0.90.2 (2022-07-11)
 
-- MAINT: Multiple performance fixes, in particular by a) reducing redundant
-  SQL queries by either combining queries of filtering in memory and b)
-  reducing storage requests (from the Django backend) by only loading the
-  plot metadata and not the plot results when preparing the plot in the
-  Django backend (#841, #847, #851)
+- MAINT: Performance fixes: fewer redundant SQL queries, and only plot metadata,
+  not plot results, are loaded when preparing plots (#841, #847, #851)
 - MAINT: Automatically create 'topobank-dev' bucket in Minio S3 of the
   development Docker environment (local.yml)
 - MAINT: Security updates for django and lxml
@@ -1219,10 +1069,8 @@ trailing period.
 
 ## 0.18.0 (2022-01-14)
 
-- ENH: Improved performance of visualization of image maps
-  for displaying 2D measurements and in contact mechanics,
-  now images of different details levels are calculated 
-  in advance using DeepZoom (#679)
+- ENH: Faster display of 2D measurements and contact mechanics maps, with images
+  at several levels of detail precomputed using DeepZoom (#679)
 - ENH: Improved layout of surface list of Find&Select tab
   (#757)
 - ENH: Improved layout of contact mechanics analyses
@@ -1282,12 +1130,8 @@ trailing period.
 
 ## 0.16.0 (2021-10-18)
 
-- ENH: Enhanced search by supporting "weblike" search 
-  expressions; now the search term is interpreted as
-  phrases combined by 'AND'; also logical expressions 
-  with OR and - for NOT can be used; change: only 
-  topographies matching the search expression are 
-  displayed underneath surfaces from now on (#701)
+- ENH: Web-like search: phrases are combined by AND, with OR, and - for NOT;
+  only topographies matching the search are shown under their surfaces (#701)
 - ENH: Reliability analysis for scanning probe data (#83)
 - ENH: Scale-dependent curvature (#586)
 - ENH: Added links to GitHub discussions (#722)
@@ -1327,12 +1171,8 @@ trailing period.
 
 ## 0.15.0 (2021-08-05)
 
-- ENH: Added entry for instrument details for
-  measurements (name, instrument type and parameters);
-  specific parameters are saved in JSON field
-  depending on instrument type, default type
-  or all measurements is 'undefined'; this data will
-  be used later for reliability analysis (#620)
+- ENH: Instrument details for measurements (name, instrument type and
+  type-specific parameters), for later reliability analysis (#620)
 - ENH: Enhanced layout of XLSX files with analysis
   data for analysis functions Height/Slope/Curvature 
   Distribution, Power Spectrum, Autocorrelation, 
@@ -1468,13 +1308,8 @@ trailing period.
 
 ## 0.10.0 (2021-03-31)
 
-- added surface analyses which calculates an average
-  over all topographies of a surface; implemented
-  for analysis functions "Power Spectrum", 
-  "Autocorrelation", and "Variable Bandwidth"; 
-  using a more generic analysis model in the backend 
-  where not only a topography can be subject to an 
-  analysis but also a surface or later other objects (#365, #602)
+- added surface analyses averaging over all topographies of a surface, for
+  "Power Spectrum", "Autocorrelation" and "Variable Bandwidth" (#365, #602)
 - added analysis function "Scale-dependent Slope",
   which also calculates an average over a surface (#403)  
 - added surface name to tooltip in plots, such that
@@ -1674,9 +1509,9 @@ This release mainly implements a redesign of the user interface.
   be loaded earlier now show error message and a mailto link
   in order to report the issue (#416)
 - format detection is only done once file has been uploaded (#412)
-- added collection of anonymous usage statistics in local database
-  (#147, #427, #431); a non-personal overview with aggregated values per day
-  can be exported via the management command "export_usage_statistics" 
+- added collection of anonymous usage statistics in the local database; the
+  management command "export_usage_statistics" exports daily aggregates (#147,
+  #427, #431)
 - make sure there is no intermediate login page when pressing
   on colored boxes on welcome page (#423)
 - upgrade to Django 2.2.9 (#417) 
@@ -1746,10 +1581,8 @@ This release mainly implements a redesign of the user interface.
 - surfaces and topographies can now be tagged (#52)
 - hierachical tags can be used when inserting slashes in the tag name, 
   e.g. "projects/big/part_one" (#266)
-- replaced view of surfaces by cards with a tree widget, either listing
-  all surfaces with topographies, or listing all top level tags which build 
-  the main branches of a tag tree; all entries can be searched by name,
-  description and tags (#304,#266)  
+- replaced the surface cards by a tree widget listing surfaces with topographies
+  or the tag tree, searchable by name, description and tags (#304, #266)
 - search tree can be filtered by sharing state and category (#185)   
 - using checkboxes for selecting analysis functions (#271)
 - failed analyses are retriggered now when requested again (#371)
@@ -1780,10 +1613,9 @@ This release mainly implements a redesign of the user interface.
            
 - plotting now line scans with lines; symbols are also used
   if no more than 100 points (#312)
-- internal change: analyses are now saved for every combination of topography,
-  function and arguments; for each user a specific combination
-  is shown; one benefit is if user selects already known parameters,
-  the result is immediately there (#208)
+- internal change: analyses are saved for every combination of topography,
+  function and arguments, so known parameters show their result immediately
+  (#208)
 - workaround for missing points in PSD plots (#356)   
   
   
@@ -1791,12 +1623,9 @@ This release mainly implements a redesign of the user interface.
 
 - fixed sheet names for XLSX download of analysis data (#39,#77)
 - fixed version numbers for used dependencies, they are tracked now (#176)
-- tab "Warnings" instead of "Failures", incompatible topographies
-  for an analysis function is shown as information in a blue box;
-  hint about translucent points are shown as warning in a yellow box;
-  exceptions in analyses are now shown as error, together with a link
-  which makes it easy to send a bug report as e-mail with detailed 
-  information (#230)
+- tab "Warnings" instead of "Failures": incompatible topographies show as
+  information, translucent points as warning, analysis exceptions as error with
+  a bug report link (#230)
 - extended management command "trigger_analyses" such that failed
   analyses can be retriggered
 - ported backend to use newer PyCo version 0.51.1 (#289),
