@@ -613,7 +613,7 @@ class TaskStateModel(models.Model):
             extra_kwargs = {}
             timer = None
             if 'timer' in sig.parameters:
-                timer = Timer(str(self.task_id))
+                timer = Timer()
                 extra_kwargs['timer'] = timer
             if 'progress_recorder' in sig.parameters:
                 extra_kwargs['progress_recorder'] = ProgressRecorder(celery_task)

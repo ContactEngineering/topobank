@@ -39,7 +39,7 @@ class TestImplementation(WorkflowImplementation):
     def topography_implementation(self, analysis, progress_recorder=None, timer=None):
         topography = analysis.subject
         if timer is None:
-            timer = Timer("test_implementation")
+            timer = Timer()
         if progress_recorder:
             progress_recorder.set_progress(1, 2, "Hello from the test topography workflow!")
         with timer("save_file1"):
