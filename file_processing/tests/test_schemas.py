@@ -182,23 +182,6 @@ def test_a_request_holds_only_what_it_knows():
         schemas.ProcessingRequest.model_validate(data)
 
 
-@pytest.mark.parametrize(
-    "model, name",
-    [
-        (schemas.ProcessingRequest, "request.json"),
-        (schemas.RunReport, "report.json"),
-        (schemas.DerivedIndex, "index.json"),
-    ],
-)
-def test_the_dict_form_is_deprecated(model, name):
-    data = json.loads(_text(name))
-
-    with pytest.deprecated_call():
-        read = model.from_dict(data)
-    with pytest.deprecated_call():
-        assert read.to_dict() == data
-
-
 def test_what_was_written_before_the_data_version_is_read():
     """By runners from before it was handed back: the version is unknown."""
     request = json.loads(_text("request.json"))

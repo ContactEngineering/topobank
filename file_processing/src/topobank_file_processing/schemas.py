@@ -21,7 +21,6 @@ import datetime
 import hashlib
 import json
 import posixpath
-import warnings
 from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple
 
 import pydantic
@@ -93,29 +92,13 @@ def _canonical(value):
     return value
 
 
-class _DictAliases:
-    """`to_dict` and `from_dict` of the contract classes before they were
-    pydantic models. Deprecated."""
-
-    def to_dict(self):
-        """Deprecated: `model_dump(mode="json")`."""
-        warnings.warn("Use model_dump(mode='json').", DeprecationWarning, stacklevel=2)
-        return self.model_dump(mode="json")
-
-    @classmethod
-    def from_dict(cls, data):
-        """Deprecated: `model_validate`."""
-        warnings.warn("Use model_validate().", DeprecationWarning, stacklevel=2)
-        return cls.model_validate(data)
-
-
 #: The validation context of what is read rather than built in Python
 _READ = "topobank_file_processing.read"
 
 
 class _Versioned(pydantic.BaseModel):
     """A contract class with a `version`: required in what is read
-    (`model_validate`, `model_validate_json`, `from_dict`), also in a result
+    (`model_validate`, `model_validate_json`), also in a result
     read as part of a report, so that JSON of no version is refused; the
     current one where the class is built in Python."""
 
@@ -319,7 +302,7 @@ _IndexStepDict = _shaped(StepRecord, "A folder index has a malformed step")
 #
 
 
-class InspectionParameters(_DictAliases, pydantic.BaseModel):
+class InspectionParameters(pydantic.BaseModel):
     """What an inspection needs to know about a measurement besides its file.
 
     The measurement's own values (as the database holds them when processing is
@@ -381,7 +364,7 @@ class InspectionParameters(_DictAliases, pydantic.BaseModel):
         return self._digest(type(self).model_fields)
 
 
-class InspectionResult(_DictAliases, _Versioned):
+class InspectionResult(_Versioned):
     """What an inspection found, and the derived files it wrote.
 
     `fields` holds the measurement's fields the inspection determined, by name
@@ -484,7 +467,7 @@ class InspectionResult(_DictAliases, _Versioned):
 #
 
 
-class ProcessingRequest(_DictAliases, _Versioned):
+class ProcessingRequest(_Versioned):
     """What a run needs: which data file to read, with which parameters, and
     the folder its files go to.
 
@@ -555,7 +538,7 @@ class MeasurementRef(pydantic.BaseModel):
         )
 
 
-class RunReport(_DictAliases, _Versioned):
+class RunReport(_Versioned):
     """What a run hands back, and stores as `RESULT_FILENAME` in its folder.
 
     `result` holds what the inspection found and the files the run wrote, all
@@ -614,7 +597,7 @@ class RunReport(_DictAliases, _Versioned):
         return self.model_dump() == other.model_dump()
 
 
-class DerivedIndex(_DictAliases, _Versioned):
+class DerivedIndex(_Versioned):
     """The index of a derived folder, stored in it as `INDEX_FILENAME`.
 
     `files` lists the folder's files, each `{"filename", "key", "size",

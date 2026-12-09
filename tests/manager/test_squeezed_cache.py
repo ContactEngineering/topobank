@@ -217,7 +217,7 @@ def test_a_run_hands_back_the_version_it_was_given():
     topo = _fresh(topo)
     request = topo.processing_request(topo.processing_folder("run"))
     assert request.data_version == 2
-    assert request.to_dict()["data_version"] == 2
+    assert request.model_dump(mode="json")["data_version"] == 2
 
 
 @pytest.mark.django_db
