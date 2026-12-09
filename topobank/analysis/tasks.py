@@ -705,7 +705,7 @@ def execute_workflow(
     # block durations were recorded before the exception (Timer records in a
     # finally, so an interrupted block — e.g. a SoftTimeLimitExceeded mid
     # LOO fold — still leaves its partial duration behind).
-    timer = Timer(str(self.request.id))
+    timer = Timer()
     try:
         # Refuse an analysis that cannot fit before allocating anything. The
         # alternative is the OOM killer removing this process mid-computation,
