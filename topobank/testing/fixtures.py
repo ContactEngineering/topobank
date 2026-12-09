@@ -324,7 +324,7 @@ def simple_surface():
         def __init__(self, t):
             self._t = t
 
-        def topography(self):
+        def read(self):
             return self._t
 
     class WrapRequest:

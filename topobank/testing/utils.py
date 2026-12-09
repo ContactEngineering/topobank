@@ -221,8 +221,8 @@ class FakeTopographyModel:
     name: str = "mytopo"
     is_periodic: bool = False
 
-    def topography(self):
-        """Return low level topography."""
+    def read(self):
+        """Return low level topography, as `Topography.read` does."""
         return self.t
 
 
