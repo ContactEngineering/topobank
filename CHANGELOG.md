@@ -21,14 +21,12 @@ trailing period.
 - API: A subclass of `TaskStateModel` that declares its own `Meta` must extend
   `TaskStateModel.Meta`, or its default manager becomes `all_objects`, which
   holds every row (#1423, #1426)
-- API: `TOPOBANK_PROCESSING_STORAGE_PREFIX` defaults to `derived`;
-  `DjangoStorage` replaces `StorageWriter` (#1458)
+- API: `TOPOBANK_PROCESSING_STORAGE_PREFIX` defaults to `derived` (#1458)
 - API: `TOPOBANK_PROCESSING_STEPS` defaults to `["squeezed"]`; `thumbnail` and
   the new step `pyramid` are opt-in, and JPEG deep zoom images are a step of the
   deployment (#1458)
 - API: Processing backends are functions `submit(request)` handed the request as
-  JSON, and report through `backends.record_report`; `backend(topography,
-  task_id)` is deprecated (#1460)
+  JSON, and report through `backends.record_report` (#1460, #1475)
 - API: Every squeezed datafile is out of date after this release;
   `reprocess_outdated` renews them, and `Topography.read` keeps reading them
   until then (#1461)
@@ -38,6 +36,11 @@ trailing period.
   use `derived_file(name)` or `thumbnail_file()` (#1463)
 - API: The `to_dict` and `from_dict` methods of the processing contract classes
   are removed; use `model_dump(mode="json")` and `model_validate` (#1465)
+- API: `detrend_parameters`, `get_topography_reader`, `undefined_data_fraction`
+  and `IncompleteMetadataError` are imported from `topobank_file_processing`,
+  no longer from `topobank.manager.utils` and `topobank.taskapp.models` (#1475)
+- API: `Topography.make_squeezed` takes no `save` argument; the squeezed
+  datafile is always saved (#1475)
 - ENH: Processing is split into an inspection, which reads the data file and
   writes the derived files, and the recording of its result, so the inspection
   can run in another process (#1423, #1426)
@@ -143,7 +146,7 @@ trailing period.
 - MAINT: The inspection result of a processing backend is of version 2: its
   `derived` holds an entry per processing step (#1426)
 - MAINT: The processing code that needs no Django is a package of its own,
-  `topobank_file_processing`; the names in `topobank.manager` are kept (#1457)
+  `topobank_file_processing` (#1457, #1475)
 
 # 1.74.0 (2026-11-24)
 
