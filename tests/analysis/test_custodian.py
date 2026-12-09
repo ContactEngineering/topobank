@@ -63,6 +63,26 @@ def test_deletes_long_deprecated_unnamed_result_with_subject():
 
 
 @pytest.mark.django_db
+def test_deletes_long_deprecated_results_one_of_which_has_no_permission_set():
+    """A result without a permission set does not abort the batch (#1478)."""
+    without = TopographyAnalysisFactory()
+    other = TopographyAnalysisFactory()
+    WorkflowResult.objects.filter(pk=without.pk).update(permissions=None)
+    for analysis in (without, other):
+        _set_unmanaged_fields(
+            analysis,
+            deprecation_time=timezone.now()
+            - settings.TOPOBANK_ANALYSIS_DELETE_DELAY
+            - datetime.timedelta(days=1),
+        )
+    assert without.permissions_id is None
+
+    periodic_cleanup()
+
+    assert not WorkflowResult.objects.filter(pk__in=[without.pk, other.pk]).exists()
+
+
+@pytest.mark.django_db
 def test_deletes_deprecated_result_linked_only_through_surfaces():
     # A result linked to several surfaces (and to no subject) used to show
     # up once per surface in the purge's join; it must be deleted once.
