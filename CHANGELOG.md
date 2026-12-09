@@ -41,6 +41,11 @@ trailing period.
   no longer from `topobank.manager.utils` and `topobank.taskapp.models` (#1475)
 - API: `Topography.make_squeezed` takes no `save` argument; the squeezed
   datafile is always saved (#1475)
+- API: `Topography.topography`, an alias of `Topography.read`, is removed
+  (#1475)
+- API: `Topography.make_deepzoom` and `DZIGenerationException` are removed;
+  JPEG deep zoom images are a step of the deployment (#1475)
+- API: `get_workflow_names` takes no `user` argument (#1475)
 - ENH: Processing is split into an inspection, which reads the data file and
   writes the derived files, and the recording of its result, so the inspection
   can run in another process (#1423, #1426)

@@ -74,7 +74,7 @@ class ContainerProxy(collections.abc.Iterator):
         return ContainerProxy(self._obj)
 
     def __next__(self):
-        return next(self._iter).topography()
+        return next(self._iter).read()
 
 
 def reasonable_bins_argument(topography):

@@ -158,11 +158,11 @@ def test_call_topography_method_multiple_times(two_topos):
     #
     # coeffs should not change in between calls
     #
-    st_topo = topo.topography(allow_squeezed=False)
+    st_topo = topo.read(allow_squeezed=False)
 
     coeffs_before = st_topo.coeffs
     scaling_factor_before = st_topo.parent_topography.height_scale_factor
-    st_topo = topo.topography(allow_squeezed=False)
+    st_topo = topo.read(allow_squeezed=False)
 
     assert st_topo.parent_topography.height_scale_factor == scaling_factor_before
     assert (st_topo.coeffs == coeffs_before).all()
@@ -396,7 +396,7 @@ def test_squeezed_datafile(
     assert topo.detrend_mode == detrend_mode
 
     assert topo.derived_file(SQUEEZED_FILENAME)
-    st_topo = topo.topography(allow_squeezed=False)
+    st_topo = topo.read(allow_squeezed=False)
     # This was read from the original data, detrending+scaling applied
     orig_heights = st_topo.heights()
 
@@ -420,7 +420,7 @@ def test_squeezed_datafile(
     df.seek(0)
 
     #
-    # so here we know that .topography(allow_squeeze=False) return the same as loading using open_topography only
+    # so here we know that .read(allow_squeezed=False) returns the same as loading using open_topography only
     #
     # Using the squeezed data file should result in same heights
 
@@ -434,7 +434,7 @@ def test_squeezed_datafile(
     sdf.seek(0)
 
     # Also check whether this data is returned by .topography if squeezed allowed
-    st_topo_from_squeezed = topo.topography(allow_squeezed=True)
+    st_topo_from_squeezed = topo.read(allow_squeezed=True)
     assert_allclose(st_topo_from_squeezed.heights(), orig_heights)
 
     df.close()
