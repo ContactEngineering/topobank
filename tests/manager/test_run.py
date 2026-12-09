@@ -9,11 +9,21 @@ import pytest
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from topobank_file_processing import inspection
+from topobank_file_processing.files import (
+    DEEPZOOM_FILENAME,
+    RUN_FILENAMES,
+    SQUEEZED_FILENAME,
+)
+from topobank_file_processing.kinds import get_adapter
+from topobank_file_processing.schemas import (
+    DerivedIndex,
+    InspectionResult,
+    RunReport,
+    validate_report,
+)
 
 from topobank.files.models import Manifest
-from topobank.manager import processing
 from topobank.manager.models import Topography, processing_storage_prefix
-from topobank.manager.steps import DEEPZOOM_FILENAME, SQUEEZED_FILENAME
 from topobank.manager.storage import DjangoStorage, list_keys
 from topobank.settings import defaults
 from topobank.testing.factories import Topography1DFactory, Topography2DFactory
@@ -68,18 +78,18 @@ def test_the_derived_folder_holds_the_index_and_the_report_of_its_run(
     assert first["result.json"] == f"{folder}/result.json"
 
     with default_storage.open(first["index.json"]) as fobj:
-        index = processing.DerivedIndex.model_validate(json.load(fobj))
+        index = DerivedIndex.model_validate(json.load(fobj))
     assert {item["filename"]: item["key"] for item in index.files} == {
         name: key
         for name, key in first.items()
-        if name not in processing.RUN_FILENAMES
+        if name not in RUN_FILENAMES
     }
     assert set(index.steps) == set(
         topo.processing_steps.values_list("name", flat=True)
     )
     with default_storage.open(first["result.json"]) as fobj:
-        report = processing.RunReport.model_validate(json.load(fobj))
-    processing.validate_report(report)
+        report = RunReport.model_validate(json.load(fobj))
+    validate_report(report)
     assert report.measurement == topo.pk
     assert report.target == folder
     assert sorted(report.result.written_keys()) == sorted(first.values())
@@ -125,7 +135,7 @@ def test_a_measurement_without_complete_metadata_keeps_no_report(
     before = _files(topo)
 
     with mock.patch.object(
-        type(processing.get_adapter("topography-map")),
+        type(get_adapter("topography-map")),
         "channel_fields",
         return_value={"size_editable": True},
     ):
@@ -160,7 +170,7 @@ def test_a_failed_run_raises_its_own_error_and_leaves_nothing_in_storage(
 @pytest.mark.django_db
 def test_a_step_cannot_claim_a_file_of_the_run():
     topo = Topography1DFactory()
-    result = processing.InspectionResult(
+    result = InspectionResult(
         derived={
             "squeezed": {
                 "version": "1",
@@ -190,7 +200,7 @@ def test_a_result_changed_after_it_was_built_is_refused_not_coerced():
     lose their files and records."""
     topo = Topography1DFactory()
     steps = sorted(topo.processing_steps.values_list("name", "version"))
-    result = processing.InspectionResult(complete=False)
+    result = InspectionResult(complete=False)
     # Not built so: changed after
     result.complete = "false"
 
@@ -203,7 +213,7 @@ def test_a_result_changed_after_it_was_built_is_refused_not_coerced():
 @pytest.mark.django_db
 def test_the_files_of_a_run_are_confined_to_its_folder():
     topo = Topography1DFactory()
-    result = processing.InspectionResult(
+    result = InspectionResult(
         run_files=[{"filename": "result.json", "key": "derived/other/result.json"}]
     )
 
@@ -265,22 +275,6 @@ def test_django_storage_refuses_a_key_the_backend_would_change(tmp_path):
         DjangoStorage(backend).upload(str(source), key)
 
     assert not default_storage.exists(f"{key}.other")
-
-
-def test_the_writer_of_old_writes_through_django_storage(tmp_path):
-    """`StorageWriter(storage, prefix)`, as code written before `run` calls it."""
-    source = tmp_path / "file"
-    source.write_bytes(b"abc")
-    prefix = f"derived/test-django-storage/{tmp_path.name}"
-
-    writer = processing.StorageWriter(default_storage, prefix)
-    written = writer.save("mesh maps/a.nc", str(source))
-
-    assert written == {"key": f"{prefix}/mesh_maps/a.nc", "size": 3}
-    assert default_storage.exists(written["key"])
-    writer.delete()
-    assert not default_storage.exists(written["key"])
-    assert writer.keys == []
 
 
 @pytest.mark.django_db

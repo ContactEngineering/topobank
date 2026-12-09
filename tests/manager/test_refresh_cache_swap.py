@@ -1,7 +1,7 @@
 """Tests for how `refresh_cache` replaces derived files and saves its results.
 
 Reprocessing writes the new squeezed file, thumbnail and deep zoom images first
-(`processing.inspect_datafile`), saves the new references, and deletes the old
+(`inspect_datafile`), saves the new references, and deletes the old
 files only once that save has been committed (`Topography.apply_inspection`). It
 writes only the fields it changed, and nothing at all once a newer dispatch has
 taken the measurement over; the files it wrote are then deleted.
@@ -18,13 +18,13 @@ from django.contrib.contenttypes.models import ContentType
 from django.core.files.storage import default_storage
 from django.db import transaction
 from django.db.models import JSONField
-from topobank_file_processing import inspection
+from topobank_file_processing import inspection, steps
+from topobank_file_processing.files import RUN_FILENAMES, SQUEEZED_FILENAME
+from topobank_file_processing.storage import FolderWriter
 
 from topobank.files.models import Manifest, ManifestSet
-from topobank.manager import processing, steps
 from topobank.manager import storage as derived_storage
 from topobank.manager.models import Topography, processing_storage_prefix
-from topobank.manager.steps import SQUEEZED_FILENAME
 from topobank.taskapp.models import TaskRun, TaskStateModel
 from topobank.taskapp.utils import run_task, task_dispatch
 from topobank.testing.factories import Topography1DFactory, Topography2DFactory
@@ -50,14 +50,14 @@ def broker():
 def written():
     """Storage keys of every derived file an inspection writes."""
     keys = []
-    real_save = processing.FolderWriter.save
+    real_save = FolderWriter.save
 
     def save(self, name, path):
         info = real_save(self, name, path)
         keys.append(info["key"])
         return info
 
-    with mock.patch.object(processing.FolderWriter, "save", save):
+    with mock.patch.object(FolderWriter, "save", save):
         yield keys
 
 
@@ -597,7 +597,7 @@ def test_a_single_derived_file_is_written_like_an_inspection_writes_it(broker):
     topo = Topography1DFactory()
     old = squeezed_id(topo)
 
-    topo.make_squeezed(save=True)
+    topo.make_squeezed()
 
     stored = Topography.objects.get(pk=topo.pk)
     assert squeezed_id(stored) != old
@@ -650,9 +650,9 @@ def test_a_step_rerun_on_a_stale_instance_keeps_the_other_steps_files(broker):
     after = _derived_files(stored)
     # But for the index and the report of the run that wrote the first folder,
     # which describe a folder that is no more
-    assert set(processing.RUN_FILENAMES) <= set(before)
-    assert set(after) == set(before) - set(processing.RUN_FILENAMES)
-    for filename in processing.RUN_FILENAMES:
+    assert set(RUN_FILENAMES) <= set(before)
+    assert set(after) == set(before) - set(RUN_FILENAMES)
+    for filename in RUN_FILENAMES:
         assert not default_storage.exists(before.pop(filename))
     # The other steps' files are the ones written before, and still there
     for filename, key in before.items():

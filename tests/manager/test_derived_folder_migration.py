@@ -12,10 +12,10 @@ import pytest
 from django.apps import apps
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
+from topobank_file_processing.steps import SqueezedStep
 
 from topobank.files.models import Manifest
 from topobank.manager.models import ProcessingStepRecord, Topography
-from topobank.manager.steps import SqueezedStep
 from topobank.testing.factories import Topography1DFactory, Topography2DFactory
 
 migration = importlib.import_module(

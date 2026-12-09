@@ -32,8 +32,6 @@ import logging
 
 import numpy as np
 
-from .files import CANONICAL_DATAFILE_FORMAT  # noqa: F401
-
 _log = logging.getLogger(__name__)
 
 

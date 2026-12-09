@@ -14,9 +14,9 @@ small and assert several related things per test.
 """
 
 import pytest
+from topobank_file_processing.files import SQUEEZED_FILENAME
 
 from topobank.manager.models import Topography
-from topobank.manager.steps import SQUEEZED_FILENAME
 from topobank.testing.factories import UserFactory
 from topobank.testing.utils import import_container_from_url_or_skip
 

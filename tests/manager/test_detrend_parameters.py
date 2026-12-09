@@ -9,8 +9,8 @@ rather than only naming the mode.
 import numpy as np
 import pytest
 from SurfaceTopography import NonuniformLineScan, Topography, UniformLineScan
+from topobank_file_processing.metadata import detrend_parameters
 
-from topobank.manager.utils import detrend_parameters
 from topobank.testing.factories import Topography2DFactory
 
 # A tilt of 3 in x and 7 in y, and a cylindrical curvature of radius 50, on a

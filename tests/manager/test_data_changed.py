@@ -15,10 +15,11 @@ from unittest import mock
 import pytest
 from django.core.management import call_command
 from django.utils import timezone
+from topobank_file_processing.files import SQUEEZED_FILENAME
+from topobank_file_processing.steps import SqueezedStep
 
 from topobank.analysis.models import WorkflowResult
 from topobank.manager.models import Topography, post_refresh_cache
-from topobank.manager.steps import SQUEEZED_FILENAME, SqueezedStep
 from topobank.testing.factories import Topography1DFactory, Topography2DFactory
 from topobank.testing.utils import squeezed_id
 
@@ -264,7 +265,7 @@ def test_what_a_run_found_but_could_not_announce_is_announced_by_the_next():
 def test_another_version_of_the_squeezed_step_that_failed_is_announced_with_its_file():
     """The failed step's record replaces the one of the version before, so the
     run that writes the file would find nothing to compare with."""
-    from topobank.manager import steps
+    from topobank_file_processing import steps
 
     topo = Topography2DFactory(size_x=1, size_y=1)
     topo.processing_steps.filter(name="squeezed").update(version="0")
@@ -291,7 +292,7 @@ def test_another_version_of_the_squeezed_step_that_failed_is_announced_with_its_
 def test_a_squeezed_step_that_fails_again_leaves_the_change_for_its_file(analysis_of):
     """Failure, failure, success: analyses made in between are outdated by the
     run that writes the file of the new version."""
-    from topobank.manager import steps
+    from topobank_file_processing import steps
 
     topo = Topography2DFactory(size_x=1, size_y=1)
     topo.processing_steps.filter(name="squeezed").update(version="0")
@@ -320,7 +321,7 @@ def test_while_the_squeezed_step_keeps_failing_a_noted_change_stays_noted():
     waits for the step's file, so it is announced at once and stays noted until
     the file is written. The measurement's analyses are outdated once more
     than needed, rather than once too few."""
-    from topobank.manager import steps
+    from topobank_file_processing import steps
 
     topo = Topography2DFactory(size_x=1, size_y=1)
 

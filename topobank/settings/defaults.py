@@ -70,14 +70,13 @@ TOPOBANK_PROCESSING_STORAGE_PREFIX = "derived"
 #: retried attempt cannot touch the files of one that was recorded, and the run's
 #: report comes back to ``backends.record_report`` (in a worker, as it deletes
 #: the files the report replaces), or, stored as ``result.json``, to
-#: ``backends.record_result_file``. A backend of the first kind,
-#: ``backend(topography, task_id)``, is still accepted, deprecated. A run that
-#: is never recorded is failed by the custodian as lost once it is older than
-#: the task's hard time limit (see ``TOPOBANK_TASK_RECLAIM_AFTER``; the workers
-#: cannot vouch for a run the backend holds, so neither can they for a Celery
-#: run of the same model while a backend is configured), which must therefore
-#: exceed the longest a healthy run can take to end, from the hand-off through
-#: any wait before the backend runs it to the recording of its result.
+#: ``backends.record_result_file``. A run that is never recorded is failed by
+#: the custodian as lost once it is older than the task's hard time limit (see
+#: ``TOPOBANK_TASK_RECLAIM_AFTER``; the workers cannot vouch for a run the
+#: backend holds, so neither can they for a Celery run of the same model while
+#: a backend is configured), which must therefore exceed the longest a healthy
+#: run can take to end, from the hand-off through any wait before the backend
+#: runs it to the recording of its result.
 TOPOBANK_PROCESSING_BACKEND = None
 
 #: Whether runs on the backend are recorded from the report they store

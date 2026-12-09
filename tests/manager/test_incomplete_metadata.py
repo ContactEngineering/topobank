@@ -12,9 +12,10 @@ import types
 
 import pytest
 from django.test import override_settings
+from topobank_file_processing.exceptions import IncompleteMetadataError
 
 from topobank.manager.models import Topography
-from topobank.taskapp.models import IncompleteMetadataError, TaskStateModel
+from topobank.taskapp.models import TaskStateModel
 from topobank.testing.factories import ManifestFactory, SurfaceFactory
 
 # 10x10.txt is a bare matrix of numbers: readable (format 'asc'), but with no

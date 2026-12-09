@@ -6,7 +6,6 @@ storage, as a serverless function would run it on the bucket.
 
 import json
 import threading
-import warnings
 from datetime import timedelta
 from unittest import mock
 
@@ -32,10 +31,6 @@ requests = []
 def submit(request):
     """A backend as a deployment provides one: it is handed the request."""
     requests.append(request)
-
-
-def legacy_backend(topography, task_id):
-    requests.append((topography.pk, task_id))
 
 
 @pytest.fixture
@@ -99,20 +94,6 @@ def test_a_backend_is_handed_the_request(broker, backend):
     # JSON-safe
     assert json.loads(json.dumps(request)) == request
     assert broker == []
-
-
-@pytest.mark.django_db(transaction=True)
-def test_a_backend_of_the_first_kind_is_still_called(broker, backend, settings):
-    settings.TOPOBANK_PROCESSING_BACKEND = "tests.manager.test_backends.legacy_backend"
-    topo = Topography1DFactory()
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        assert run_task(Topography.objects.get(pk=topo.pk), force=True)
-
-    stored = Topography.objects.get(pk=topo.pk)
-    assert requests == [(topo.pk, str(stored.task_id))]
-    assert any(issubclass(w.category, DeprecationWarning) for w in caught)
 
 
 def test_each_attempt_writes_into_a_folder_of_its_own():

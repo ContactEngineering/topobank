@@ -5,18 +5,18 @@ import numpy as np
 import pytest
 import zarr
 from SurfaceTopography.Support.UnitConversion import get_unit_conversion_factor
+from topobank_file_processing import steps
+from topobank_file_processing.files import DEEPZOOM_FILENAME, PYRAMID_FILENAME
 
-from topobank.manager import steps
 from topobank.manager.models import Topography
-from topobank.manager.steps import DEEPZOOM_FILENAME
-from topobank.manager.utils import PYRAMID_FILENAME, render_deepzoom
-from topobank.testing.steps import DeepZoomStep
+from topobank.manager.utils import render_deepzoom
 from topobank.testing.factories import (
     ManifestFactory,
     ManifestSetFactory,
     SurfaceFactory,
     Topography2DFactory,
 )
+from topobank.testing.steps import DeepZoomStep
 
 
 @pytest.mark.django_db

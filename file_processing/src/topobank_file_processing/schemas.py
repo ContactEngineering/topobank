@@ -327,7 +327,7 @@ class InspectionParameters(pydantic.BaseModel):
     detrend_mode: str
     instrument_name: str
     instrument_parameters: Dict[str, Any]
-    #: The kind recorded on the measurement (`topobank.manager.kinds`); None
+    #: The kind recorded on the measurement (`topobank_file_processing.kinds`); None
     #: before its first inspection, which determines it
     kind: Optional[str] = None
 

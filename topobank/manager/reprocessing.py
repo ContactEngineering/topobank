@@ -16,11 +16,11 @@ written by a run that did not report the version.
 
 from django.conf import settings
 from django.db.models import Exists, F, OuterRef, Q
+from topobank_file_processing.kinds import get_adapters
+from topobank_file_processing.steps import resolve_steps, step_version
 
 from ..settings import defaults
-from .kinds import get_adapters
 from .models import ProcessingStepRecord, Topography
-from .steps import resolve_steps, step_version
 
 
 def configured_steps():

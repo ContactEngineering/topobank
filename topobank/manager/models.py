@@ -6,7 +6,6 @@ import itertools
 import json
 import logging
 import posixpath
-import warnings
 from collections import defaultdict
 from copy import deepcopy
 from typing import Any, List
@@ -38,11 +37,47 @@ from SurfaceTopography.Container.SurfaceContainer import SurfaceContainer
 from SurfaceTopography.IO import ReaderBase
 from SurfaceTopography.Metadata import InstrumentParametersModel
 from SurfaceTopography.Support.UnitConversion import length_units
+from topobank_file_processing.files import (
+    RUN_FILENAMES,
+    SQUEEZED_DATAFILE_FORMAT,
+    SQUEEZED_FILENAME,
+    THUMBNAIL_STEM,
+)
+from topobank_file_processing.handler import run
+from topobank_file_processing.inspection import missing_derived_files, run_step
+from topobank_file_processing.kinds import (
+    UnknownMeasurementKindError,
+    adapter_of_data,
+    get_adapter,
+)
+from topobank_file_processing.metadata import bandwidth_fields
+from topobank_file_processing.readers import (
+    get_topography_reader,
+    instrument_info,
+    read_topography,
+)
+from topobank_file_processing.rendering import visualization_topography
 from topobank_file_processing.schemas import (
+    DETREND_MODES,
+    FILL_UNDEFINED_DATA_MODE_NOFILLING,
+    INSPECTED_FIELDS,
+    INSTRUMENT_TYPE_CONTACT_BASED,
+    INSTRUMENT_TYPE_MICROSCOPE_BASED,
+    INSTRUMENT_TYPE_UNDEFINED,
+    InspectionParameters,
+    InspectionResult,
     MeasurementRef,
+    ProcessingRequest,
     RunReport,
     validate_report,
 )
+from topobank_file_processing.steps import (
+    BUILTIN_STEPS,
+    SqueezedStep,
+    resolve_steps,
+    step_version,
+)
+from topobank_file_processing.storage import FolderWriter
 
 from ..authorization import get_permission_model
 from ..authorization.mixins import PermissionMixin
@@ -58,35 +93,7 @@ from ..settings import defaults
 from ..taskapp.models import TaskStateModel
 from ..taskapp.utils import in_celery_worker_process, run_task
 from ..utils.timer import Timer
-from . import processing
-from .kinds import UnknownMeasurementKindError, get_adapter
-from .processing import (
-    INSPECTED_FIELDS,
-    SQUEEZED_DATAFILE_FORMAT,
-    RUN_FILENAMES,
-    DjangoStorage,
-    FolderWriter,
-    InspectionParameters,
-    InspectionResult,
-    ProcessingRequest,
-    bandwidth_fields,
-    delete_keys,
-    get_topography_reader,
-    instrument_info,
-    list_keys,
-    missing_derived_files,
-    read_topography,
-    run,
-    run_step,
-    visualization_topography,
-)
-from .steps import (
-    BUILTIN_STEPS,
-    SQUEEZED_FILENAME,
-    SqueezedStep,
-    THUMBNAIL_STEM,
-    resolve_steps,
-)
+from .storage import DjangoStorage, delete_keys, list_keys
 
 _log = logging.getLogger(__name__)
 
@@ -966,7 +973,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         False: "No undefined/missing data found.",
     }
 
-    FILL_UNDEFINED_DATA_MODE_NOFILLING = processing.FILL_UNDEFINED_DATA_MODE_NOFILLING
+    FILL_UNDEFINED_DATA_MODE_NOFILLING = FILL_UNDEFINED_DATA_MODE_NOFILLING
     FILL_UNDEFINED_DATA_MODE_HARMONIC = "harmonic"
 
     FILL_UNDEFINED_DATA_MODE_CHOICES = [
@@ -977,10 +984,10 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         ),
     ]
 
-    # In the order of `processing.DETREND_MODES`
+    # In the order of `DETREND_MODES`
     DETREND_MODE_CHOICES = list(
         zip(
-            processing.DETREND_MODES,
+            DETREND_MODES,
             [
                 "No detrending, but subtract mean height",
                 "Remove tilt",
@@ -990,9 +997,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         )
     )
 
-    INSTRUMENT_TYPE_UNDEFINED = processing.INSTRUMENT_TYPE_UNDEFINED
-    INSTRUMENT_TYPE_MICROSCOPE_BASED = processing.INSTRUMENT_TYPE_MICROSCOPE_BASED
-    INSTRUMENT_TYPE_CONTACT_BASED = processing.INSTRUMENT_TYPE_CONTACT_BASED
+    INSTRUMENT_TYPE_UNDEFINED = INSTRUMENT_TYPE_UNDEFINED
+    INSTRUMENT_TYPE_MICROSCOPE_BASED = INSTRUMENT_TYPE_MICROSCOPE_BASED
+    INSTRUMENT_TYPE_CONTACT_BASED = INSTRUMENT_TYPE_CONTACT_BASED
 
     INSTRUMENT_TYPE_CHOICES = [
         (
@@ -1185,7 +1192,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     # Derived files
     #
 
-    # The kind of measurement (`topobank.manager.kinds`), which the inspection
+    # The kind of measurement (`topobank_file_processing.kinds`), which the inspection
     # determines; null until the data file has been inspected
     kind = models.TextField(null=True, blank=True, editable=False)
 
@@ -1211,7 +1218,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     # to renew.
     derived_version = models.PositiveIntegerField(default=0, editable=False)
 
-    # The files the processing steps (`topobank.manager.steps`) derived from the
+    # The files the processing steps (`topobank_file_processing.steps`) derived from the
     # data file, all in one folder under names fixed by the steps: `squeezed.nc`,
     # `thumbnail.<format>`, `dzi.json` and `dzi_files/...`, and what else the
     # deployment's steps write. Replaced as a whole by each processing.
@@ -1490,7 +1497,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         """The file `filename` in the derived folder (see `derived`), or None.
 
         The files are named by the processing steps that write them, e.g.
-        `SQUEEZED_FILENAME` (`topobank.manager.steps`)."""
+        `SQUEEZED_FILENAME` (`topobank_file_processing.files`)."""
         if self.derived_id is None:
             return None
         return Manifest.objects.filter(
@@ -1571,7 +1578,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
 
     def _read(self, reader: ReaderBase, apply_filters: bool = True):
         """
-        Read this measurement from `reader` (see `processing.read_topography`).
+        Read this measurement from `reader` (see `read_topography`).
 
         apply_filters: bool, optional
             If True (default), the instance is detrended and corrected for
@@ -1902,7 +1909,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         try:
             return get_adapter(self.kind)
         except UnknownMeasurementKindError:
-            return processing.adapter_of_data(st_topo)
+            return adapter_of_data(st_topo)
 
     def _write_derived(self, name, st_topo):
         """Run the processing step `name` alone, as an inspection runs it, into a
@@ -2014,7 +2021,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             return
         options = self.inspection_parameters().step_options.get(step.name)
         entry = {
-            "version": processing.step_version(step, options),
+            "version": step_version(step, options),
             "required": bool(getattr(step, "required", False)),
             "error": str(exc) if exc is not None else "failed",
         }
@@ -2088,12 +2095,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             "deep zoom images",
         )
 
-    def make_squeezed(self, none_on_error=True, st_topo=None, save=False):
-        """Renew the squeezed datafile.
-
-        `save` is accepted for compatibility only: the result is always saved
-        (see `_attach_written`).
-        """
+    def make_squeezed(self, none_on_error=True, st_topo=None):
+        """Renew the squeezed datafile; the result is saved (see
+        `_attach_written`)."""
         self._rerun_step(
             "squeezed", st_topo, none_on_error, SqueezedDatafileGenerationException,
             "squeezed datafile",
@@ -2122,7 +2126,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         self.permissions.notify_users(sender, verb, description)
 
     def inspection_parameters(self, filename=""):
-        """What `processing.inspect_datafile` needs to know about this measurement.
+        """What `inspect_datafile` needs to know about this measurement.
 
         `filename` is the data file's name, which the squeezed datafile is named
         after; reading the measurement does not need it.
@@ -2720,38 +2724,6 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
 
         return self._end_backend_run(task_id, report, clean_up, check=check)
 
-    def apply_backend_result(
-        self, task_id, result=None, error=None, traceback=None, clean_up=None
-    ):
-        """End the run `task_id` with the `result` the backend found, or the
-        `error` (and `traceback`) that failed it.
-
-        Deprecated: a backend hands its report to `record_report`.
-        """
-        warnings.warn(
-            "Topography.apply_backend_result is deprecated; hand the run's report "
-            "to Topography.record_report.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        task_id = _run_id(task_id)
-        # Built unchecked: what the backend found is checked as it is recorded
-        # (`apply_inspection`), a run that failed with its derived files as well
-        report = RunReport.model_construct(
-            target=self.processing_folder(task_id),
-            result=result,
-            error=None
-            if error is None
-            else {
-                "exception_class_path": "",
-                "message": str(error),
-                "traceback": traceback or "",
-            },
-            task_id=task_id,
-            measurement=self.pk,
-        )
-        return self._end_backend_run(task_id, report, clean_up)
-
     def _end_backend_run(self, task_id, report, clean_up=None, check=None):
         """End the run `task_id` with `report` (see `record_report`), after
         `check`, which raises a ValueError for a report that is none."""
@@ -3051,7 +3023,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
 
     @property
     def adapter(self):
-        """The adapter of this measurement's kind (`topobank.manager.kinds`), or
+        """The adapter of this measurement's kind (`topobank_file_processing.kinds`), or
         None before its file has been inspected."""
         return None if self.kind is None else get_adapter(self.kind)
 
@@ -3089,7 +3061,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
 
 
 class ProcessingStepRecord(models.Model):
-    """Which version of a processing step (`topobank.manager.steps`) the derived
+    """Which version of a processing step (`topobank_file_processing.steps`) the derived
     files of a measurement are of, and whether the step succeeded.
 
     One row per measurement and step, replaced by each processing. A measurement

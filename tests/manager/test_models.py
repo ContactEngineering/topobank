@@ -12,9 +12,9 @@ from django.db.utils import IntegrityError
 from notifications.models import Notification
 from notifications.signals import notify
 from numpy.testing import assert_allclose
+from topobank_file_processing.files import SQUEEZED_FILENAME
 
 from topobank.manager.models import Surface, Tag, Topography
-from topobank.manager.steps import SQUEEZED_FILENAME
 from topobank.testing.factories import (
     SurfaceFactory,
     Topography1DFactory,

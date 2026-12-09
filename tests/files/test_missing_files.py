@@ -7,10 +7,10 @@ import pytest
 from django.core import mail
 from django.core.cache import cache
 from django.core.files.storage import default_storage
+from topobank_file_processing.files import SQUEEZED_FILENAME
 
 from topobank.files.missing import MissingFileError
 from topobank.manager.models import Topography
-from topobank.manager.steps import SQUEEZED_FILENAME
 from topobank.testing.factories import (
     ManifestFactory,
     SurfaceFactory,

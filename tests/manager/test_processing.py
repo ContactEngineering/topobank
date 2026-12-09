@@ -1,6 +1,6 @@
 """Tests for the two halves of processing a measurement.
 
-`processing.inspect_datafile` reads a data file and writes the derived files
+`inspect_datafile` reads a data file and writes the derived files
 without touching the database; `Topography.apply_inspection` records its result.
 The result is a contract between the two, which may run in different processes,
 so it survives JSON and is checked before anything of it is written.
@@ -20,15 +20,29 @@ from django.core.exceptions import ImproperlyConfigured
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.db import DatabaseError, IntegrityError, connection, transaction
+from topobank_file_processing.files import (
+    DEEPZOOM_FILENAME,
+    RUN_FILENAMES,
+    SQUEEZED_FILENAME,
+)
+from topobank_file_processing.inspection import inspect_datafile
+from topobank_file_processing.schemas import (
+    INSPECTED_FIELDS,
+    InspectionParameters,
+    InspectionResult,
+    RunReport,
+)
+from topobank_file_processing.steps import SqueezedStep
+from topobank_file_processing.storage import FolderWriter
 
 from topobank.files.models import Manifest
-from topobank.manager import processing
 from topobank.manager.models import (
     Topography,
+    _run_id,
     post_refresh_cache,
     processing_storage_prefix,
 )
-from topobank.manager.steps import DEEPZOOM_FILENAME, SQUEEZED_FILENAME, SqueezedStep
+from topobank.manager.storage import DjangoStorage, delete_keys, list_keys
 from topobank.taskapp import custodian, utils
 from topobank.taskapp.custodian import find_lost
 from topobank.taskapp.models import TaskRun, TaskStateModel
@@ -75,7 +89,7 @@ def _parameters(**values):
         instrument_parameters={},
     )
     defaults.update(values)
-    return processing.InspectionParameters(**defaults)
+    return InspectionParameters(**defaults)
 
 
 @pytest.fixture
@@ -97,11 +111,11 @@ def _inspect(topo, run=None):
     The files go to the folder of `run`, as a backend writes them, or to a fresh
     one.
     """
-    writer = processing.StorageWriter(
-        default_storage, topo.processing_folder(run or uuid.uuid4().hex)
+    writer = FolderWriter(DjangoStorage(
+        default_storage), topo.processing_folder(run or uuid.uuid4().hex)
     )
     with topo.datafile.open("rb") as source:
-        result = processing.inspect_datafile(
+        result = inspect_datafile(
             source, topo.inspection_parameters(filename=topo.datafile.filename), writer
         )
     return result, writer
@@ -118,8 +132,8 @@ def _thumbnail(result):
 
 
 #
-# The compute half: see `file_processing/tests`. What needs Django's storage or
-# the names this package keeps is tested here.
+# The compute half: see `file_processing/tests`. What needs Django's storage
+# is tested here.
 #
 
 
@@ -129,7 +143,7 @@ def test_processing_imports_without_django():
         [
             sys.executable,
             "-c",
-            "import sys, topobank.manager.processing; "
+            "import sys, topobank_file_processing.handler; "
             "print(sorted(m for m in ('celery', 'django') if m in sys.modules))",
         ],
         env=env,
@@ -142,8 +156,8 @@ def test_processing_imports_without_django():
 
 
 def test_the_written_names_are_cleaned_like_uploads(tmp_path):
-    writer = processing.StorageWriter(
-        default_storage, f"{processing_storage_prefix()}/{uuid.uuid4().hex}"
+    writer = FolderWriter(DjangoStorage(
+        default_storage), f"{processing_storage_prefix()}/{uuid.uuid4().hex}"
     )
     path = tmp_path / "squeezed.nc"
     path.write_bytes(b"netcdf")
@@ -191,14 +205,14 @@ def test_the_derived_files_are_referenced_where_they_were_written(broker, writte
 @pytest.fixture
 def written():
     keys = []
-    real_save = processing.FolderWriter.save
+    real_save = FolderWriter.save
 
     def save(self, name, path):
         info = real_save(self, name, path)
         keys.append(info["key"])
         return info
 
-    with mock.patch.object(processing.FolderWriter, "save", save):
+    with mock.patch.object(FolderWriter, "save", save):
         yield keys
 
 
@@ -310,14 +324,42 @@ def test_a_result_is_checked_before_anything_is_written(broker, tamper):
 backend_calls = []
 
 
-def recording_backend(topography, task_id):
+def recording_backend(request):
+    topography = Topography.objects.get(pk=request["measurement"])
     backend_calls.append(
-        (topography.pk, task_id, topography.task_state, connection.in_atomic_block)
+        (
+            topography.pk,
+            request["task_id"],
+            topography.task_state,
+            connection.in_atomic_block,
+        )
     )
 
 
-def refusing_backend(topography, task_id):
+def refusing_backend(request):
     raise OSError("function not found")
+
+
+def _record(topo, task_id, result=None, error=None, traceback=None, clean_up=None):
+    """End the run `task_id` of `topo` with the `result` the backend found, or
+    the `error` (and `traceback`) that failed it, as `Topography.record_report`
+    does, but from no report of a run: the result is checked as it is recorded,
+    and the report is built unchecked, so that what is refused is the result."""
+    task_id = _run_id(task_id)
+    report = RunReport.model_construct(
+        target=topo.processing_folder(task_id),
+        result=result,
+        error=None
+        if error is None
+        else {
+            "exception_class_path": "",
+            "message": str(error),
+            "traceback": traceback or "",
+        },
+        task_id=task_id,
+        measurement=topo.pk,
+    )
+    return topo._end_backend_run(task_id, report, clean_up)
 
 
 @pytest.fixture
@@ -369,17 +411,17 @@ def test_a_result_that_went_through_json_applies_like_one_that_did_not(
     inline.refresh_cache()
     task_id = _start(remote)
     result, _ = _inspect(Topography.objects.get(pk=remote.pk), run=task_id)
-    restored = processing.InspectionResult.model_validate(
+    restored = InspectionResult.model_validate(
         json.loads(json.dumps(result.model_dump(mode="json")))
     )
 
-    assert Topography.objects.get(pk=remote.pk).apply_backend_result(task_id, restored)
+    assert _record(Topography.objects.get(pk=remote.pk), task_id, restored)
 
     a = Topography.objects.get(pk=inline.pk)
     b = Topography.objects.get(pk=remote.pk)
     assert a.measurement_date == datetime.date(2014, 12, 15)
     assert a.instrument_name == "Dimension Icon"
-    for name in processing.INSPECTED_FIELDS:
+    for name in INSPECTED_FIELDS:
         assert getattr(a, name) == getattr(b, name), name
     # The same files, but for the index and the report of the run, which an
     # inspection outside of `run` does not write
@@ -387,7 +429,7 @@ def test_a_result_that_went_through_json_applies_like_one_that_did_not(
     def names(topo):
         return set(
             topo.derived.files.exclude(
-                filename__in=processing.RUN_FILENAMES
+                filename__in=RUN_FILENAMES
             ).values_list("filename", flat=True)
         )
 
@@ -413,7 +455,7 @@ def test_a_backend_result_ends_the_run(broker, backend):
 
     post_refresh_cache.connect(receiver, sender=Topography)
     try:
-        assert Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+        assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
     finally:
         post_refresh_cache.disconnect(receiver, sender=Topography)
 
@@ -443,7 +485,7 @@ def test_a_backend_result_for_unchanged_data_announces_no_change(broker, backend
 
     post_refresh_cache.connect(receiver, sender=Topography)
     try:
-        assert Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+        assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
     finally:
         post_refresh_cache.disconnect(receiver, sender=Topography)
 
@@ -469,8 +511,8 @@ def test_what_a_failed_run_found_is_announced_by_the_next_that_succeeds(
     try:
         task_id = _start(topo)
         result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
-        assert Topography.objects.get(pk=topo.pk).apply_backend_result(
-            task_id, result, error="out of memory"
+        assert _record(
+            Topography.objects.get(pk=topo.pk), task_id, result, error="out of memory"
         )
         stored = Topography.objects.get(pk=topo.pk)
         assert stored.resolution_x == topo.resolution_x
@@ -480,7 +522,7 @@ def test_what_a_failed_run_found_is_announced_by_the_next_that_succeeds(
         # The next run finds what the row holds by now
         task_id = _start(topo)
         result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
-        assert Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+        assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
     finally:
         post_refresh_cache.disconnect(receiver, sender=Topography)
 
@@ -513,8 +555,8 @@ def test_a_run_whose_analyses_cannot_be_invalidated_is_not_recorded(broker, back
         # Recorded in a transaction of the caller's, as from a request, which
         # the failure rolls back for the result to be recorded again
         with pytest.raises(DatabaseError), transaction.atomic():
-            Topography.objects.get(pk=topo.pk).apply_backend_result(
-                task_id, result, clean_up=cleaned_up.append
+            _record(
+                Topography.objects.get(pk=topo.pk), task_id, result, clean_up=cleaned_up.append
             )
     finally:
         post_refresh_cache.disconnect(_refuse_in_the_database, sender=Topography)
@@ -528,7 +570,7 @@ def test_a_run_whose_analyses_cannot_be_invalidated_is_not_recorded(broker, back
     assert cleaned_up == []
 
     # Once the analyses can be invalidated
-    assert Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+    assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
     assert Topography.objects.get(pk=topo.pk).task_state == TaskStateModel.SUCCESS
 
 
@@ -549,8 +591,8 @@ def test_a_run_recorded_outside_a_transaction_is_not_recorded_either_if_the_rece
     post_refresh_cache.connect(_refuse_in_the_database, sender=Topography)
     try:
         with pytest.raises(DatabaseError):
-            Topography.objects.get(pk=topo.pk).apply_backend_result(
-                task_id, result, clean_up=cleaned_up.append
+            _record(
+                Topography.objects.get(pk=topo.pk), task_id, result, clean_up=cleaned_up.append
             )
     finally:
         post_refresh_cache.disconnect(_refuse_in_the_database, sender=Topography)
@@ -562,8 +604,8 @@ def test_a_run_recorded_outside_a_transaction_is_not_recorded_either_if_the_rece
     assert all(default_storage.exists(key) for key in result.written_keys())
 
     # Delivered again once the analyses can be invalidated
-    assert Topography.objects.get(pk=topo.pk).apply_backend_result(
-        task_id, result, clean_up=cleaned_up.append
+    assert _record(
+        Topography.objects.get(pk=topo.pk), task_id, result, clean_up=cleaned_up.append
     )
     assert Topography.objects.get(pk=topo.pk).task_state == TaskStateModel.SUCCESS
     (work_left,) = cleaned_up
@@ -584,7 +626,7 @@ def test_a_statement_the_database_refuses_while_recording_fails_the_run(
         Manifest.objects, "bulk_create", side_effect=IntegrityError("duplicate key")
     ):
         with pytest.raises(IntegrityError, match="duplicate key"):
-            Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+            _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.FAILURE
@@ -600,8 +642,8 @@ def test_a_failed_backend_run_ends_as_a_failure(broker, backend):
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
 
-    assert Topography.objects.get(pk=topo.pk).apply_backend_result(
-        task_id, result, error="out of memory", traceback="Traceback (remote)"
+    assert _record(
+        Topography.objects.get(pk=topo.pk), task_id, result, error="out of memory", traceback="Traceback (remote)"
     )
 
     stored = Topography.objects.get(pk=topo.pk)
@@ -620,8 +662,8 @@ def test_a_backend_run_can_fail_without_a_result(broker, backend):
     topo = Topography1DFactory()
     task_id = _start(topo)
 
-    assert Topography.objects.get(pk=topo.pk).apply_backend_result(
-        task_id, error="the function timed out"
+    assert _record(
+        Topography.objects.get(pk=topo.pk), task_id, error="the function timed out"
     )
 
     stored = Topography.objects.get(pk=topo.pk)
@@ -638,7 +680,7 @@ def test_a_backend_result_must_lie_in_the_folder_of_its_run(broker, backend):
     result, writer = _inspect(Topography.objects.get(pk=topo.pk), run="another-run")
 
     with pytest.raises(ValueError):
-        Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+        _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.FAILURE
@@ -664,7 +706,7 @@ def test_an_edit_during_a_backend_run_supersedes_it(broker, backend):
     rerun = backend[-1][1]
     assert rerun != task_id
     # ...and the result of the stale run is not recorded
-    assert not Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+    assert not _record(Topography.objects.get(pk=topo.pk), task_id, result)
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.STARTED
     assert str(stored.task_id) == rerun
@@ -682,8 +724,8 @@ def test_a_late_result_of_a_replaced_run_is_discarded(broker, backend):
     # A forced recompute claims the measurement before the result comes back
     _start(topo, force=True)
 
-    assert not Topography.objects.get(pk=topo.pk).apply_backend_result(
-        replaced, result
+    assert not _record(
+        Topography.objects.get(pk=topo.pk), replaced, result
     )
 
     stored = Topography.objects.get(pk=topo.pk)
@@ -696,12 +738,12 @@ def test_a_result_delivered_twice_is_recorded_once(broker, backend):
     topo = Topography1DFactory()
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
-    assert Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+    assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
     applied = Topography.objects.get(pk=topo.pk)
 
     # The same run, which has ended, and the same files
-    assert not Topography.objects.get(pk=topo.pk).apply_backend_result(
-        task_id, result
+    assert not _record(
+        Topography.objects.get(pk=topo.pk), task_id, result
     )
 
     again = Topography.objects.get(pk=topo.pk)
@@ -745,13 +787,13 @@ def test_a_late_redelivery_of_an_applied_result_keeps_its_files(broker, backend)
     topo = Topography1DFactory()
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
-    assert Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+    assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
     # A forced recompute claims the measurement, and the applied result is then
     # delivered once more
     _start(topo, force=True)
 
-    assert not Topography.objects.get(pk=topo.pk).apply_backend_result(
-        task_id, result
+    assert not _record(
+        Topography.objects.get(pk=topo.pk), task_id, result
     )
 
     # The files are still the measurement's until the new run replaces them
@@ -946,7 +988,7 @@ def test_a_backend_result_that_cannot_be_recorded_leaves_no_files(broker, backen
         Topography, "_save_inspection", side_effect=RuntimeError("deadlock detected")
     ):
         with pytest.raises(RuntimeError):
-            Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+            _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.FAILURE
@@ -965,7 +1007,7 @@ def test_a_result_of_another_version_fails_the_run_and_leaves_no_files(
     result.version += 1
 
     with pytest.raises(ValueError):
-        Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+        _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
     assert Topography.objects.get(pk=topo.pk).task_state == TaskStateModel.FAILURE
     assert not any(default_storage.exists(key) for key in result.written_keys())
@@ -979,8 +1021,8 @@ def test_a_late_result_of_another_version_leaves_no_files(broker, backend):
     result.version += 1
     _start(topo, force=True)
 
-    assert not Topography.objects.get(pk=topo.pk).apply_backend_result(
-        replaced, result
+    assert not _record(
+        Topography.objects.get(pk=topo.pk), replaced, result
     )
 
     assert not any(default_storage.exists(key) for key in result.written_keys())
@@ -993,8 +1035,8 @@ def test_a_failed_run_keeps_its_own_error_over_its_partial_result(broker, backen
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
     result.fields["name"] = "not something an inspection sets"
 
-    assert Topography.objects.get(pk=topo.pk).apply_backend_result(
-        task_id, result, error="out of memory"
+    assert _record(
+        Topography.objects.get(pk=topo.pk), task_id, result, error="out of memory"
     )
 
     stored = Topography.objects.get(pk=topo.pk)
@@ -1015,7 +1057,7 @@ def test_a_backend_run_reports_no_memory_or_timing_of_an_earlier_run(
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
 
-    assert Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+    assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_memory is None
@@ -1128,7 +1170,7 @@ def test_an_unsaved_measurement_that_fails_to_save_keeps_no_manifests(broker):
 
 
 def _run_folder(topo, task_id):
-    return processing.list_keys(default_storage, topo.processing_folder(task_id))
+    return list_keys(default_storage, topo.processing_folder(task_id))
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1292,7 +1334,7 @@ def test_a_run_whose_end_cannot_be_recorded_announces_no_change(broker, backend)
             Topography, "_save_task_result", side_effect=DatabaseError("gone away")
         ):
             with pytest.raises(DatabaseError, match="gone away"):
-                Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+                _record(Topography.objects.get(pk=topo.pk), task_id, result)
     finally:
         post_refresh_cache.disconnect(receiver, sender=Topography)
 
@@ -1311,8 +1353,8 @@ def test_a_bucket_that_is_not_an_s3_bucket_takes_the_generic_path(tmp_path):
             self.deleted.append(key)
 
     storage = GcsLikeStorage()
-    assert processing.list_keys(storage, "folder") == ["folder/a.txt"]
-    processing.delete_keys(storage, ["folder/a.txt"])
+    assert list_keys(storage, "folder") == ["folder/a.txt"]
+    delete_keys(storage, ["folder/a.txt"])
     assert storage.deleted == ["folder/a.txt"]
 
 
@@ -1322,8 +1364,8 @@ def test_a_failure_without_a_result_leaves_no_files(broker, backend):
     task_id = _start(topo)
     _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
 
-    assert Topography.objects.get(pk=topo.pk).apply_backend_result(
-        task_id, error="out of memory"
+    assert _record(
+        Topography.objects.get(pk=topo.pk), task_id, error="out of memory"
     )
 
     assert _run_folder(topo, task_id) == []
@@ -1336,15 +1378,15 @@ def test_recording_a_result_does_not_touch_storage(broker, backend):
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
     left = []
 
-    with mock.patch.object(
-        processing, "list_keys", side_effect=AssertionError("listed")
+    with mock.patch(
+        "topobank.manager.storage.list_keys", side_effect=AssertionError("listed")
     ), mock.patch(
         "topobank.manager.models.list_keys", side_effect=AssertionError("listed")
     ), mock.patch.object(
         default_storage, "exists", side_effect=AssertionError("checked")
     ):
-        assert Topography.objects.get(pk=topo.pk).apply_backend_result(
-            task_id, result, clean_up=left.append
+        assert _record(
+            Topography.objects.get(pk=topo.pk), task_id, result, clean_up=left.append
         )
 
     assert Topography.objects.get(pk=topo.pk).task_state == TaskStateModel.SUCCESS
@@ -1362,7 +1404,7 @@ def test_the_clean_up_is_queued_by_default(broker, backend):
     with mock.patch.object(clean_up_processing_run, "delay") as delay, mock.patch.object(
         Topography, "clean_up_run"
     ) as clean_up_run:
-        assert Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+        assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
     ((work_left,), _), = delay.call_args_list
     assert work_left["task_id"] == task_id
@@ -1380,7 +1422,7 @@ def test_the_clean_up_runs_here_if_it_cannot_be_queued(broker, backend):
     with mock.patch.object(
         clean_up_processing_run, "delay", side_effect=OSError("broker")
     ), mock.patch.object(Topography, "clean_up_run") as clean_up_run:
-        assert Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+        assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
     ((work_left,), _), = clean_up_run.call_args_list
     assert work_left["task_id"] == task_id
@@ -1410,7 +1452,7 @@ def test_a_backend_result_with_impossible_values_is_refused(broker, backend, val
     result.fields.update(values)
 
     with pytest.raises(ValueError):
-        Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+        _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
     stored = Topography.objects.filter(pk=topo.pk)
     assert stored.values(*names).get() == before
@@ -1429,7 +1471,7 @@ def test_a_backend_result_in_a_unit_offered_for_no_entry_is_recorded(
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
     result.fields["unit"] = unit
 
-    assert Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+    assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.SUCCESS
@@ -1445,8 +1487,8 @@ def test_a_failed_run_keeps_its_error_over_an_impossible_partial_value(
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
     result.fields["size_x"] = "wide"
 
-    assert Topography.objects.get(pk=topo.pk).apply_backend_result(
-        task_id, result, error="out of memory"
+    assert _record(
+        Topography.objects.get(pk=topo.pk), task_id, result, error="out of memory"
     )
 
     stored = Topography.objects.get(pk=topo.pk)
@@ -1462,7 +1504,7 @@ def test_a_malformed_tile_fails_the_run_and_leaves_no_files(broker, backend):
     result.derived["deepzoom"]["files"].append({"filename": "dzi_files/0/9_9.jpg"})
 
     with pytest.raises(ValueError):
-        Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+        _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
     assert Topography.objects.get(pk=topo.pk).task_state == TaskStateModel.FAILURE
     assert _run_folder(topo, task_id) == []
@@ -1513,8 +1555,8 @@ def test_a_result_without_a_run_id_is_refused_and_deletes_nothing(
     _start(topo)
 
     with pytest.raises(ValueError):
-        Topography.objects.get(pk=topo.pk).apply_backend_result(
-            task_id, error="lost the id"
+        _record(
+            Topography.objects.get(pk=topo.pk), task_id, error="lost the id"
         )
 
     assert all(default_storage.exists(name) for name in files)
@@ -1527,10 +1569,10 @@ def test_a_result_for_another_measurement_leaves_that_measurement_alone(
     a = Topography1DFactory()
     task_id = _start(a)
     result, _ = _inspect(Topography.objects.get(pk=a.pk), run=task_id)
-    assert Topography.objects.get(pk=a.pk).apply_backend_result(task_id, result)
+    assert _record(Topography.objects.get(pk=a.pk), task_id, result)
     b = Topography1DFactory()
 
-    assert not Topography.objects.get(pk=b.pk).apply_backend_result(task_id, result)
+    assert not _record(Topography.objects.get(pk=b.pk), task_id, result)
 
     stored = Topography.objects.get(pk=a.pk)
     assert stored.thumbnail_file().file.name in result.written_keys()
@@ -1551,8 +1593,8 @@ def test_a_result_after_the_run_was_failed_as_lost_is_not_recorded(broker, backe
         return real_apply(self, result, **kwargs)
 
     with mock.patch.object(Topography, "apply_inspection", lost_meanwhile):
-        assert not Topography.objects.get(pk=topo.pk).apply_backend_result(
-            task_id, result
+        assert not _record(
+            Topography.objects.get(pk=topo.pk), task_id, result
         )
 
     stored = Topography.objects.get(pk=topo.pk)
@@ -1582,8 +1624,8 @@ def test_cleaning_up_a_run_waits_for_its_result_being_recorded(broker, backend):
     def record():
         try:
             with mock.patch.object(Topography, "_attach_derived", attach_then_wait):
-                Topography.objects.get(pk=topo.pk).apply_backend_result(
-                    task_id, result
+                _record(
+                    Topography.objects.get(pk=topo.pk), task_id, result
                 )
         except Exception as exc:  # pragma: no cover - reported below
             errors.append(exc)
@@ -1626,7 +1668,7 @@ def test_files_of_the_run_its_result_does_not_name_are_deleted(broker, backend):
         ContentFile(b"jpeg"),
     )
 
-    assert Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+    assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
     assert not default_storage.exists(leftover)
     assert sorted(_run_folder(topo, task_id)) == sorted(result.written_keys())
@@ -1643,8 +1685,8 @@ def test_a_failed_run_keeps_its_error_over_a_failure_to_record_its_partial_resul
     with mock.patch.object(
         Topography, "_save_inspection", side_effect=RuntimeError("deadlock detected")
     ):
-        assert Topography.objects.get(pk=topo.pk).apply_backend_result(
-            task_id, result, error="out of memory"
+        assert _record(
+            Topography.objects.get(pk=topo.pk), task_id, result, error="out of memory"
         )
 
     assert Topography.objects.get(pk=topo.pk).task_error == "out of memory"
@@ -1692,8 +1734,8 @@ def test_a_recorded_result_invalidates_analyses_however_the_run_ends(broker, bac
     post_refresh_cache.connect(receiver, sender=Topography)
     try:
         with mock.patch.object(Topography, "apply_inspection", then_lost):
-            assert not Topography.objects.get(pk=topo.pk).apply_backend_result(
-                task_id, result
+            assert not _record(
+                Topography.objects.get(pk=topo.pk), task_id, result
             )
     finally:
         post_refresh_cache.disconnect(receiver, sender=Topography)
@@ -1721,7 +1763,7 @@ def test_the_replaced_files_are_deleted_after_the_end_of_the_run_is_recorded(
         return real_save(self)
 
     with mock.patch.object(TaskStateModel, "_save_task_result", save_task_result):
-        assert Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+        assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
     assert seen == [True]
     assert not Manifest.objects.filter(pk=old_thumbnail).exists()
@@ -1752,7 +1794,7 @@ def test_a_run_in_progress_is_not_cleaned_up(broker, backend):
     Topography.objects.get(pk=topo.pk).discard_run(task_id)
 
     assert all(default_storage.exists(key) for key in result.written_keys())
-    assert Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+    assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1764,7 +1806,7 @@ def test_a_result_reading_a_channel_without_naming_them_is_refused(broker, backe
     result.fields["data_source"] = 99
 
     with pytest.raises(ValueError):
-        Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, result)
+        _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
     assert Topography.objects.get(pk=topo.pk).data_source == topo.data_source
 
@@ -1774,8 +1816,8 @@ def test_a_traceback_that_is_no_text_is_recorded_as_text(broker, backend):
     topo = Topography1DFactory()
     task_id = _start(topo)
 
-    assert Topography.objects.get(pk=topo.pk).apply_backend_result(
-        task_id, error="out of memory", traceback=["frame 1", "frame 2"]
+    assert _record(
+        Topography.objects.get(pk=topo.pk), task_id, error="out of memory", traceback=["frame 1", "frame 2"]
     )
 
     stored = Topography.objects.get(pk=topo.pk)
@@ -1835,7 +1877,7 @@ def test_listing_a_folder_on_s3_takes_one_listing():
         ["media/run/a.jpg", "media/run/tiles/0/b.jpg", "media/runner/c.jpg"]
     )
 
-    keys = processing.list_keys(_S3Storage(bucket), "run")
+    keys = list_keys(_S3Storage(bucket), "run")
 
     assert keys == ["run/a.jpg", "run/tiles/0/b.jpg"]
     assert bucket.listings == ["media/run/"]
@@ -1845,7 +1887,7 @@ def test_deleting_keys_on_s3_takes_a_request_per_thousand(caplog):
     keys = [f"run/tiles/{i}.jpg" for i in range(2500)]
     bucket = _Bucket([f"media/{key}" for key in keys], errors=["media/run/tiles/7.jpg"])
 
-    processing.delete_keys(_S3Storage(bucket), keys)
+    delete_keys(_S3Storage(bucket), keys)
 
     assert [len(batch) for batch in bucket.deletions] == [1000, 1000, 500]
     assert bucket.stored == {"media/run/tiles/7.jpg"}
@@ -1857,7 +1899,7 @@ def test_listing_a_folder_skips_the_names_a_storage_lists_for_empty_segments():
         def listdir(self, path):
             return ([".", "", "tiles"], ["a.jpg"]) if path == "run" else ([], ["b.jpg"])
 
-    assert processing.list_keys(Storage(), "run") == ["run/a.jpg", "run/tiles/b.jpg"]
+    assert list_keys(Storage(), "run") == ["run/a.jpg", "run/tiles/b.jpg"]
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1872,18 +1914,18 @@ def test_a_retried_attempt_cannot_touch_the_files_of_the_one_recorded(
     )
 
     def attempt():
-        writer = processing.StorageWriter(default_storage, f"{folder}/{uuid.uuid4().hex}")
+        writer = FolderWriter(DjangoStorage(default_storage), f"{folder}/{uuid.uuid4().hex}")
         with topo.datafile.open("rb") as source:
-            return processing.inspect_datafile(source, params, writer), writer
+            return inspect_datafile(source, params, writer), writer
 
     first, _ = attempt()
-    assert Topography.objects.get(pk=topo.pk).apply_backend_result(task_id, first)
+    assert _record(Topography.objects.get(pk=topo.pk), task_id, first)
     # A retry of the same run writes everything once more, then fails and
     # cleans up after itself, and reports late
     second, writer = attempt()
     writer.delete()
-    assert not Topography.objects.get(pk=topo.pk).apply_backend_result(
-        task_id, error="out of memory"
+    assert not _record(
+        Topography.objects.get(pk=topo.pk), task_id, error="out of memory"
     )
 
     stored = Topography.objects.get(pk=topo.pk)
@@ -1896,7 +1938,7 @@ def test_a_retried_attempt_cannot_touch_the_files_of_the_one_recorded(
 def test_the_squeezed_file_has_a_fixed_name_whatever_the_data_file(tmp_path):
     writer = LocalWriter(str(tmp_path))
     with open(os.path.join(FIXTURE_DATA_DIR, "10x10.txt"), "rb") as source:
-        result = processing.inspect_datafile(
+        result = inspect_datafile(
             source, _parameters(filename="m" * 250 + ".txt"), writer
         )
 
@@ -1915,8 +1957,8 @@ def test_the_clean_up_can_be_left_to_a_worker(broker, backend):
     )
     handed = []
 
-    assert Topography.objects.get(pk=topo.pk).apply_backend_result(
-        task_id, result, clean_up=handed.append
+    assert _record(
+        Topography.objects.get(pk=topo.pk), task_id, result, clean_up=handed.append
     )
 
     # Recorded, with nothing deleted yet
@@ -1980,7 +2022,7 @@ def test_the_clean_up_after_a_deleted_measurement_empties_its_run_folder(
         {"topography": topo.pk, "task_id": task_id, "manifests": [], "folders": []}
     )
 
-    assert processing.list_keys(default_storage, folder) == []
+    assert list_keys(default_storage, folder) == []
 
 
 @pytest.mark.django_db
@@ -1994,7 +2036,7 @@ def test_a_run_whose_report_cannot_be_stored_fails_and_leaves_nothing():
     topo = Topography.objects.get(pk=Topography1DFactory().pk)
     derived = topo.derived_id
     measurement_folder = topo.processing_folder("").rstrip("/")
-    before = processing.list_keys(default_storage, measurement_folder)
+    before = list_keys(default_storage, measurement_folder)
     real_upload = DjangoStorage.upload
 
     def upload(self, path, key):
@@ -2006,5 +2048,5 @@ def test_a_run_whose_report_cannot_be_stored_fails_and_leaves_nothing():
         with pytest.raises(OSError, match="storage is full"):
             topo.refresh_cache()
 
-    assert processing.list_keys(default_storage, measurement_folder) == before
+    assert list_keys(default_storage, measurement_folder) == before
     assert Topography.objects.get(pk=topo.pk).derived_id == derived

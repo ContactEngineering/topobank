@@ -14,16 +14,7 @@ from SurfaceTopography.Support.UnitConversion import (
     length_units,
     suggest_length_unit,
 )
-
-# The helpers that inspect a data file live in `processing`, which imports no
-# Django; they are imported here too, where they used to be defined.
-from .processing import (  # noqa: F401
-    PYRAMID_FILENAME,
-    detrend_parameters,
-    get_topography_reader,
-    undefined_data_fraction,
-    write_deepzoom,
-)
+from topobank_file_processing.rendering import write_deepzoom
 
 _log = logging.getLogger(__name__)
 

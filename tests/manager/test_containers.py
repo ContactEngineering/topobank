@@ -10,12 +10,12 @@ from unittest import mock
 
 import pytest
 from notifications.models import Notification
+from topobank_file_processing.files import SQUEEZED_FILENAME
 
 import topobank
 from topobank.manager.export_zip import export_container_zip
 from topobank.manager.import_zip import import_container_zip, load_container_metadata
 from topobank.manager.models import Surface, Topography
-from topobank.manager.steps import SQUEEZED_FILENAME
 from topobank.testing.factories import (
     PropertyFactory,
     SurfaceFactory,
@@ -77,7 +77,7 @@ def test_surface_container(example_authors):
 
     # make sure all squeezed files have been generated
     for t in [topo1a, topo1b, topo2a]:
-        t.make_squeezed(save=True)
+        t.make_squeezed()
 
     #
     # Create container file

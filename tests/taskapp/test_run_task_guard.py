@@ -9,9 +9,9 @@ from unittest import mock
 
 import pytest
 from django.core.management import call_command
+from topobank_file_processing.files import SQUEEZED_FILENAME
 
 from topobank.manager.models import Topography
-from topobank.manager.steps import SQUEEZED_FILENAME
 from topobank.taskapp.models import TaskStateModel
 from topobank.taskapp.utils import run_task
 from topobank.testing.factories import Topography1DFactory
