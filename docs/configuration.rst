@@ -136,8 +136,7 @@ Task processing
         run is handed off. The runtime runs ``topobank_file_processing.handler.run`` with it, in a
         folder of its own for each attempt (``backends.attempt_target``), and the run's report
         comes back to ``backends.record_report``, or, stored as ``result.json``, to
-        ``backends.record_result_file``. A backend ``backend(topography, task_id)`` is still
-        accepted, deprecated. ``None`` processes in the Celery worker.
+        ``backends.record_result_file``. ``None`` processes in the Celery worker.
     * - :code:`TOPOBANK_PROCESSING_REPORTS_IN_STORAGE`
       - bool
       - :code:`False`

@@ -59,9 +59,8 @@ import tempfile
 
 import SurfaceTopography
 
-from .files import (  # noqa: F401
+from .files import (
     CANONICAL_DATAFILE_FORMAT,
-    DEEPZOOM_FILENAME,
     PYRAMID_FILENAME,
     SQUEEZED_FILENAME,
     THUMBNAIL_STEM,

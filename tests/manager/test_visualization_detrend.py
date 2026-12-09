@@ -7,9 +7,8 @@ import numpy as np
 import pytest
 from SurfaceTopography import Topography as STTopography
 from SurfaceTopography import UniformLineScan
-from topobank_file_processing import rendering
+from topobank_file_processing import kinds, rendering
 
-from topobank.manager import kinds
 from topobank.manager.models import Topography
 from topobank.testing.factories import Topography2DFactory
 

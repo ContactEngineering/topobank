@@ -12,14 +12,13 @@ only decide what `reprocess_outdated` renews.
 from unittest import mock
 
 import pytest
-
 from topobank_file_processing.schemas import InspectionResult
+from topobank_file_processing.steps import SqueezedStep
 
 from topobank.files.models import Manifest
 from topobank.manager import models
 from topobank.manager.models import Topography
 from topobank.manager.reprocessing import outdated_topographies
-from topobank.manager.steps import SqueezedStep
 from topobank.testing.factories import (
     SurfaceFactory,
     Topography1DFactory,

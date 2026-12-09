@@ -1,6 +1,3 @@
-from topobank_file_processing.exceptions import IncompleteMetadataError  # noqa: F401
-
-
 class TaskBackendError(Exception):
     """
     Raised to end a run that a task backend (see `TaskStateModel.task_backend`)

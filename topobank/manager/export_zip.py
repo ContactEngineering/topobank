@@ -13,13 +13,13 @@ import SurfaceTopography
 from django.conf import settings
 from django.utils.text import slugify
 from django.utils.timezone import now
+from topobank_file_processing.files import SQUEEZED_FILENAME
 
 import topobank
 from topobank.supplib.json import ExtendedJSONEncoder
 
 from .container_schema import CONTAINER_METADATA_FILENAME, ContainerMeta
 from .models import Topography
-from .steps import SQUEEZED_FILENAME
 
 _log = logging.getLogger(__name__)
 

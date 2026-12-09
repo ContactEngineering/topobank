@@ -14,10 +14,10 @@ from typing import Union
 import numpy as np
 from django.test import SimpleTestCase
 from django.utils import formats
+from topobank_file_processing.files import DEEPZOOM_FILENAME, SQUEEZED_FILENAME
 
 from topobank.files.models import ManifestSet
 from topobank.manager.models import Surface, Tag, Topography
-from topobank.manager.steps import DEEPZOOM_FILENAME, SQUEEZED_FILENAME
 
 _log = logging.getLogger(__name__)
 

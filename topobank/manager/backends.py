@@ -17,13 +17,11 @@ notification is lost is recorded by the custodian
 is set.
 """
 
-import inspect
 import json
 import logging
 import math
 import posixpath
 import re
-import warnings
 from datetime import timedelta
 
 from django.conf import settings
@@ -75,30 +73,13 @@ def attempt_target(request, attempt):
     )
 
 
-def _takes_request(function):
-    """Whether `function` is a backend ``submit(request)``, rather than one of the
-    first kind, ``backend(topography, task_id)``."""
-    try:
-        parameters = inspect.signature(function).parameters.values()
-    except (TypeError, ValueError):
-        return False
-    positional = [
-        p
-        for p in parameters
-        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-        and p.default is p.empty
-    ]
-    return len(positional) == 1
-
-
 def configured_backend():
     """The callable ``backend(topography, task_id)`` that hands a claimed run to
     ``TOPOBANK_PROCESSING_BACKEND`` (see `TaskStateModel.task_backend`), or None
     for the Celery worker.
 
     A backend ``submit(request)`` is handed the request `build_request` builds,
-    as a dict. A backend of the first kind, ``backend(topography, task_id)``,
-    is still accepted, with a DeprecationWarning.
+    as a dict.
     """
     path = getattr(
         settings, "TOPOBANK_PROCESSING_BACKEND", defaults.TOPOBANK_PROCESSING_BACKEND
@@ -106,14 +87,6 @@ def configured_backend():
     if path is None:
         return None
     function = import_string(path)
-    if not _takes_request(function):
-        warnings.warn(
-            f"The processing backend {path} takes the measurement and the task "
-            f"id; a backend now takes the request, submit(request: dict).",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return function
 
     def backend(topography, task_id):
         function(build_request(topography, task_id).model_dump(mode="json"))

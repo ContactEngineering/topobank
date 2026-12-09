@@ -31,7 +31,7 @@ def container_archive(db):
     author = UserFactory()
     surface = SurfaceFactory(created_by=author, name="Source surface")
     topo = Topography2DFactory(surface=surface, size_x=10, size_y=5)
-    topo.make_squeezed(save=True)
+    topo.make_squeezed()
     PropertyFactory.create(name="material", value="steel", surface=surface)
     PropertyFactory.create(name="thickness", value=2.0, unit="mm", surface=surface)
 

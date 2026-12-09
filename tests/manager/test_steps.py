@@ -1,4 +1,4 @@
-"""Pluggable processing steps (`topobank.manager.steps`) and the derived folder."""
+"""Pluggable processing steps (`topobank_file_processing.steps`) and the derived folder."""
 
 import json
 import os
@@ -6,12 +6,17 @@ from unittest import mock
 
 import pytest
 from django.core.management import call_command
+from topobank_file_processing import steps
+from topobank_file_processing.files import (
+    DEEPZOOM_FILENAME,
+    RUN_FILENAMES,
+    SQUEEZED_FILENAME,
+)
+from topobank_file_processing.schemas import InspectionParameters
 
 from topobank.files.models import Manifest, ManifestSet
-from topobank.manager import processing, steps
 from topobank.manager.models import Topography
 from topobank.manager.reprocessing import outdated_topographies
-from topobank.manager.steps import DEEPZOOM_FILENAME, SQUEEZED_FILENAME
 from topobank.testing.factories import Topography1DFactory, Topography2DFactory
 
 MARKER = "tests.manager.test_steps.MarkerStep"
@@ -57,7 +62,7 @@ def _names(topo):
     """The files of the steps in the derived folder (without the run's own)."""
     return sorted(
         topo.derived.files.exclude(
-            filename__in=processing.RUN_FILENAMES
+            filename__in=RUN_FILENAMES
         ).values_list("filename", flat=True)
     )
 
@@ -128,7 +133,7 @@ def test_rerunning_one_step_keeps_the_other_steps_files(
     kept = {
         name: key
         for name, key in old_folder.files.values_list("filename", "file")
-        if name != "thumbnail.jpeg" and name not in processing.RUN_FILENAMES
+        if name != "thumbnail.jpeg" and name not in RUN_FILENAMES
     }
     old_thumbnail = topo.thumbnail_file().file.name
 
@@ -142,7 +147,7 @@ def test_rerunning_one_step_keeps_the_other_steps_files(
     assert topo.thumbnail_file().file.name != old_thumbnail
     assert {name: now[name] for name in kept} == kept
     # The index and the report described the folder that was replaced
-    assert not set(processing.RUN_FILENAMES) & set(now)
+    assert not set(RUN_FILENAMES) & set(now)
     assert topo.derived_file(DEEPZOOM_FILENAME) is not None
 
 
@@ -249,7 +254,7 @@ def test_options_are_part_of_the_version():
 
 
 def test_the_steps_travel_with_the_parameters():
-    params = processing.InspectionParameters(
+    params = InspectionParameters(
         name="m",
         filename="m.txt",
         data_source=None,
@@ -265,7 +270,7 @@ def test_the_steps_travel_with_the_parameters():
         steps=("squeezed", MARKER),
         step_options={"marker": {"scales": [1]}},
     )
-    restored = processing.InspectionParameters.model_validate(
+    restored = InspectionParameters.model_validate(
         json.loads(json.dumps(params.model_dump(mode="json")))
     )
     assert restored == params
