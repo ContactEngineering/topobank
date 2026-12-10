@@ -415,28 +415,13 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         self.fix_folder()
         return self.folder.exists(self.result_file_name)
 
-    @property
-    def storage_prefix(self):
-        """Return prefix used for storage.
-
-        Looks like a relative path to a directory.
-        If storage is on filesystem, the prefix should correspond
-        to a real directory.
-        """
-        if self.id is None:
-            raise RuntimeError(
-                "This `WorkflowResult` does not have an id yet; the storage prefix is not "
-                "yet known."
-            )
-        return "analyses/{}".format(self.id)
-
     def fix_folder(self):
         """
         Fill folder, if yet unfilled.
 
-        List of files names ['<file_prefix_name>/file'].
-        If storage is on filesystem, the prefix should correspond
-        to a real directory.
+        Results of old analyses were written directly to the storage under
+        `analyses/<id>/` and have no folder. This collects these files into
+        a new folder.
         """
         if self.folder:
             return
@@ -449,7 +434,9 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
             permissions=self.permissions, read_only=True
         )
         self.save(update_fields=["folder"])
-        dir_tuple = default_storage.listdir(self.storage_prefix)
+        # Legacy location of the result files
+        legacy_prefix = f"analyses/{self.id}"
+        dir_tuple = default_storage.listdir(legacy_prefix)
         for filename in dir_tuple[1]:
             manifest = Manifest.objects.create(
                 permissions=self.permissions,
@@ -457,7 +444,7 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
                 kind="der",
                 folder=self.folder,
             )
-            manifest.file.name = f"{self.storage_prefix}/{filename}"
+            manifest.file.name = f"{legacy_prefix}/{filename}"
             manifest.save(update_fields=["file"])
 
     def get_related_surfaces(self):

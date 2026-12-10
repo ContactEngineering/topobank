@@ -1518,20 +1518,6 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         """Return a string which can be used in the UI."""
         return self.name
 
-    @property
-    def storage_prefix(self):
-        """Return prefix used for storage.
-
-        Looks like a relative path to a directory.
-        If storage is on filesystem, the prefix should correspond
-        to a real directory.
-        """
-        if self.id is None:
-            raise RuntimeError(
-                "This `Topography` does not have an id yet; the storage prefix is not yet known."
-            )
-        return f"topographies/{self.id}"
-
     def get_related_surfaces(self):
         """Returns sequence of related surfaces.
 
