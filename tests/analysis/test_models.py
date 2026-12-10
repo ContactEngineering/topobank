@@ -212,10 +212,10 @@ def test_fix_folder(test_workflow):
     assert analysis.folder is None
 
     default_storage.save(
-        f"{analysis.storage_prefix}/test1.txt", ContentFile(b"Hello world!")
+        f"analyses/{analysis.id}/test1.txt", ContentFile(b"Hello world!")
     )
     default_storage.save(
-        f"{analysis.storage_prefix}/test2.txt", ContentFile(b"Alles auf Horst!")
+        f"analyses/{analysis.id}/test2.txt", ContentFile(b"Alles auf Horst!")
     )
 
     analysis.fix_folder()
