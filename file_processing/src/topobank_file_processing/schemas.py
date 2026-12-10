@@ -78,6 +78,8 @@ INSPECTED_FIELDS = (
     "bandwidth_lower",
     "bandwidth_upper",
     "short_reliability_cutoff",
+    "detected_data_history",
+    "data_processing_steps",
 )
 
 
