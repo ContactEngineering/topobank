@@ -125,6 +125,7 @@ def test_topography_to_dict():
         instrument_name=instrument["name"],
         instrument_type=instrument["type"],
         instrument_parameters=instrument["parameters"],
+        data_history=Topography.DATA_HISTORY_MANUALLY_PROCESSED,
     )
     topo.refresh_cache()
 
@@ -145,6 +146,7 @@ def test_topography_to_dict():
         "is_periodic": is_periodic,
         "tags": tags,
         "instrument": instrument,
+        "data_history": Topography.DATA_HISTORY_MANUALLY_PROCESSED,
         "fill_undefined_data_mode": Topography.FILL_UNDEFINED_DATA_MODE_NOFILLING,
         "has_undefined_data": False,
         "undefined_data_fraction": 0,

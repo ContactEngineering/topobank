@@ -3,15 +3,15 @@
 
 The fields it moved the files out of (`thumbnail`, `squeezed_datafile`,
 `deepzoom`) are gone since `manager/0093_remove_deprecated_derived_fields`: the
-tests that need them migrate the database back to before that migration and
-work with the models of that state (`legacy_apps`)."""
+tests that need them reverse that migration and work with the models of the
+state before it (`legacy_apps`)."""
 
 import importlib
 
 import pytest
 from django.apps import apps
 from django.db import connection
-from django.db.migrations.executor import MigrationExecutor
+from django.db.migrations.loader import MigrationLoader
 from topobank_file_processing.steps import SqueezedStep
 
 from topobank.files.models import Manifest
@@ -33,20 +33,28 @@ removal_migration = importlib.import_module(
 
 #: The last migration before the deprecated fields were removed
 BEFORE_REMOVAL = ("manager", "0092_topography_data_version")
+#: The migration that removed them
+REMOVAL = ("manager", "0093_remove_deprecated_derived_fields")
 
 
 @pytest.fixture
 def legacy_apps(transactional_db):
     """The apps of the state before the deprecated fields were removed, with the
-    database migrated back to it for the test."""
-    executor = MigrationExecutor(connection)
-    latest = executor.loader.graph.leaf_nodes()
+    database brought back to it for the test. Only the removal is reversed: the
+    columns later migrations added stay, so that the current models, which the
+    factories and the code under test use, still work alongside."""
+    loader = MigrationLoader(connection)
     # The other apps as they are now
-    before = [node for node in latest if node[0] != "manager"] + [BEFORE_REMOVAL]
-    executor.migrate([BEFORE_REMOVAL])
-    yield executor.loader.project_state(before).apps
-    executor = MigrationExecutor(connection)
-    executor.migrate(latest)
+    before = [
+        node for node in loader.graph.leaf_nodes() if node[0] != "manager"
+    ] + [BEFORE_REMOVAL]
+    state = loader.project_state(before)
+    removal = loader.get_migration(*REMOVAL)
+    with connection.schema_editor() as schema_editor:
+        removal.unapply(state.clone(), schema_editor)
+    yield state.apps
+    with connection.schema_editor() as schema_editor:
+        removal.apply(state.clone(), schema_editor)
 
 
 def _make_legacy(legacy_apps, topo):
