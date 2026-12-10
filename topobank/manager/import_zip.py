@@ -6,7 +6,12 @@ from django.utils.timezone import now
 
 from ..authorization import get_permission_model
 from ..files.models import Manifest
-from ..files.upload import storage_content_type
+from ..files.upload import (
+    format_bytes_binary,
+    max_attachments_per_surface,
+    max_upload_bytes,
+    storage_content_type,
+)
 from ..files.utils import is_folder_filename
 from .container_schema import (
     CONTAINER_METADATA_FILENAME,
@@ -55,6 +60,61 @@ def load_container_metadata(surface_zip, unsafe_yaml_loader=False) -> ContainerM
     )
 
 
+def check_attachments(surface_meta, surface_zip):
+    """
+    Check the attachments of a surface in a container before importing any.
+
+    They are held to what an upload of them would be: a valid file name, the
+    size limit for each file, and the limit on attachments per dataset, which
+    counts those of the surface and of all its measurements.
+
+    Parameters
+    ----------
+    surface_meta : SurfaceMeta
+        Validated metadata of the surface.
+    surface_zip : zipfile.ZipFile
+        The container archive holding the files.
+
+    Raises
+    ------
+    ValueError
+        If an attachment is not acceptable.
+    """
+    attachments = list(surface_meta.attachments or [])
+    for topo_meta in surface_meta.topographies:
+        attachments += topo_meta.attachments or []
+
+    max_count = max_attachments_per_surface()
+    if len(attachments) > max_count:
+        raise ValueError(
+            f"Dataset '{surface_meta.name}' has {len(attachments)} attachments; "
+            f"at most {max_count} are allowed."
+        )
+
+    max_bytes = max_upload_bytes("att")
+    for attachment_meta in attachments:
+        # The name comes from the archive; only accept what an upload could
+        # have been named
+        if not is_folder_filename(attachment_meta.filename):
+            raise ValueError(
+                f"'{attachment_meta.filename}' is not a valid attachment file name."
+            )
+        try:
+            info = surface_zip.getinfo(attachment_meta.file)
+        except KeyError:
+            raise ValueError(
+                f"Attachment '{attachment_meta.filename}' is listed, but "
+                f"'{attachment_meta.file}' is not in the archive."
+            )
+        # The size the archive declares bounds what is read: `zipfile` stops
+        # decompressing there
+        if info.file_size > max_bytes:
+            raise ValueError(
+                f"Attachment '{attachment_meta.filename}' is larger than "
+                f"{format_bytes_binary(max_bytes)}."
+            )
+
+
 def import_attachments(
     attachments_meta: Optional[list[AttachmentMeta]], surface_zip, folder, user
 ):
@@ -73,12 +133,7 @@ def import_attachments(
         The user who is recorded as having attached the files.
     """
     for attachment_meta in attachments_meta or []:
-        # The name comes from the archive; only accept what an upload could
-        # have been named
-        if not is_folder_filename(attachment_meta.filename):
-            raise ValueError(
-                f"'{attachment_meta.filename}' is not a valid attachment file name."
-            )
+        # Names, sizes and count were checked by `check_attachments`
         manifest = Manifest.objects.create(
             permissions=folder.permissions,
             folder=folder,
@@ -202,6 +257,11 @@ def import_container_zip(
     archive's contents beyond the metadata schema.
     """
     meta = load_container_metadata(surface_zip, unsafe_yaml_loader=unsafe_yaml_loader)
+
+    # Nothing is created for a container with an attachment that is not
+    # acceptable
+    for surface_meta in meta.surfaces:
+        check_attachments(surface_meta, surface_zip)
 
     surfaces = []
     import_time = str(now())

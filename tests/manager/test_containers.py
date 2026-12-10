@@ -10,6 +10,7 @@ from unittest import mock
 
 import pytest
 from django.core.files.base import ContentFile
+from django.core.files.storage import FileSystemStorage
 from notifications.models import Notification
 from topobank_file_processing.files import SQUEEZED_FILENAME
 
@@ -396,3 +397,101 @@ def test_container_without_attachments_imports():
     assert len(imported.attachments) == 0
     (imported_topo,) = imported.topography_set.all()
     assert len(imported_topo.attachments) == 0
+
+
+def _stored_content_types():
+    """Records the content type each stored file is handed to storage with."""
+    stored = {}
+    real_save = FileSystemStorage._save
+
+    def _save(storage, name, content):
+        stored[os.path.basename(name)] = getattr(content, "content_type", None)
+        return real_save(storage, name, content)
+
+    return stored, mock.patch.object(FileSystemStorage, "_save", _save)
+
+
+@pytest.mark.django_db
+def test_imported_attachments_are_stored_with_a_safe_content_type():
+    """Storage is told the type, so that it does not guess it from the name: an
+    S3 backend would serve an `.html` attachment inline."""
+    user = UserFactory()
+    surface = SurfaceFactory(created_by=user)
+    _attach(surface.attachments, "page.html", b"<script></script>")
+    _attach(surface.attachments, "photo.png", b"Photo")
+
+    filename = _export_to_tempfile([surface])
+    stored, patch = _stored_content_types()
+    try:
+        with zipfile.ZipFile(filename, mode="r") as zf, patch:
+            import_container_zip(zf, UserFactory())
+    finally:
+        os.remove(filename)
+
+    assert stored["page.html"] == "binary/octet-stream"
+    assert stored["photo.png"] == "image/png"
+
+
+def _container_with_attachments(surface_attachments, topo_attachments=()):
+    """Exported container of a dataset with a measurement and these files."""
+    user = UserFactory()
+    surface = SurfaceFactory(created_by=user)
+    topo = Topography1DFactory(surface=surface)
+    for name, content in surface_attachments:
+        _attach(surface.attachments, name, content)
+    for name, content in topo_attachments:
+        _attach(topo.attachments, name, content)
+    return _export_to_tempfile([surface])
+
+
+def _import_fails(filename, match):
+    try:
+        with zipfile.ZipFile(filename, mode="r") as zf:
+            with pytest.raises(ValueError, match=match):
+                import_container_zip(zf, UserFactory())
+    finally:
+        os.remove(filename)
+    # Nothing was created
+    assert not Surface.objects.filter(description__contains="Imported").exists()
+
+
+@pytest.mark.django_db
+def test_import_rejects_too_many_attachments(settings):
+    """Those of the surface and its measurements count together."""
+    settings.TOPOBANK_MAX_ATTACHMENTS_PER_SURFACE = 2
+    filename = _container_with_attachments(
+        [("a.txt", b"a"), ("b.txt", b"b")], [("c.txt", b"c")]
+    )
+    _import_fails(filename, "at most 2")
+
+
+@pytest.mark.django_db
+def test_import_rejects_an_attachment_too_large(settings):
+    settings.TOPOBANK_MAX_ATTACHMENT_UPLOAD_BYTES = 10
+    filename = _container_with_attachments([], [("big.txt", b"x" * 11)])
+    _import_fails(filename, "larger than 10 B")
+
+
+@pytest.mark.django_db
+def test_import_accepts_attachments_at_the_limits(settings):
+    settings.TOPOBANK_MAX_ATTACHMENTS_PER_SURFACE = 2
+    settings.TOPOBANK_MAX_ATTACHMENT_UPLOAD_BYTES = 10
+    filename = _container_with_attachments([("a.txt", b"x" * 10)], [("b.txt", b"b")])
+    try:
+        with zipfile.ZipFile(filename, mode="r") as zf:
+            (imported,) = import_container_zip(zf, UserFactory())
+    finally:
+        os.remove(filename)
+    assert len(imported.attachments) == 1
+
+
+@pytest.mark.django_db
+def test_import_rejects_an_attachment_missing_from_the_archive():
+    filename = _container_with_attachments([("a.txt", b"a")])
+    rewritten = filename + ".rewritten.zip"
+    with zipfile.ZipFile(filename) as src, zipfile.ZipFile(rewritten, "w") as dst:
+        for item in src.infolist():
+            if item.filename != "attachments/a.txt":
+                dst.writestr(item, src.read(item.filename))
+    os.remove(filename)
+    _import_fails(rewritten, "not in the archive")
