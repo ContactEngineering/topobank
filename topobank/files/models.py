@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 import xarray
 from django.conf import settings
 from django.core.exceptions import SuspiciousFileOperation
-from django.core.files.base import ContentFile
+from django.core.files.base import ContentFile, File
 from django.core.files.storage import default_storage
 from django.db import models, transaction
 from django.db.models import Q, Value
@@ -493,6 +493,16 @@ class Manifest(PermissionMixin, models.Model):
         itself is as confirmed as an upload that was found in storage. Pass
         `size_bytes` where the caller knows it, so that storage need not be asked.
         """
+        if self.kind == "att":
+            # A storage backend that is not told the type guesses it from the
+            # name, and would serve an `.html` or `.svg` attachment inline
+            from .upload import storage_content_type
+
+            if not isinstance(fobj, File):
+                fobj = File(fobj)
+            fobj.content_type = self.content_type or storage_content_type(
+                self.filename
+            )
         if self.file:
             # The reference goes with the file: should storing the new file
             # fail, the manifest must not keep pointing at a deleted one
