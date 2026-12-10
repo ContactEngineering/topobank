@@ -9,10 +9,12 @@ import zipfile
 from unittest import mock
 
 import pytest
+from django.core.files.base import ContentFile
 from notifications.models import Notification
 from topobank_file_processing.files import SQUEEZED_FILENAME
 
 import topobank
+from topobank.files.models import Manifest
 from topobank.manager.export_zip import export_container_zip
 from topobank.manager.import_zip import import_container_zip, load_container_metadata
 from topobank.manager.models import Surface, Topography
@@ -299,3 +301,220 @@ def test_import_preserves_surface_order():
         os.remove(outfile.name)
 
     assert [s.name for s in imported] == [s.name for s in surfaces]
+
+
+def _export_to_tempfile(surfaces):
+    outfile = tempfile.NamedTemporaryFile(mode="wb", delete=False, suffix=".zip")
+    export_container_zip(outfile, surfaces)
+    outfile.close()
+    return outfile.name
+
+
+def _attach(folder, filename, content, kind="att", note=""):
+    folder.save_file(filename, kind, ContentFile(content))
+    if note:
+        manifest = folder.find_file(filename)
+        manifest.note = note
+        manifest.save()
+
+
+@pytest.mark.django_db
+def test_container_contains_attachments():
+    """Files attached to a surface and a measurement are bundled and listed."""
+    user = UserFactory()
+    surface = SurfaceFactory(created_by=user)
+    topo = Topography1DFactory(surface=surface)
+    _attach(surface.attachments, "certificate.pdf", b"Certificate", note="Rev. C")
+    _attach(topo.attachments, "photo.png", b"Photo")
+    # Files the system derived are not attachments and stay out of the archive
+    _attach(surface.attachments, "report.json", b"{}", kind="der")
+
+    filename = _export_to_tempfile([surface])
+    try:
+        with zipfile.ZipFile(filename, mode="r") as zf:
+            meta = json.load(zf.open("index.json"))
+            (surface_meta,) = meta["surfaces"]
+            assert surface_meta["attachments"] == [
+                {
+                    "filename": "certificate.pdf",
+                    "file": "attachments/certificate.pdf",
+                    "note": "Rev. C",
+                }
+            ]
+            (topo_meta,) = surface_meta["topographies"]
+            (topo_attachment,) = topo_meta["attachments"]
+            assert topo_attachment["filename"] == "photo.png"
+            # The note is omitted when empty (exclude_none)
+            assert "note" not in topo_attachment
+            assert topo_attachment["file"].endswith("-attachments/photo.png")
+
+            assert zf.read("attachments/certificate.pdf") == b"Certificate"
+            assert zf.read(topo_attachment["file"]) == b"Photo"
+            assert not any(n.endswith("report.json") for n in zf.namelist())
+            assert "attachments" in zf.read("README.txt").decode()
+    finally:
+        os.remove(filename)
+
+
+@pytest.mark.django_db
+def test_container_attachments_roundtrip():
+    """Importing a container restores the attachments of surfaces and measurements."""
+    user = UserFactory()
+    surfaces = [SurfaceFactory(created_by=user, name=f"S{i}") for i in range(2)]
+    topo = Topography1DFactory(surface=surfaces[1])
+    _attach(surfaces[0].attachments, "certificate.pdf", b"Certificate", note="Rev. C")
+    _attach(topo.attachments, "photo.png", b"Photo")
+    _attach(topo.attachments, "notes.txt", b"Some notes")
+
+    filename = _export_to_tempfile(surfaces)
+    importer = UserFactory()
+    try:
+        with zipfile.ZipFile(filename, mode="r") as zf:
+            imported = import_container_zip(zf, importer)
+    finally:
+        os.remove(filename)
+
+    def contents(folder):
+        return {m.filename: m.read() for m in folder.get_valid_files()}
+
+    surface0, surface1 = imported
+    assert contents(surface0.attachments) == {"certificate.pdf": b"Certificate"}
+    manifest = surface0.attachments.find_file("certificate.pdf")
+    assert manifest.kind == "att"
+    assert manifest.note == "Rev. C"
+    assert manifest.created_by == importer
+    assert manifest.permissions == surface0.permissions
+    assert contents(surface1.attachments) == {}
+
+    (imported_topo,) = surface1.topography_set.all()
+    assert contents(imported_topo.attachments) == {
+        "photo.png": b"Photo",
+        "notes.txt": b"Some notes",
+    }
+    assert imported_topo.attachments.find_file("photo.png").content_type == "image/png"
+
+
+@pytest.mark.django_db
+def test_container_without_attachments_imports():
+    """A container without attachments omits the key and still imports."""
+    user = UserFactory()
+    surface = SurfaceFactory(created_by=user)
+    Topography1DFactory(surface=surface)
+
+    filename = _export_to_tempfile([surface])
+    importer = UserFactory()
+    try:
+        with zipfile.ZipFile(filename, mode="r") as zf:
+            meta = json.load(zf.open("index.json"))
+            (surface_meta,) = meta["surfaces"]
+            assert "attachments" not in surface_meta
+            assert "attachments" not in surface_meta["topographies"][0]
+            assert not any("attachments/" in n for n in zf.namelist())
+            (imported,) = import_container_zip(zf, importer)
+    finally:
+        os.remove(filename)
+
+    assert len(imported.attachments) == 0
+    (imported_topo,) = imported.topography_set.all()
+    assert len(imported_topo.attachments) == 0
+
+
+def _stored_content_types():
+    """Records the content type each stored file is handed to storage with,
+    whichever storage backend the tests run with."""
+    stored = {}
+    # `__class__` of the lazy default storage is that of the backend
+    backend = Manifest._meta.get_field("file").storage.__class__
+    real_save = backend._save
+
+    def _save(storage, name, content):
+        stored[os.path.basename(name)] = getattr(content, "content_type", None)
+        return real_save(storage, name, content)
+
+    return stored, mock.patch.object(backend, "_save", _save)
+
+
+@pytest.mark.django_db
+def test_imported_attachments_are_stored_with_a_safe_content_type():
+    """Storage is told the type, so that it does not guess it from the name: an
+    S3 backend would serve an `.html` attachment inline."""
+    user = UserFactory()
+    surface = SurfaceFactory(created_by=user)
+    _attach(surface.attachments, "page.html", b"<script></script>")
+    _attach(surface.attachments, "photo.png", b"Photo")
+
+    filename = _export_to_tempfile([surface])
+    stored, patch = _stored_content_types()
+    try:
+        with zipfile.ZipFile(filename, mode="r") as zf, patch:
+            import_container_zip(zf, UserFactory())
+    finally:
+        os.remove(filename)
+
+    assert stored["page.html"] == "binary/octet-stream"
+    assert stored["photo.png"] == "image/png"
+
+
+def _container_with_attachments(surface_attachments, topo_attachments=()):
+    """Exported container of a dataset with a measurement and these files."""
+    user = UserFactory()
+    surface = SurfaceFactory(created_by=user)
+    topo = Topography1DFactory(surface=surface)
+    for name, content in surface_attachments:
+        _attach(surface.attachments, name, content)
+    for name, content in topo_attachments:
+        _attach(topo.attachments, name, content)
+    return _export_to_tempfile([surface])
+
+
+def _import_fails(filename, match):
+    try:
+        with zipfile.ZipFile(filename, mode="r") as zf:
+            with pytest.raises(ValueError, match=match):
+                import_container_zip(zf, UserFactory())
+    finally:
+        os.remove(filename)
+    # Nothing was created
+    assert not Surface.objects.filter(description__contains="Imported").exists()
+
+
+@pytest.mark.django_db
+def test_import_rejects_too_many_attachments(settings):
+    """Those of the surface and its measurements count together."""
+    settings.TOPOBANK_MAX_ATTACHMENTS_PER_SURFACE = 2
+    filename = _container_with_attachments(
+        [("a.txt", b"a"), ("b.txt", b"b")], [("c.txt", b"c")]
+    )
+    _import_fails(filename, "at most 2")
+
+
+@pytest.mark.django_db
+def test_import_rejects_an_attachment_too_large(settings):
+    settings.TOPOBANK_MAX_ATTACHMENT_UPLOAD_BYTES = 10
+    filename = _container_with_attachments([], [("big.txt", b"x" * 11)])
+    _import_fails(filename, "larger than 10 B")
+
+
+@pytest.mark.django_db
+def test_import_accepts_attachments_at_the_limits(settings):
+    settings.TOPOBANK_MAX_ATTACHMENTS_PER_SURFACE = 2
+    settings.TOPOBANK_MAX_ATTACHMENT_UPLOAD_BYTES = 10
+    filename = _container_with_attachments([("a.txt", b"x" * 10)], [("b.txt", b"b")])
+    try:
+        with zipfile.ZipFile(filename, mode="r") as zf:
+            (imported,) = import_container_zip(zf, UserFactory())
+    finally:
+        os.remove(filename)
+    assert len(imported.attachments) == 1
+
+
+@pytest.mark.django_db
+def test_import_rejects_an_attachment_missing_from_the_archive():
+    filename = _container_with_attachments([("a.txt", b"a")])
+    rewritten = filename + ".rewritten.zip"
+    with zipfile.ZipFile(filename) as src, zipfile.ZipFile(rewritten, "w") as dst:
+        for item in src.infolist():
+            if item.filename != "attachments/a.txt":
+                dst.writestr(item, src.read(item.filename))
+    os.remove(filename)
+    _import_fails(rewritten, "not in the archive")

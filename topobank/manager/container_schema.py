@@ -16,8 +16,8 @@ Serialization rule
 -------------------
 ``index.json`` is produced with ``model_dump(by_alias=True, exclude_none=True)``:
 any field whose value is ``None`` is omitted entirely. In particular the
-``orcid`` of an author and the ``squeezed-netcdf`` data file are only written
-when present.
+``orcid`` of an author, the ``squeezed-netcdf`` data file and the
+``attachments`` of a surface or topography are only written when present.
 """
 
 from datetime import date
@@ -90,6 +90,17 @@ class DatafileMeta(BaseModel):
     squeezed_netcdf: Optional[str] = Field(default=None, alias="squeezed-netcdf")
 
 
+class AttachmentMeta(BaseModel):
+    """A file attached to a surface or topography."""
+
+    #: Name of the file in the attachments folder of the surface or topography.
+    filename: str
+    #: Path of the file inside the archive.
+    file: str
+    #: Free-text annotation supplied by whoever attached the file.
+    note: Optional[str] = None
+
+
 class TopographyMeta(BaseModel):
     """Metadata of a single topography measurement."""
 
@@ -123,6 +134,9 @@ class TopographyMeta(BaseModel):
     # Only written when the height scale is editable, i.e. not already encoded
     # in the data file itself (see GH 718).
     height_scale: Optional[float] = None
+    # Files attached to the measurement; absent in older archives and when the
+    # measurement has none.
+    attachments: Optional[list[AttachmentMeta]] = None
 
 
 class SurfaceMeta(BaseModel):
@@ -137,6 +151,9 @@ class SurfaceMeta(BaseModel):
     publication: Optional[PublicationMeta] = None
     properties: Optional[list[PropertyMeta]] = None
     topographies: list[TopographyMeta] = Field(default_factory=list)
+    # Files attached to the surface; absent in older archives and when the
+    # surface has none.
+    attachments: Optional[list[AttachmentMeta]] = None
 
 
 class ContainerMeta(BaseModel):
