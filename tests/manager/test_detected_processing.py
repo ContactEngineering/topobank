@@ -22,7 +22,11 @@ from topobank.manager.container_schema import DatafileMeta, TopographyMeta
 from topobank.manager.export_zip import export_container_zip
 from topobank.manager.import_zip import container_processing, import_container_zip
 from topobank.manager.models import Topography, post_refresh_cache
-from topobank.testing.factories import Topography1DFactory, UserFactory
+from topobank.testing.factories import (
+    Topography1DFactory,
+    Topography2DFactory,
+    UserFactory,
+)
 
 _ABSENT = object()
 
@@ -278,3 +282,14 @@ def test_container_processing_drops_what_is_not_known():
         "detected_data_history": None,
         "data_processing_steps": [],
     }
+
+
+@pytest.mark.django_db
+def test_processing_reported_by_a_real_file_is_stored():
+    """A Bruker Vision64 file that says the instrument low-pass filtered the
+    data, read without wrapping the reader."""
+    topo = _inspect(Topography2DFactory(filename="opdx-3.opdx"))
+    assert topo.detected_data_history == Topography.DATA_HISTORY_INSTRUMENT_PROCESSED
+    assert topo.data_history == Topography.DATA_HISTORY_INSTRUMENT_PROCESSED
+    assert [step["name"] for step in topo.data_processing_steps] == ["filter"]
+    assert topo.data_processing_steps[0]["applied_by"] == "instrument"

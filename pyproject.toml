@@ -69,7 +69,7 @@ dependencies = [
 
     # Surface topography I/O and analysis
     # The zarr extra writes the zoomable height pyramid (to_zarr_pyramid)
-    'SurfaceTopography[zarr]>=1.29.0',
+    'SurfaceTopography[zarr]>=1.30.0',
 
     # Validation
     'pydantic',
