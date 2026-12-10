@@ -1010,6 +1010,22 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         ),
     ]
 
+    # What has been done to the data before it was uploaded (GH 998). This is
+    # information for the reader of the data: it does not enter how the data is
+    # read or analyzed.
+    DATA_HISTORY_RAW = "raw"
+    DATA_HISTORY_INSTRUMENT_PROCESSED = "instrument-processed"
+    DATA_HISTORY_MANUALLY_PROCESSED = "manually-processed"
+
+    DATA_HISTORY_CHOICES = [
+        (DATA_HISTORY_RAW, "Raw measurement"),
+        (
+            DATA_HISTORY_INSTRUMENT_PROCESSED,
+            "Automatically post-processed by my instrument",
+        ),
+        (DATA_HISTORY_MANUALLY_PROCESSED, "Manually post-processed"),
+    ]
+
     class Meta(TaskStateModel.Meta):
         ordering = ["measurement_date", "pk"]
         unique_together = (("surface", "name"),)
@@ -1181,6 +1197,16 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         choices=INSTRUMENT_TYPE_CHOICES, default=INSTRUMENT_TYPE_UNDEFINED
     )
     instrument_parameters = models.JSONField(default=dict)
+
+    # Whether the data is a raw measurement or has been post-processed, by the
+    # instrument or by hand (`DATA_HISTORY_CHOICES`); null where unknown
+    data_history = models.CharField(
+        max_length=32,
+        choices=DATA_HISTORY_CHOICES,
+        null=True,
+        blank=True,
+        default=None,
+    )
 
     #
     # Derived files
@@ -1763,6 +1789,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 "type": self.instrument_type,
                 "parameters": self.instrument_parameters,
             },
+            "data_history": self.data_history,
         }
         if self.height_scale_editable:
             result["height_scale"] = self.height_scale

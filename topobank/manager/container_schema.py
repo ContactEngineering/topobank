@@ -117,6 +117,9 @@ class TopographyMeta(BaseModel):
     description: str = ""
     tags: list[str] = Field(default_factory=list)
     instrument: Optional[InstrumentMeta] = None
+    # Whether the data is raw or post-processed (`Topography.DATA_HISTORY_CHOICES`);
+    # absent where unknown, and in containers written before it existed.
+    data_history: Optional[str] = None
     # Only written when the height scale is editable, i.e. not already encoded
     # in the data file itself (see GH 718).
     height_scale: Optional[float] = None
