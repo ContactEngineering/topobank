@@ -161,8 +161,10 @@ def processing_fields(channel):
     as the fields `detected_data_history` and `data_processing_steps`.
 
     Both are None where the file says nothing (no `processing` in the channel's
-    info, or not of the contract's shape); `data_processing_steps` is a list,
-    possibly empty, where the file describes the processing.
+    info, or not of the contract's shape). Each is also None on its own where
+    its part is missing or malformed: `data_processing_steps` is a list,
+    possibly empty, only where the file gives `steps` as a list, so a file that
+    names the history but lists no steps has a history and None for the steps.
     """
     try:
         processing = channel.info.get("processing")
