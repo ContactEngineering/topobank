@@ -142,14 +142,15 @@ def normalize_processing_steps(steps):
     if not isinstance(steps, (list, tuple)):
         return None
     result = []
-    size = 2
+    size = len("[]")
     for entry in steps:
         if len(result) >= MAX_STEPS:
             break
         step = _step(entry)
         if step is None:
             continue
-        size += len(json.dumps(step)) + 1
+        # `json.dumps` separates the steps by ", "
+        size += len(json.dumps(step)) + (len(", ") if result else 0)
         if size > MAX_STEPS_SIZE:
             break
         result.append(step)

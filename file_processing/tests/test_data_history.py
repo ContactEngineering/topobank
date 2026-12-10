@@ -137,3 +137,25 @@ def test_steps_are_bounded_in_size():
     assert len(normalized[0]["name"]) == data_history.MAX_TEXT_LENGTH
     assert len(normalized[0]["parameters"]) == data_history.MAX_PARAMETERS
     assert len(json.dumps(normalized)) <= data_history.MAX_STEPS_SIZE
+
+
+def test_steps_are_bounded_in_size_with_their_separators():
+    """Steps that fit counting one character between two of them, but not
+    counting the two `json.dumps` puts there."""
+    count = data_history.MAX_STEPS
+    # The shortest step whose `count` copies, with separators, are too large
+    length = (data_history.MAX_STEPS_SIZE - len("[]") - (count - 1) * len(", ")) // count + 1
+    assert len("[]") + count * (length + 1) <= data_history.MAX_STEPS_SIZE
+    step = {"name": "s", "parameters": {}}
+    for i in range(count):
+        missing = length - len(json.dumps(step))
+        if missing <= 0:
+            break
+        key = f"p{i}"
+        step["parameters"][key] = ""
+        value = max(0, min(data_history.MAX_TEXT_LENGTH, length - len(json.dumps(step))))
+        step["parameters"][key] = "y" * value
+    assert len(json.dumps(step)) == length
+    normalized = data_history.normalize_processing_steps([step] * count)
+    assert normalized == [step] * (count - 1)
+    assert len(json.dumps(normalized)) <= data_history.MAX_STEPS_SIZE
