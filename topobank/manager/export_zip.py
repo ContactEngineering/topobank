@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os.path
+import shutil
 import textwrap
 import zipfile
 
@@ -22,6 +23,33 @@ from .container_schema import CONTAINER_METADATA_FILENAME, ContainerMeta
 from .models import Topography
 
 _log = logging.getLogger(__name__)
+
+
+def _write_attachments(zf, folder, prefix):
+    """
+    Add the attachments in `folder` to the archive, below `prefix`.
+
+    Only files a user attached are bundled; anything the system derived and
+    stored in the same folder is regenerated on import. Returns the list of
+    attachment descriptions for the metadata file, or None if there are none,
+    so that the key is omitted from ``index.json`` (``exclude_none``).
+    """
+    if folder is None:
+        return None
+    attachment_dicts = []
+    for manifest in folder.get_valid_files().exclude(kind="der").order_by("filename"):
+        name_in_container = f"{prefix}{manifest.filename}"
+        # Stream the file instead of reading it into memory as a whole
+        with manifest.open(mode="rb") as src, zf.open(name_in_container, mode="w") as dst:
+            shutil.copyfileobj(src, dst)
+        attachment_dicts.append(
+            dict(
+                filename=manifest.filename,
+                file=name_in_container,
+                note=manifest.note or None,
+            )
+        )
+    return attachment_dicts or None
 
 
 def export_container_zip(file, surfaces, extra_metadata=None, progress_recorder=None):
@@ -154,10 +182,22 @@ def _write_container(zf, surfaces, extra_metadata, progress_recorder) -> int:
                 # add topography file to ZIP archive
                 zf.writestr(squeezed_name_in_container, squeezed.read())
 
+            #
+            # Add files attached to the measurement
+            #
+            topo_dict["attachments"] = _write_attachments(
+                zf,
+                topography.attachments,
+                f"{surface_prefix}{topography_prefix}{slugified_name}-attachments/",
+            )
+
             topography_dicts.append(topo_dict)
 
         surface_dict = surface.to_dict()
         surface_dict["topographies"] = topography_dicts
+        surface_dict["attachments"] = _write_attachments(
+            zf, surface.attachments, f"{surface_prefix}attachments/"
+        )
 
         surfaces_dicts.append(surface_dict)
 
@@ -205,6 +245,11 @@ def _write_container(zf, surfaces, extra_metadata, progress_recorder) -> int:
       "squeezed" means that the measurement was preprocessed: It was rescaled
       according to the height scale factor, was detrended (if selected) and
       missing data points were filled in (if selected).
+
+    Files attached to a digital surface twin are contained in the folder
+    "attachments" (prefixed with the number of the twin if the archive holds
+    more than one), files attached to a measurement in a folder named like its
+    data file, but with the suffix "-attachments" instead of the extension.
 
     The metadata for the digital twins and the individual measurements can be
     found in the auxiliary file 'index.json'. It is formatted as

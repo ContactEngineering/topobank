@@ -1,12 +1,17 @@
+from typing import Optional
+
 import yaml
 from django.core.files import File
 from django.utils.timezone import now
 
 from ..authorization import get_permission_model
 from ..files.models import Manifest
+from ..files.upload import storage_content_type
+from ..files.utils import is_folder_filename
 from .container_schema import (
     CONTAINER_METADATA_FILENAME,
     LEGACY_METADATA_FILENAME,
+    AttachmentMeta,
     ContainerMeta,
     TopographyMeta,
 )
@@ -50,6 +55,45 @@ def load_container_metadata(surface_zip, unsafe_yaml_loader=False) -> ContainerM
     )
 
 
+def import_attachments(
+    attachments_meta: Optional[list[AttachmentMeta]], surface_zip, folder, user
+):
+    """
+    Restore attached files from a surface container into a folder.
+
+    Parameters
+    ----------
+    attachments_meta : list of AttachmentMeta or None
+        Validated metadata of the attachments. Nothing is done if None.
+    surface_zip : zipfile.ZipFile
+        The container archive holding the files.
+    folder : topobank.files.models.ManifestSet
+        Attachments folder of the newly created surface or topography.
+    user : topobank.users.models.User
+        The user who is recorded as having attached the files.
+    """
+    for attachment_meta in attachments_meta or []:
+        # The name comes from the archive; only accept what an upload could
+        # have been named
+        if not is_folder_filename(attachment_meta.filename):
+            raise ValueError(
+                f"'{attachment_meta.filename}' is not a valid attachment file name."
+            )
+        manifest = Manifest.objects.create(
+            permissions=folder.permissions,
+            folder=folder,
+            filename=attachment_meta.filename,
+            kind="att",
+            created_by=user,
+            note=attachment_meta.note or "",
+            # Derived from the name, never taken from the archive (see
+            # `storage_content_type`)
+            content_type=storage_content_type(attachment_meta.filename),
+        )
+        with surface_zip.open(attachment_meta.file, mode="r") as f:
+            manifest.save_file(File(f))
+
+
 def import_measurement(topo_meta: TopographyMeta, topo_file, surface):
     """
     Create a single topography from a surface container.
@@ -62,6 +106,11 @@ def import_measurement(topo_meta: TopographyMeta, topo_file, surface):
         File object with the topography data.
     surface : Surface
         Surface instance to which the topography belongs.
+
+    Returns
+    -------
+    Topography
+        The newly created topography.
     """
     size_x, *size_rest = topo_meta.size
     size_y = None if len(size_rest) == 0 else size_rest[0]
@@ -106,6 +155,7 @@ def import_measurement(topo_meta: TopographyMeta, topo_file, surface):
     topography.datafile.save_file(File(topo_file))
     # We need to save again to store the new file name
     topography.save()
+    return topography
 
 
 def import_container_zip(
@@ -120,7 +170,8 @@ def import_container_zip(
 
     This function processes a ZIP archive containing surface data, including metadata and topography files. It creates
     Surface instances for each surface in the archive, sets created_by to the specified user, and imports topographies
-    associated with each surface. It also handles optional tagging of surfaces.
+    associated with each surface, as well as the files attached to surfaces and topographies. It also handles optional
+    tagging of surfaces.
 
     The metadata is loaded and validated through the :class:`ContainerMeta` schema, which preferentially reads the
     canonical ``index.json`` and falls back to the legacy ``meta.yml``. Missing optional attributes are filled with the
@@ -186,11 +237,16 @@ def import_container_zip(
                 )
             surface.save()
 
+        import_attachments(surface_meta.attachments, surface_zip, surface.attachments, user)
+
         surfaces.append(surface)
 
         for topo_meta in surface_meta.topographies:
             # We just import the original data file.
             topo_file = surface_zip.open(topo_meta.datafile.original, mode="r")
-            import_measurement(topo_meta, topo_file, surface)
+            topography = import_measurement(topo_meta, topo_file, surface)
+            import_attachments(
+                topo_meta.attachments, surface_zip, topography.attachments, user
+            )
 
     return surfaces
