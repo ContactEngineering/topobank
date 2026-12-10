@@ -42,6 +42,15 @@ With a window, the old runs age out and the coefficient follows the code. The
 cost is that a workflow nobody has run inside the window has no coefficient at
 all, which means the guard abstains: see below, that is the intended direction.
 
+How many data points a measurement holds is a property of its kind: a map holds
+``resolution_x * resolution_y`` heights, a uniform line scan ``resolution_x``,
+and a nonuniform line scan twice that, as its positions are held too. Each kind
+declares its equation on its adapter (``data_point_fields`` and
+``data_point_factor`` in ``topobank_file_processing.kinds``), and this module
+dispatches on the measurement's ``kind``, in Python for a single measurement
+and as a ``CASE`` in SQL for the aggregates. A kind that declares nothing, or
+whose adapter is not installed, is not sized.
+
 A high percentile plus a safety factor absorbs the spread within the window.
 ``autocorrelation``, for instance, ranges over 80-241 B/point, most likely
 because FFT-based workflows pad non-power-of-two grids, though differing kwargs
@@ -57,6 +66,7 @@ cases: a false rejection costs a user a result they could have had, while a
 false acceptance costs no more than what already happens today.
 """
 
+import hashlib
 import logging
 import math
 from collections import defaultdict
@@ -64,16 +74,23 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.core.cache import cache
-from django.db.models import BigIntegerField, F, Max, Value
-from django.db.models.functions import Cast, Coalesce
+from django.db.models import BigIntegerField, Case, F, Max, Value, When
+from django.db.models.functions import Cast
 from django.template.defaultfilters import filesizeformat
 from django.utils import timezone
+from topobank_file_processing.kinds import (
+    UnknownMeasurementKindError,
+    get_adapter,
+    get_adapters,
+)
 
 from .exceptions import AnalysisTooLargeError
 
 _log = logging.getLogger(__name__)
 
-CACHE_KEY = "analysis-sizing-bytes-per-point"
+#: The learned coefficients are cached under this prefix and a digest of what
+#: they depend on; see `cache_key`.
+CACHE_KEY_PREFIX = "analysis-sizing-bytes-per-point"
 
 #: Coefficients change only when an implementation changes, so this can be long.
 CACHE_SECONDS = 3600
@@ -113,6 +130,50 @@ def _setting(name, default):
     return getattr(settings, name, default)
 
 
+def _learning_settings():
+    """The settings the coefficients are learned with, by name."""
+    return {
+        "window_days": _setting(
+            "TOPOBANK_ANALYSIS_MEMORY_WINDOW_DAYS", DEFAULT_WINDOW_DAYS
+        ),
+        "baseline": _setting("TOPOBANK_ANALYSIS_MEMORY_BASELINE", DEFAULT_BASELINE),
+        "min_points": _setting(
+            "TOPOBANK_ANALYSIS_MEMORY_MIN_POINTS", DEFAULT_MIN_POINTS
+        ),
+        "percentile": _setting(
+            "TOPOBANK_ANALYSIS_MEMORY_PERCENTILE", DEFAULT_PERCENTILE
+        ),
+        "min_samples": _setting(
+            "TOPOBANK_ANALYSIS_MEMORY_MIN_SAMPLES", DEFAULT_MIN_SAMPLES
+        ),
+    }
+
+
+def cache_key(learning_settings=None):
+    """
+    Cache key of the learned coefficients.
+
+    A coefficient is bytes per data point, so it is only valid with the
+    equations that counted the data points it was learned from, and with the
+    settings it was learned with. The key carries a digest of both: a
+    deployment that changes the equation of a kind, installs or removes one,
+    or changes a learning setting reads from a new key instead of predicting
+    for up to `CACHE_SECONDS` with coefficients learned under the old ones.
+    (Doubling the data points of nonuniform line scans, for instance, would
+    otherwise double their predicted variable memory.)
+    """
+    if learning_settings is None:
+        learning_settings = _learning_settings()
+    equations = sorted(
+        (kind, tuple(adapter.data_point_fields), adapter.data_point_factor)
+        for kind, adapter in get_adapters().items()
+        if adapter.data_point_fields
+    )
+    state = repr((equations, sorted(learning_settings.items())))
+    digest = hashlib.sha256(state.encode()).hexdigest()[:16]
+    return f"{CACHE_KEY_PREFIX}:{digest}"
+
+
 def _percentile(values, fraction):
     """Nearest-rank percentile. Values must be non-empty."""
     ordered = sorted(values)
@@ -122,16 +183,49 @@ def _percentile(values, fraction):
 
 def _points_expression(prefix=""):
     """
-    Grid points of a topography: line scans have no second dimension.
+    Data points of a measurement as a database expression, by its kind, or
+    ``None`` if no registered kind is sized.
 
-    The cast is not cosmetic. Both resolutions are 32-bit integers, and
+    A ``CASE`` over the ``kind`` column with one branch per kind that declares
+    its equation, so that every row is sized by the equation of its own kind
+    (a dataset may mix maps and line scans). Rows no branch covers are NULL: a
+    kind that is not sized or whose adapter is not installed, a measurement
+    not inspected yet (no kind, or a resolution missing). ``Max`` and the
+    learning of coefficients skip NULL, so such a measurement counts as
+    unknown, not as 0.
+
+    The casts are not cosmetic. The resolutions are 32-bit integers, and
     PostgreSQL multiplies ``integer * integer`` as an integer, so a map beyond
-    roughly 46000 x 46000 would overflow the product - precisely the size of map
-    this guard exists to catch.
+    roughly 46000 x 46000 would overflow the product - precisely the size of
+    map this guard exists to catch.
     """
-    return Cast(
-        f"{prefix}resolution_x", BigIntegerField()
-    ) * Coalesce(F(f"{prefix}resolution_y"), Value(1))
+    whens = []
+    for kind, adapter in get_adapters().items():
+        if not adapter.data_point_fields:
+            continue
+        points = Value(adapter.data_point_factor, output_field=BigIntegerField())
+        for field in adapter.data_point_fields:
+            points = points * Cast(F(f"{prefix}{field}"), BigIntegerField())
+        whens.append(When(**{f"{prefix}kind": kind}, then=points))
+    if not whens:
+        return None
+    return Case(*whens, default=None, output_field=BigIntegerField())
+
+
+def nb_data_points(topography):
+    """Data points of the measurement `topography`, by its kind, or ``None``.
+
+    Read from its columns, never from its data file: this runs while an
+    analysis is submitted. A measurement without a kind (not inspected yet) or
+    of a kind whose adapter is not installed is not sized.
+    """
+    if topography.kind is None:
+        return None
+    try:
+        adapter = get_adapter(topography.kind)
+    except UnknownMeasurementKindError:
+        return None
+    return adapter.nb_data_points(topography)
 
 
 def observed_bytes_per_point(use_cache=True):
@@ -152,45 +246,51 @@ def observed_bytes_per_point(use_cache=True):
     is when its memory was measured. It is set on both the success and the
     failure path, so completed runs always carry one.
     """
+    learning_settings = _learning_settings()
+    key = cache_key(learning_settings)
     if use_cache:
-        cached = cache.get(CACHE_KEY)
+        cached = cache.get(key)
         if cached is not None:
             return cached
 
     from .models import WorkflowResult
 
-    window_days = _setting("TOPOBANK_ANALYSIS_MEMORY_WINDOW_DAYS", DEFAULT_WINDOW_DAYS)
-    baseline = _setting("TOPOBANK_ANALYSIS_MEMORY_BASELINE", DEFAULT_BASELINE)
-    min_points = _setting("TOPOBANK_ANALYSIS_MEMORY_MIN_POINTS", DEFAULT_MIN_POINTS)
-    rows = (
-        WorkflowResult.objects.filter(
-            task_memory__isnull=False,
-            task_memory__gt=0,
-            task_end_time__gte=timezone.now() - timedelta(days=window_days),
-            subject_topography__isnull=False,
-            subject_topography__resolution_x__isnull=False,
+    window_days = learning_settings["window_days"]
+    baseline = learning_settings["baseline"]
+    min_points = learning_settings["min_points"]
+    points_expression = _points_expression("subject_topography__")
+    rows = []
+    if points_expression is not None:
+        rows = (
+            WorkflowResult.objects.filter(
+                task_memory__isnull=False,
+                task_memory__gt=0,
+                task_end_time__gte=timezone.now() - timedelta(days=window_days),
+                subject_topography__isnull=False,
+            )
+            .annotate(points=points_expression)
+            # Also leaves out the measurements that are not sized (NULL)
+            .filter(points__gte=min_points)
+            .values_list("workflow_name", "task_memory", "points")
+            .iterator()
         )
-        .annotate(points=_points_expression("subject_topography__"))
-        .filter(points__gte=min_points)
-        .values_list("workflow_name", "task_memory", "points")
-    )
 
     ratios = defaultdict(list)
-    for workflow_name, task_memory, points in rows.iterator():
+    for workflow_name, task_memory, points in rows:
         # A peak below the assumed baseline carries no per-point information;
         # clamping it to zero instead would drag the percentile down with
         # fabricated "free" runs, so it is skipped entirely.
         if points and task_memory > baseline:
             ratios[workflow_name].append((task_memory - baseline) / points)
 
-    percentile = _setting("TOPOBANK_ANALYSIS_MEMORY_PERCENTILE", DEFAULT_PERCENTILE)
-    min_samples = _setting("TOPOBANK_ANALYSIS_MEMORY_MIN_SAMPLES", DEFAULT_MIN_SAMPLES)
+    percentile = learning_settings["percentile"]
+    min_samples = learning_settings["min_samples"]
     coefficients = {
         name: _percentile(values, percentile)
         for name, values in ratios.items()
         if len(values) >= min_samples
     }
-    cache.set(CACHE_KEY, coefficients, CACHE_SECONDS)
+    cache.set(key, coefficients, CACHE_SECONDS)
     return coefficients
 
 
@@ -211,10 +311,7 @@ def grid_points(analysis):
     from topobank.manager.models import Topography
 
     if analysis.subject_topography_id is not None:
-        topography = analysis.subject_topography
-        if topography.resolution_x is None:
-            return None
-        return topography.resolution_x * (topography.resolution_y or 1)
+        return nb_data_points(analysis.subject_topography)
 
     if analysis.subject_surface_id is not None:
         queryset = Topography.objects.filter(surface_id=analysis.subject_surface_id)
@@ -226,11 +323,12 @@ def grid_points(analysis):
             return None
         queryset = Topography.objects.filter(surface_id__in=surface_ids)
 
-    return (
-        queryset.filter(resolution_x__isnull=False)
-        .annotate(points=_points_expression())
-        .aggregate(largest=Max("points"))["largest"]
-    )
+    points_expression = _points_expression()
+    if points_expression is None:
+        return None
+    return queryset.annotate(points=points_expression).aggregate(
+        largest=Max("points")
+    )["largest"]
 
 
 def estimate_memory(analysis):
