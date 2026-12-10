@@ -10,11 +10,11 @@ from unittest import mock
 
 import pytest
 from django.core.files.base import ContentFile
-from django.core.files.storage import FileSystemStorage
 from notifications.models import Notification
 from topobank_file_processing.files import SQUEEZED_FILENAME
 
 import topobank
+from topobank.files.models import Manifest
 from topobank.manager.export_zip import export_container_zip
 from topobank.manager.import_zip import import_container_zip, load_container_metadata
 from topobank.manager.models import Surface, Topography
@@ -420,15 +420,18 @@ def test_container_without_attachments_imports():
 
 
 def _stored_content_types():
-    """Records the content type each stored file is handed to storage with."""
+    """Records the content type each stored file is handed to storage with,
+    whichever storage backend the tests run with."""
     stored = {}
-    real_save = FileSystemStorage._save
+    # `__class__` of the lazy default storage is that of the backend
+    backend = Manifest._meta.get_field("file").storage.__class__
+    real_save = backend._save
 
     def _save(storage, name, content):
         stored[os.path.basename(name)] = getattr(content, "content_type", None)
         return real_save(storage, name, content)
 
-    return stored, mock.patch.object(FileSystemStorage, "_save", _save)
+    return stored, mock.patch.object(backend, "_save", _save)
 
 
 @pytest.mark.django_db
