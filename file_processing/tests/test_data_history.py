@@ -1,0 +1,161 @@
+"""What a data file says about how its data was processed
+(`channel.info["processing"]`), as an inspection keeps it."""
+
+import json
+
+import numpy as np
+import pytest
+from topobank_file_processing import data_history
+
+
+class _Channel:
+    def __init__(self, info):
+        self.info = info
+
+
+def test_absent_processing_is_unknown():
+    assert data_history.processing_fields(_Channel({})) == {
+        "detected_data_history": None,
+        "data_processing_steps": None,
+    }
+
+
+@pytest.mark.parametrize("processing", [None, "raw", ["raw"], 1])
+def test_processing_of_another_shape_is_unknown(processing):
+    fields = data_history.processing_fields(_Channel({"processing": processing}))
+    assert fields == {"detected_data_history": None, "data_processing_steps": None}
+
+
+def test_a_channel_without_info_is_unknown():
+    class Broken:
+        @property
+        def info(self):
+            raise RuntimeError("no info")
+
+    assert data_history.processing_fields(Broken())["detected_data_history"] is None
+
+
+@pytest.mark.parametrize("history", data_history.DATA_HISTORIES)
+def test_known_histories(history):
+    fields = data_history.processing_fields(
+        _Channel({"processing": {"history": history}})
+    )
+    assert fields == {"detected_data_history": history, "data_processing_steps": None}
+
+
+@pytest.mark.parametrize("history", ["cooked", "RAW", 1, None, ["raw"]])
+def test_unknown_histories(history):
+    assert data_history.normalize_data_history(history) is None
+
+
+def test_steps_are_kept_in_the_contracts_shape():
+    steps = [
+        {
+            "name": " plane fit ",
+            "applied_by": "software",
+            "software": "Gwyddion",
+            "parameters": {
+                "order": np.int64(1),
+                "scale": np.float64(0.5),
+                "flags": np.array([True, False]),
+                "nested": {"a": [1, 2, {"b": "c"}]},
+            },
+            "comment": "an unknown key",
+        },
+        {"name": "median filter", "applied_by": "instrument", "parameters": {}},
+    ]
+    normalized = data_history.normalize_processing_steps(steps)
+    assert normalized == [
+        {
+            "name": "plane fit",
+            "applied_by": "software",
+            "software": "Gwyddion",
+            "parameters": {
+                "order": 1,
+                "scale": 0.5,
+                "flags": [True, False],
+                "nested": {"a": [1, 2]},
+            },
+        },
+        {"name": "median filter", "applied_by": "instrument"},
+    ]
+    json.dumps(normalized, allow_nan=False)
+
+
+def test_malformed_steps_are_dropped():
+    steps = [
+        None,
+        "plane fit",
+        {"applied_by": "software"},
+        {"name": ""},
+        {"name": 3},
+        {
+            "name": "filter",
+            "applied_by": "a cat",
+            "software": ["x"],
+            "parameters": {"nan": float("nan"), "inf": float("inf"), 1: 2,
+                           "obj": object()},
+        },
+    ]
+    assert data_history.normalize_processing_steps(steps) == [{"name": "filter"}]
+
+
+@pytest.mark.parametrize(
+    "applied_by",
+    [np.array(["instrument", "software"]), np.array("instrument"), ["instrument"], 1],
+)
+def test_applied_by_that_is_no_text_is_dropped(applied_by):
+    """Not compared to the choices: an array would raise doing so."""
+    steps = [{"name": "filter", "applied_by": applied_by}]
+    assert data_history.normalize_processing_steps(steps) == [{"name": "filter"}]
+
+
+def test_applied_by_that_is_no_text_does_not_fail_the_channel():
+    channel = _Channel(
+        {"processing": {"history": "raw", "steps": [
+            {"name": "filter", "applied_by": np.array(["instrument", "software"])}
+        ]}}
+    )
+    assert data_history.processing_fields(channel) == {
+        "detected_data_history": "raw",
+        "data_processing_steps": [{"name": "filter"}],
+    }
+
+
+@pytest.mark.parametrize("steps", [None, "plane fit", {"name": "x"}, 3])
+def test_steps_that_are_no_list_are_unknown(steps):
+    assert data_history.normalize_processing_steps(steps) is None
+
+
+def test_steps_are_bounded_in_size():
+    steps = [
+        {"name": "x" * 1000, "parameters": {f"p{i}": "y" * 1000 for i in range(100)}}
+        for _ in range(1000)
+    ]
+    normalized = data_history.normalize_processing_steps(steps)
+    assert 0 < len(normalized) <= data_history.MAX_STEPS
+    assert len(normalized[0]["name"]) == data_history.MAX_TEXT_LENGTH
+    assert len(normalized[0]["parameters"]) == data_history.MAX_PARAMETERS
+    assert len(json.dumps(normalized)) <= data_history.MAX_STEPS_SIZE
+
+
+def test_steps_are_bounded_in_size_with_their_separators():
+    """Steps that fit counting one character between two of them, but not
+    counting the two `json.dumps` puts there."""
+    count = data_history.MAX_STEPS
+    # The shortest step whose `count` copies, with separators, are too large
+    length = (data_history.MAX_STEPS_SIZE - len("[]") - (count - 1) * len(", ")) // count + 1
+    assert len("[]") + count * (length + 1) <= data_history.MAX_STEPS_SIZE
+    step = {"name": "s", "parameters": {}}
+    for i in range(count):
+        missing = length - len(json.dumps(step))
+        if missing <= 0:
+            break
+        key = f"p{i}"
+        step["parameters"][key] = ""
+        value = max(0, min(data_history.MAX_TEXT_LENGTH, length - len(json.dumps(step))))
+        step["parameters"][key] = "y" * value
+    assert len(json.dumps(step)) == length
+    normalized = data_history.normalize_processing_steps([step] * count)
+    assert normalized == [step] * (count - 1)
+    assert len(json.dumps(normalized)) <= data_history.MAX_STEPS_SIZE

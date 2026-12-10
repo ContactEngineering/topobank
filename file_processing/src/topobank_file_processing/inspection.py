@@ -16,6 +16,7 @@ import logging
 import posixpath
 from typing import Any, Dict, List, Optional, Protocol
 
+from .data_history import processing_fields
 from .exceptions import IncompleteMetadataError
 from .files import RUN_FILENAMES
 from .kinds import UnsupportedChannelError, adapter_of_data, get_adapter, infer_kind
@@ -290,6 +291,13 @@ def _inspect(source, params, writer, timer, label, result, reraise=()):
         set_field("height_scale_editable", False)
         # Reset unit information here
         set_field("height_scale", channel.height_scale_factor)
+
+    # How the data was processed before it was uploaded, as the file says.
+    # Taken on every inspection: it is what the file holds, which the user
+    # cannot edit, and a newer reader may find more of it. Whether the user's
+    # own `data_history` follows it is for whoever records the result to
+    # decide, as the measurement knows it.
+    fields.update(processing_fields(channel))
 
     #
     # We now look for optional metadata. Only import it from the file on first read,

@@ -37,6 +37,10 @@ from SurfaceTopography.Container.SurfaceContainer import SurfaceContainer
 from SurfaceTopography.IO import ReaderBase
 from SurfaceTopography.Metadata import InstrumentParametersModel
 from SurfaceTopography.Support.UnitConversion import length_units
+from topobank_file_processing.data_history import (
+    normalize_data_history,
+    normalize_processing_steps,
+)
 from topobank_file_processing.files import (
     RUN_FILENAMES,
     SQUEEZED_DATAFILE_FORMAT,
@@ -237,6 +241,12 @@ def _validate_inspection_result(result, prefix):
 
 def _inspected_value(field, value):
     """`value` of `field` as an inspection result holds it, as Python."""
+    if field.name == "detected_data_history":
+        # A history this version does not know is not known
+        return normalize_data_history(value)
+    if field.name == "data_processing_steps":
+        # What a file says, in the shape that is stored and shown
+        return normalize_processing_steps(value)
     if isinstance(field, models.DateField) and isinstance(value, str):
         # A date the file gives with a time of day, as it came through JSON
         value = parse_datetime(value) or value
@@ -1208,6 +1218,28 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         default=None,
     )
 
+    # How the data was processed, as its data file says (GH 998): what the
+    # file says of its history (`DATA_HISTORY_CHOICES`), and the processing
+    # steps it lists, each `{"name", "applied_by", "software", "parameters"}`
+    # (`topobank_file_processing.data_history`). Determined anew by every
+    # inspection; null where the file says nothing about it. An empty list of
+    # steps is a file that says no step was applied. `data_history` takes the
+    # detected history where the user has not chosen one (see
+    # `_record_inspection`). Like `data_history`, information for the reader:
+    # neither enters how the data is read or analyzed. (The steps TopoBank
+    # itself runs on the file are `processing_steps`, `ProcessingStepRecord`.)
+    detected_data_history = models.CharField(
+        max_length=32,
+        choices=DATA_HISTORY_CHOICES,
+        null=True,
+        blank=True,
+        default=None,
+        editable=False,
+    )
+    data_processing_steps = models.JSONField(
+        null=True, blank=True, default=None, editable=False
+    )
+
     #
     # Derived files
     #
@@ -1280,6 +1312,13 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             "instrument_parameters",
             "instrument_type",
         )
+    )
+
+    # The fields an inspection determines that describe the data without
+    # entering what is computed from it: finding other values of them is no
+    # change of the data (see `_record`)
+    _DESCRIPTIVE_INSPECTED_FIELDS = frozenset(
+        ("detected_data_history", "data_processing_steps")
     )
 
     # Fields owned by the task machinery, which `refresh_cache` never writes
@@ -1790,6 +1829,8 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 "parameters": self.instrument_parameters,
             },
             "data_history": self.data_history,
+            "detected_data_history": self.detected_data_history,
+            "data_processing_steps": self.data_processing_steps,
         }
         if self.height_scale_editable:
             result["height_scale"] = self.height_scale
@@ -2461,7 +2502,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             found = getattr(self, field.attname)
             if name not in self._EDITABLE_INSPECTED_FIELDS or found != loaded:
                 changed.append(name)
-            if loaded is not None and not _same_value(field, found, loaded):
+            if (
+                loaded is not None
+                and name not in self._DESCRIPTIVE_INSPECTED_FIELDS
+                and not _same_value(field, found, loaded)
+            ):
                 altered = True
             if name in self._DATA_FIELDS and not _same_value(field, found, loaded):
                 data_altered = True
@@ -2537,6 +2582,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             # changed concurrently and nothing references the old files.
             self._inspection_changed_data = not failed
             self.data_changed = failed
+            self._adopt_detected_data_history(self.data_history)
             with transaction.atomic():
                 retired = self._attach_derived(result, row=None)
                 self._save_inspection()
@@ -2552,7 +2598,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         )
         self._inspection_changed_data = False
         with transaction.atomic():
-            row = self._lock_row("data_changed", "data_version", *self._DERIVED_COLUMNS)
+            row = self._lock_row(
+                "data_changed", "data_version", "data_history", *self._DERIVED_COLUMNS
+            )
             if row is None:
                 _log.warning(
                     "refresh_cache: topography %s was deleted while it was being "
@@ -2570,6 +2618,8 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 )
                 self._discard(result.written_keys(), prefix, row)
                 return False
+            if self._adopt_detected_data_history(row["data_history"]):
+                fields.append("data_history")
             retired = self._attach_derived(result, row)
             if data_altered and (failed or not result.derived):
                 # Values found that the derived files kept were not computed
@@ -2615,6 +2665,17 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 retired_to.extend(retired)
             else:
                 transaction.on_commit(lambda: _delete_all(retired))
+        return True
+
+    def _adopt_detected_data_history(self, current):
+        """Take the data history the data file says (`detected_data_history`)
+        as the measurement's, where it has none: `current`, as the row holds it
+        now, so that a choice the user made while the file was processed
+        stands. A history the user has chosen is never replaced. Returns
+        whether it was taken."""
+        if current is not None or self.detected_data_history is None:
+            return False
+        self.data_history = self.detected_data_history
         return True
 
     def _discard(self, keys, prefix, row=None):

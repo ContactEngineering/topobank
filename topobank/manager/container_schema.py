@@ -131,6 +131,11 @@ class TopographyMeta(BaseModel):
     # Whether the data is raw or post-processed (`Topography.DATA_HISTORY_CHOICES`);
     # absent where unknown, and in containers written before it existed.
     data_history: Optional[str] = None
+    # How the data was processed, as its data file says
+    # (`Topography.detected_data_history`, `Topography.data_processing_steps`);
+    # absent where unknown. Determined anew when the data file is inspected.
+    detected_data_history: Optional[str] = None
+    data_processing_steps: Optional[list] = None
     # Only written when the height scale is editable, i.e. not already encoded
     # in the data file itself (see GH 718).
     height_scale: Optional[float] = None

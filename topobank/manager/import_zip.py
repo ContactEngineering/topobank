@@ -3,6 +3,10 @@ from typing import Optional
 import yaml
 from django.core.files import File
 from django.utils.timezone import now
+from topobank_file_processing.data_history import (
+    normalize_data_history,
+    normalize_processing_steps,
+)
 
 from ..authorization import get_permission_model
 from ..files.models import Manifest
@@ -65,6 +69,20 @@ def container_data_history(topo_meta: TopographyMeta):
     unknown: absent, or a value this version of TopoBank does not know."""
     known = {value for value, _ in Topography.DATA_HISTORY_CHOICES}
     return topo_meta.data_history if topo_meta.data_history in known else None
+
+
+def container_processing(topo_meta: TopographyMeta):
+    """How the data of a measurement in a container was processed, as its data
+    file says, as the fields of `Topography`: what this version of TopoBank
+    can make of it, None where it is unknown."""
+    return {
+        "detected_data_history": normalize_data_history(
+            topo_meta.detected_data_history
+        ),
+        "data_processing_steps": normalize_processing_steps(
+            topo_meta.data_processing_steps
+        ),
+    }
 
 
 def check_attachments(surface_meta, surface_zip):
@@ -194,6 +212,7 @@ def import_measurement(topo_meta: TopographyMeta, topo_file, surface):
         detrend_mode=topo_meta.detrend_mode,
         is_periodic=topo_meta.is_periodic,
         data_history=container_data_history(topo_meta),
+        **container_processing(topo_meta),
     )
 
     if topo_meta.instrument is not None:

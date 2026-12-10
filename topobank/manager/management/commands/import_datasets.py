@@ -11,7 +11,11 @@ from django.contrib.auth import get_user_model as _get_user_model
 from django.core.management.base import BaseCommand, CommandError
 from django.utils.timezone import now
 
-from topobank.manager.import_zip import container_data_history, load_container_metadata
+from topobank.manager.import_zip import (
+    container_data_history,
+    container_processing,
+    load_container_metadata,
+)
 from topobank.manager.models import Surface, Topography
 from topobank.properties.models import Property
 
@@ -101,6 +105,7 @@ class Command(BaseCommand):
             detrend_mode=topo_meta.detrend_mode,
             is_periodic=topo_meta.is_periodic,
             data_history=container_data_history(topo_meta),
+            **container_processing(topo_meta),
         )
 
         if topo_meta.instrument is not None:
