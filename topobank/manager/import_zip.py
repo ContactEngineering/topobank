@@ -60,6 +60,13 @@ def load_container_metadata(surface_zip, unsafe_yaml_loader=False) -> ContainerM
     )
 
 
+def container_data_history(topo_meta: TopographyMeta):
+    """The `data_history` of a measurement in a container, or None where it is
+    unknown: absent, or a value this version of TopoBank does not know."""
+    known = {value for value, _ in Topography.DATA_HISTORY_CHOICES}
+    return topo_meta.data_history if topo_meta.data_history in known else None
+
+
 def check_attachments(surface_meta, surface_zip):
     """
     Check the attachments of a surface in a container before importing any.
@@ -186,6 +193,7 @@ def import_measurement(topo_meta: TopographyMeta, topo_file, surface):
         fill_undefined_data_mode=topo_meta.fill_undefined_data_mode,
         detrend_mode=topo_meta.detrend_mode,
         is_periodic=topo_meta.is_periodic,
+        data_history=container_data_history(topo_meta),
     )
 
     if topo_meta.instrument is not None:

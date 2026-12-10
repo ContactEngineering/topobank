@@ -224,6 +224,8 @@ def _write_container(zf, surfaces, extra_metadata, progress_recorder) -> int:
             metadata.model_dump(by_alias=True, exclude_none=True),
             indent=4,
             cls=ExtendedJSONEncoder,
+            # Keep units such as "µm" readable; writestr encodes as UTF-8
+            ensure_ascii=False,
         ),
     )
 

@@ -211,6 +211,26 @@ def test_container_extra_metadata_roundtrip():
 
 
 @pytest.mark.django_db
+def test_container_metadata_keeps_non_ascii_readable():
+    """Non-ASCII text such as "µm" is written as is, not escaped (#374)."""
+    user = UserFactory()
+    surface = SurfaceFactory(created_by=user, name="Rauheit µm-Skala")
+
+    outfile = tempfile.NamedTemporaryFile(mode="wb", delete=False)
+    export_container_zip(outfile, [surface])
+    outfile.close()
+
+    try:
+        with zipfile.ZipFile(outfile.name, mode="r") as zf:
+            raw = zf.read("index.json").decode("utf-8")
+            assert "Rauheit µm-Skala" in raw
+            assert "\\u00b5" not in raw
+            assert load_container_metadata(zf).surfaces[0].name == "Rauheit µm-Skala"
+    finally:
+        os.remove(outfile.name)
+
+
+@pytest.mark.django_db
 def test_container_without_extra_metadata_omits_key():
     """Without ``extra_metadata`` the ``extra`` key is absent (exclude_none)."""
     user = UserFactory()

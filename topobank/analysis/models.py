@@ -415,28 +415,13 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         self.fix_folder()
         return self.folder.exists(self.result_file_name)
 
-    @property
-    def storage_prefix(self):
-        """Return prefix used for storage.
-
-        Looks like a relative path to a directory.
-        If storage is on filesystem, the prefix should correspond
-        to a real directory.
-        """
-        if self.id is None:
-            raise RuntimeError(
-                "This `WorkflowResult` does not have an id yet; the storage prefix is not "
-                "yet known."
-            )
-        return "analyses/{}".format(self.id)
-
     def fix_folder(self):
         """
         Fill folder, if yet unfilled.
 
-        List of files names ['<file_prefix_name>/file'].
-        If storage is on filesystem, the prefix should correspond
-        to a real directory.
+        Results of old analyses were written directly to the storage under
+        `analyses/<id>/` and have no folder. This collects these files into
+        a new folder.
         """
         if self.folder:
             return
@@ -449,7 +434,9 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
             permissions=self.permissions, read_only=True
         )
         self.save(update_fields=["folder"])
-        dir_tuple = default_storage.listdir(self.storage_prefix)
+        # Legacy location of the result files
+        legacy_prefix = f"analyses/{self.id}"
+        dir_tuple = default_storage.listdir(legacy_prefix)
         for filename in dir_tuple[1]:
             manifest = Manifest.objects.create(
                 permissions=self.permissions,
@@ -457,7 +444,7 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
                 kind="der",
                 folder=self.folder,
             )
-            manifest.file.name = f"{self.storage_prefix}/{filename}"
+            manifest.file.name = f"{legacy_prefix}/{filename}"
             manifest.save(update_fields=["file"])
 
     def get_related_surfaces(self):
@@ -864,21 +851,21 @@ class Workflow:
         """
         Submit workflow for a single subject.
 
-        Unlike `submit_for_surfaces`, this method checks that `user` may view
-        `subject` (`subject.authorize_user(user, "view")`), which raises
-        `PermissionDenied`, or a not-found error depending on the permission
-        backend, if it may not. That contradicts the decision that
-        authorization belongs to the API layer (#1347); whether the check moves
-        to the callers or stays as a documented exception is open in #1466.
+        This method does not check permissions. Authorization is the job of
+        the API layer that serves topobank (see #1347 and #1466), as for
+        `submit_for_surfaces`: the caller must have established that `user`
+        may view `subject`, for instance by taking it from a queryset limited
+        to what `user` may access.
 
         Parameters
         ----------
         user : topobank.users.models.User
-            Users which should see the WorkflowResult; must be allowed to view
-            `subject`.
+            User submitting the workflow. Recorded as creator of a new
+            WorkflowResult and given edit permission on it; not checked
+            against `subject`.
         subject : Tag or Topography or Surface
             Instance which will be subject of the WorkflowResult (first argument of WorkflowResult
-            function).
+            function), already authorized for `user` by the caller.
         kwargs : dict, optional
             Keyword arguments for the function which should be saved to database. If
             None is given, the default arguments for the given WorkflowResult function are
@@ -887,8 +874,8 @@ class Workflow:
         force_submit : bool, optional
             Submit even if WorkflowResult already exists. (Default: False)
         """
-        # Check if user can actually access the subject
-        subject.authorize_user(user, "view")
+        # No permission check here: the caller has authorized `user` for
+        # `subject` (see the docstring)
 
         # Check whether there is an implementation for this Workflow/subject combination
         if not self.has_implementation(type(subject)):
@@ -1034,8 +1021,7 @@ class Workflow:
         the API layer that serves topobank (see #1347): the caller must have
         established that `user` may use every surface in `surfaces`, for
         instance by taking them from a queryset limited to what `user` may
-        access. Whether `Workflow.submit` should follow the same contract is
-        open in #1466.
+        access. `Workflow.submit` follows the same contract.
 
         Parameters
         ----------
