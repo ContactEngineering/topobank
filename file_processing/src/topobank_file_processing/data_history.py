@@ -114,7 +114,8 @@ def _step(entry):
         return None
     step = {"name": name}
     applied_by = entry.get("applied_by")
-    if applied_by in APPLIED_BY:
+    # Text first: comparing an array, say, to text gives no truth value
+    if isinstance(applied_by, str) and applied_by in APPLIED_BY:
         step["applied_by"] = applied_by
     software = _text(entry.get("software"))
     if software is not None:

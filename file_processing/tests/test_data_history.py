@@ -100,6 +100,28 @@ def test_malformed_steps_are_dropped():
     assert data_history.normalize_processing_steps(steps) == [{"name": "filter"}]
 
 
+@pytest.mark.parametrize(
+    "applied_by",
+    [np.array(["instrument", "software"]), np.array("instrument"), ["instrument"], 1],
+)
+def test_applied_by_that_is_no_text_is_dropped(applied_by):
+    """Not compared to the choices: an array would raise doing so."""
+    steps = [{"name": "filter", "applied_by": applied_by}]
+    assert data_history.normalize_processing_steps(steps) == [{"name": "filter"}]
+
+
+def test_applied_by_that_is_no_text_does_not_fail_the_channel():
+    channel = _Channel(
+        {"processing": {"history": "raw", "steps": [
+            {"name": "filter", "applied_by": np.array(["instrument", "software"])}
+        ]}}
+    )
+    assert data_history.processing_fields(channel) == {
+        "detected_data_history": "raw",
+        "data_processing_steps": [{"name": "filter"}],
+    }
+
+
 @pytest.mark.parametrize("steps", [None, "plane fit", {"name": "x"}, 3])
 def test_steps_that_are_no_list_are_unknown(steps):
     assert data_history.normalize_processing_steps(steps) is None
