@@ -855,11 +855,7 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
 
         # Lock the row and read the time of deletion from it, so that a
         # concurrent deletion or restore cannot interleave with this one
-        locked = (
-            Surface.all_objects.select_for_update()
-            .only("deleted_at", "deleted_by")
-            .get(pk=self.pk)
-        )
+        locked = Surface.all_objects.select_for_update().get(pk=self.pk)
         self.deleted_at = locked.deleted_at
         self.deleted_by = locked.deleted_by
         if self.deleted_at is None:
@@ -879,8 +875,10 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
         self.deleted_at = None
         self.deleted_by = None
         self.save(update_fields=["deleted_at", "deleted_by"])
-        # The search document includes the measurements, which were hidden
-        self.update_search_vector()
+        # The search document includes the measurements, which were hidden.
+        # Built from the row as locked, not from this instance, whose name or
+        # description may predate an edit.
+        locked.update_search_vector()
 
     def build_search_document(self):
         """Assemble the plain-text document used for full-text search.
@@ -1608,17 +1606,35 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             if not run_task(self) and self.task_state == TaskStateModel.STARTED:
                 run_task(self, force=True)
 
+    @transaction.atomic
     def lazy_delete(self, deleted_by=None):
         """Mark this measurement for deletion.
 
         `deleted_by` is the user performing the deletion. Pass None for system
         operations.
+
+        Deleting a measurement that is already deleted keeps the original time
+        of deletion and user, which `restore` uses to find what was deleted
+        with it. The dataset row is locked first, then this one, in the order
+        `restore` and `Surface.lazy_delete` take them, so that concurrent
+        deletions and restores take effect one after the other.
         """
+        surface = Surface.all_objects.select_for_update().get(pk=self.surface_id)
+        locked = (
+            Topography.all_objects.select_for_update()
+            .only("deleted_at", "deleted_by")
+            .get(pk=self.pk)
+        )
+        if locked.deleted_at is not None:
+            self.deleted_at = locked.deleted_at
+            self.deleted_by = locked.deleted_by
+            return
         self.deleted_at = timezone.now()
         self.deleted_by = deleted_by
         self.save(update_fields=["deleted_at", "deleted_by"])
-        measurements_changed.send(sender=Topography, surface=self.surface)
-        self.surface.update_search_vector()
+        measurements_changed.send(sender=Topography, surface=surface)
+        # From the dataset as locked, not the one cached on this instance
+        surface.update_search_vector()
 
     @property
     def permanently_deleted_at(self):

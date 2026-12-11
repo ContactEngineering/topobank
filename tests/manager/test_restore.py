@@ -214,10 +214,48 @@ def test_restore_measurement_rereads_the_dataset_state():
 def test_restore_dataset_rereads_its_state():
     user = UserFactory()
     surface = SurfaceFactory(created_by=user)
-    stale = _reload(surface)
     surface.lazy_delete(deleted_by=user)
+    # Loaded while the dataset is deleted, before another copy restores it
+    stale = _reload(surface)
+    assert stale.deleted_at is not None
     _reload(surface).restore()
 
     # The stale copy still thinks the dataset is deleted
     with pytest.raises(RestoreError):
         stale.restore()
+
+
+@pytest.mark.django_db
+def test_deleting_a_deleted_measurement_keeps_its_time_of_deletion(test_workflow):
+    user = UserFactory()
+    surface = SurfaceFactory(created_by=user)
+    topo = Topography1DFactory(surface=surface)
+    result = TopographyAnalysisFactory(subject_topography=topo)
+    topo.lazy_delete(deleted_by=user)
+    first = _reload(topo).deleted_at
+    # Results deleted with the measurement carry its time of deletion
+    WorkflowResult.objects.filter(pk=result.pk).update(deleted_at=first)
+
+    _reload(topo).lazy_delete(deleted_by=UserFactory())
+
+    topo = _reload(topo)
+    assert topo.deleted_at == first
+    assert topo.deleted_by == user
+    topo.restore()
+    assert Topography.objects.filter(pk=topo.pk).exists()
+    assert WorkflowResult.objects.get(pk=result.pk).deleted_at is None
+
+
+@pytest.mark.django_db
+def test_restore_dataset_indexes_its_current_name():
+    user = UserFactory()
+    surface = SurfaceFactory(created_by=user, name="Old name")
+    surface.lazy_delete(deleted_by=user)
+    stale = _reload(surface)
+    Surface.all_objects.filter(pk=surface.pk).update(name="Zirconia")
+
+    stale.restore()
+
+    assert Surface.objects.filter(
+        pk=surface.pk, search_vector="zirconia"
+    ).exists()
