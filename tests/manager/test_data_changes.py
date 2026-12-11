@@ -19,7 +19,11 @@ from topobank_file_processing.steps import SqueezedStep
 
 from topobank.analysis.models import WorkflowResult
 from topobank.manager.models import Surface, Topography
-from topobank.testing.factories import Topography1DFactory, Topography2DFactory
+from topobank.testing.factories import (
+    SurfaceFactory,
+    Topography1DFactory,
+    Topography2DFactory,
+)
 
 
 @pytest.fixture
@@ -116,6 +120,49 @@ def test_an_edit_changes_the_data_at_once(analysis_of):
     assert _fresh(topo).derived_files_are_current()
 
 
+def _surface_version(surface_id):
+    return Surface.objects.get(pk=surface_id).data_version
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("field", ["surface", "surface_id"])
+def test_moving_a_measurement_with_a_partial_save_changes_both_datasets(field):
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    old_surface_id = topo.surface_id
+    new_surface = SurfaceFactory(created_by=topo.created_by)
+    old_version = _surface_version(old_surface_id)
+    new_version = _surface_version(new_surface.pk)
+
+    moved = _fresh(topo)
+    moved.surface = new_surface
+    moved.save(update_fields=[field])
+
+    assert _fresh(topo).surface_id == new_surface.pk
+    assert _surface_version(old_surface_id) == old_version + 1
+    assert _surface_version(new_surface.pk) == new_version + 1
+
+
+@pytest.mark.django_db
+def test_a_partial_edit_from_a_stale_instance_changes_the_current_dataset():
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    old_surface_id = topo.surface_id
+    new_surface = SurfaceFactory(created_by=topo.created_by)
+    stale = _fresh(topo)
+    moved = _fresh(topo)
+    moved.surface = new_surface
+    moved.save()
+    old_version = _surface_version(old_surface_id)
+    new_version = _surface_version(new_surface.pk)
+
+    # Still thinks it is in the old dataset, but does not write the dataset
+    stale.fill_undefined_data_mode = Topography.FILL_UNDEFINED_DATA_MODE_HARMONIC
+    stale.save(update_fields=["fill_undefined_data_mode"])
+
+    assert _fresh(topo).surface_id == new_surface.pk
+    assert _surface_version(old_surface_id) == old_version
+    assert _surface_version(new_surface.pk) == new_version + 1
+
+
 @pytest.mark.django_db
 def test_an_edit_that_leaves_the_data_alone_keeps_the_version():
     topo = Topography2DFactory(size_x=1, size_y=1)
@@ -190,6 +237,38 @@ def test_only_another_version_of_the_squeezed_step_changes_the_data(
 
     assert _fresh(topo).data_version == version + (1 if changes else 0)
     assert _fresh(topo).derived_files_are_current()
+
+
+@pytest.mark.django_db
+def test_another_version_of_the_squeezed_step_written_alone_changes_the_data(
+    analysis_of,
+):
+    """`make_squeezed` reruns the step on its own, outside a full run."""
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    topo.processing_steps.filter(name="squeezed").update(version="0")
+    analysis = analysis_of(topo)
+    version, surface_version = _versions(topo)
+
+    _fresh(topo).make_squeezed()
+
+    assert topo.processing_steps.get(name="squeezed").version == SqueezedStep.version
+    assert _versions(topo) == (version + 1, surface_version + 1)
+    assert _outdated(analysis)
+    # Its version is recorded, so a full run finds nothing else
+    _fresh(topo).refresh_cache()
+    assert _versions(topo) == (version + 1, surface_version + 1)
+    assert _fresh(topo).derived_files_are_current()
+
+
+@pytest.mark.django_db
+def test_the_same_squeezed_step_written_alone_keeps_the_version():
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    versions = _versions(topo)
+
+    _fresh(topo).make_squeezed()
+
+    assert _versions(topo) == versions
+    assert _fresh(topo).squeezed_datafile_is_current()
 
 
 #

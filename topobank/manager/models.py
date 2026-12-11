@@ -1566,6 +1566,8 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         # measurement is added to, both of one that moves, and the one of one
         # whose data changes
         changed_surfaces = [self.surface_id] if created else []
+        # The dataset the row belongs to after this save
+        saved_surface_id = self.surface_id
 
         # Strategies to detect changes in significant fields:
         # https://stackoverflow.com/questions/1355150/when-saving-how-can-you-check-if-a-field-has-changed
@@ -1611,9 +1613,16 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             # We need to refresh if any of the significant fields changed during this save
             refresh_dependent_data = any(changed_fields)
 
-            if (
-                update_fields is None or "surface" in update_fields
-            ) and self.surface_id != old_obj.surface_id:
+            # Django accepts the foreign key under its field or column name
+            writes_surface = update_fields is None or not {
+                "surface",
+                "surface_id",
+            }.isdisjoint(update_fields)
+            if not writes_surface:
+                # A partial save keeps the row's dataset, which may differ from
+                # a stale `self.surface_id`
+                saved_surface_id = old_obj.surface_id
+            if writes_surface and self.surface_id != old_obj.surface_id:
                 # Moved to another dataset: one has lost a measurement, the
                 # other gained one
                 changed_surfaces += [old_obj.surface_id, self.surface_id]
@@ -1639,7 +1648,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 for name in ("data_version", "data_changed_at"):
                     if name not in update_fields:
                         update_fields.append(name)
-            changed_surfaces.append(self.surface_id)
+            changed_surfaces.append(saved_surface_id)
 
         # The dataset's version changes with the measurement's, in one
         # transaction
@@ -2169,29 +2178,45 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         if known (see `_derived_version_after`).
         """
         derived_ids = list(self._DERIVED_COLUMNS)
-        previous = {attname: getattr(self, attname) for attname in derived_ids}
+        previous = {
+            attname: getattr(self, attname)
+            for attname in (*derived_ids, "data_version", "data_changed_at")
+        }
         row = None
         superseded = False
         try:
             with transaction.atomic():
                 if self.pk is not None:
-                    row = self._lock_row(*derived_ids)
+                    row = self._lock_row(*derived_ids, "data_version", "surface_id")
                     superseded = row is None or not self.is_current_task_run(row)
                 if not superseded:
                     result = InspectionResult(
                         derived={name: entry}, data_version=data_version
                     )
+                    # Another squeezed datafile is other data, as for a full
+                    # run (see `_record_inspection`): of another version of its
+                    # step, written or failed, or written after it had failed.
+                    # Read before `_record_steps` records the step anew.
+                    replaced, written, failed_before = self._squeezed_replaced(result)
+                    changed_data = replaced or (written and failed_before)
                     retired = self._attach_derived(result, row)
                     if self.pk is not None:
-                        models.Model.save(
-                            self,
-                            update_fields=[*self._DERIVED_FIELDS, "derived_version"],
-                        )
+                        fields = [*self._DERIVED_FIELDS, "derived_version"]
+                        if changed_data:
+                            # The other derived files stay of the version
+                            # before, so `derived_version` lags and `read`
+                            # takes the raw file until a full run
+                            self.data_version = row["data_version"] + 1
+                            self.data_changed_at = timezone.now()
+                            fields += ["data_version", "data_changed_at"]
+                        models.Model.save(self, update_fields=fields)
+                        if changed_data:
+                            Surface.bump_data_version(row["surface_id"])
                         self._record_steps(result)
         except BaseException:
             # The manifests it was attached as are gone with the rollback
-            for attname, pk in previous.items():
-                setattr(self, attname, pk)
+            for attname, value in previous.items():
+                setattr(self, attname, value)
             if writer is not None:
                 writer.delete()
             raise
