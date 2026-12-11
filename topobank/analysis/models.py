@@ -10,7 +10,6 @@ from urllib.parse import urlparse
 
 import celery
 from django.conf import settings
-from django.core.files.storage import default_storage
 from django.db import models, transaction
 from django.db.models import Q
 from django.urls import resolve
@@ -23,7 +22,7 @@ from topobank.authorization.models import EDIT, FULL
 from ..authorization import get_permission_model
 from ..authorization.mixins import PermissionMixin
 from ..authorization.models import AuthorizedManager, ViewEditFull
-from ..files.models import Manifest, ManifestSet
+from ..files.models import ManifestSet
 from ..manager.models import Surface, Tag, Topography
 from ..settings import defaults
 from ..supplib.db import advisory_lock
@@ -368,7 +367,6 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         dict or None
             The result object if available, otherwise None.
         """
-        self.fix_folder()
         if self._result_cache is None:
             try:
                 self._result_cache = load_split_dict(
@@ -397,7 +395,6 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         dict
             The toplevel result object without series data.
         """
-        self.fix_folder()
         if self._result_metadata_cache is None:
             self._result_metadata_cache = json.load(
                 self.folder.open_file(f"{RESULT_FILE_BASENAME}.json")
@@ -412,40 +409,7 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
     @property
     def has_result_file(self):
         """Returns True if result file exists in storage backend, else False."""
-        self.fix_folder()
         return self.folder.exists(self.result_file_name)
-
-    def fix_folder(self):
-        """
-        Fill folder, if yet unfilled.
-
-        Results of old analyses were written directly to the storage under
-        `analyses/<id>/` and have no folder. This collects these files into
-        a new folder.
-        """
-        if self.folder:
-            return
-        if self.id is None:
-            raise RuntimeError(
-                "This `WorkflowResult` does not have an id yet; the storage file names is "
-                "not yet known."
-            )
-        self.folder = ManifestSet.objects.create(
-            permissions=self.permissions, read_only=True
-        )
-        self.save(update_fields=["folder"])
-        # Legacy location of the result files
-        legacy_prefix = f"analyses/{self.id}"
-        dir_tuple = default_storage.listdir(legacy_prefix)
-        for filename in dir_tuple[1]:
-            manifest = Manifest.objects.create(
-                permissions=self.permissions,
-                filename=filename,
-                kind="der",
-                folder=self.folder,
-            )
-            manifest.file.name = f"{legacy_prefix}/{filename}"
-            manifest.save(update_fields=["file"])
 
     def get_related_surfaces(self):
         """Returns sequence of surface instances related to the subject of this WorkflowResult."""
