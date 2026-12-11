@@ -1,7 +1,6 @@
 import datetime
 
 import pytest
-from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.db.models.functions import Lower
 from django.utils import timezone
@@ -12,7 +11,6 @@ from topobank.analysis.registry import (
     get_workflow_names,
 )
 from topobank.analysis.tasks import get_current_configuration
-from topobank.files.models import Manifest
 from topobank.manager.models import Topography
 from topobank.testing.factories import (
     SurfaceAnalysisFactory,
@@ -196,32 +194,6 @@ def test_analysis_delete_removes_files(test_workflow):
     analysis.delete()
     assert len(analysis.folder) == 0
     assert not default_storage.exists(file_path)
-
-
-@pytest.mark.skip(reason="Test is for deprecated functionality")
-@pytest.mark.django_db
-def test_fix_folder(test_workflow):
-    # Old analyses do not have folders
-    assert Manifest.objects.count() == 0
-    analysis = TopographyAnalysisFactory(
-        workflow_name=test_workflow.name,
-        folder=None,
-    )
-    print([m for m in Manifest.objects.all()])
-    assert Manifest.objects.count() == 9
-    assert analysis.folder is None
-
-    default_storage.save(
-        f"analyses/{analysis.id}/test1.txt", ContentFile(b"Hello world!")
-    )
-    default_storage.save(
-        f"analyses/{analysis.id}/test2.txt", ContentFile(b"Alles auf Horst!")
-    )
-
-    analysis.fix_folder()
-    assert len(analysis.folder) == 3  # fix_folder implicitly creates result.json
-    assert analysis.folder.open_file("test1.txt", "rb").read() == b"Hello world!"
-    assert analysis.folder.open_file("test2.txt", "rb").read() == b"Alles auf Horst!"
 
 
 @pytest.mark.django_db
