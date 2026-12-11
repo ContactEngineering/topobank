@@ -1582,99 +1582,104 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             if update_fields is not None and 'datafile' not in update_fields:
                 update_fields.append('datafile')
 
-        # Reset to no refresh
-        refresh_dependent_data = False
-        # The datasets whose data version this save increments: the one a new
-        # measurement is added to, both of one that moves, and the one of one
-        # whose data changes
-        changed_surfaces = [self.surface_id] if created else []
-        # The dataset the row belongs to after this save
-        saved_surface_id = self.surface_id
+        # Compared with the row and saved in one transaction
+        with transaction.atomic():
+            # Reset to no refresh
+            refresh_dependent_data = False
+            # The datasets whose data version this save increments: the one a new
+            # measurement is added to, both of one that moves, and the one of one
+            # whose data changes
+            changed_surfaces = [self.surface_id] if created else []
+            # The dataset the row belongs to after this save
+            saved_surface_id = self.surface_id
 
-        # Strategies to detect changes in significant fields:
-        # https://stackoverflow.com/questions/1355150/when-saving-how-can-you-check-if-a-field-has-changed
-        try:
-            # Do not check for None in self.id as this breaks should we switch to UUIDs
-            old_obj = Topography.all_objects.get(pk=self.pk)
-        except self.DoesNotExist:
-            pass  # Do nothing, we have just created a new topography
-        else:
-            if _log.isEnabledFor(logging.DEBUG) and update_fields is not None:
-                # Values of the columns this save leaves alone that differ
-                # from the row's: stale, or set on the instance and dropped
-                dropped = [
+            # Strategies to detect changes in significant fields:
+            # https://stackoverflow.com/questions/1355150/when-saving-how-can-you-check-if-a-field-has-changed
+            if not created:
+                # The row is read under lock, with its dataset and the one it may
+                # move to locked first (see `_lock_with_dataset`): a concurrent
+                # move or edit cannot change it between this read and the save
+                self._lock_with_dataset(self.surface_id)
+            try:
+                # Do not check for None in self.id as this breaks should we switch to UUIDs
+                old_obj = Topography.all_objects.get(pk=self.pk)
+            except self.DoesNotExist:
+                pass  # Do nothing, we have just created a new topography
+            else:
+                if _log.isEnabledFor(logging.DEBUG) and update_fields is not None:
+                    # Values of the columns this save leaves alone that differ
+                    # from the row's: stale, or set on the instance and dropped
+                    dropped = [
+                        name
+                        for name in sorted(self._OWNED_ELSEWHERE)
+                        if name not in update_fields
+                        and self._meta.get_field(name).attname not in deferred
+                        and getattr(self, self._meta.get_field(name).attname)
+                        != getattr(old_obj, self._meta.get_field(name).attname)
+                    ]
+                    if dropped:
+                        _log.debug(
+                            f"Saving topography {self.id} leaves {', '.join(dropped)} "
+                            "as the row has them; the instance's values are not written."
+                        )
+
+                # Check which fields actually changed
+                changed_fields = [
                     name
-                    for name in sorted(self._OWNED_ELSEWHERE)
-                    if name not in update_fields
-                    and self._meta.get_field(name).attname not in deferred
-                    and getattr(self, self._meta.get_field(name).attname)
-                    != getattr(old_obj, self._meta.get_field(name).attname)
+                    for name in self._significant_fields
+                    if (update_fields is None or name in update_fields)
+                    and getattr(self, name) != getattr(old_obj, name)
                 ]
-                if dropped:
+
+                # `instrument_parameters` is special as it can contain non-significant
+                # entries
+                if update_fields is None or "instrument_parameters" in update_fields:
+                    if InstrumentParametersModel(
+                        **self.instrument_parameters
+                    ) != InstrumentParametersModel(**old_obj.instrument_parameters):
+                        changed_fields += ["instrument_parameters"]
+
+                # We need to refresh if any of the significant fields changed during this save
+                refresh_dependent_data = any(changed_fields)
+
+                # Django accepts the foreign key under its field or column name
+                writes_surface = update_fields is None or not {
+                    "surface",
+                    "surface_id",
+                }.isdisjoint(update_fields)
+                if not writes_surface:
+                    # A partial save keeps the row's dataset, which may differ from
+                    # a stale `self.surface_id`
+                    saved_surface_id = old_obj.surface_id
+                if writes_surface and self.surface_id != old_obj.surface_id:
+                    # Moved to another dataset: one has lost a measurement, the
+                    # other gained one
+                    changed_surfaces += [old_obj.surface_id, self.surface_id]
+
+                if refresh_dependent_data:
                     _log.debug(
-                        f"Saving topography {self.id} leaves {', '.join(dropped)} "
-                        "as the row has them; the instance's values are not written."
+                        f"The following significant fields of topography {self.id} changed: "
                     )
-
-            # Check which fields actually changed
-            changed_fields = [
-                name
-                for name in self._significant_fields
-                if (update_fields is None or name in update_fields)
-                and getattr(self, name) != getattr(old_obj, name)
-            ]
-
-            # `instrument_parameters` is special as it can contain non-significant
-            # entries
-            if update_fields is None or "instrument_parameters" in update_fields:
-                if InstrumentParametersModel(
-                    **self.instrument_parameters
-                ) != InstrumentParametersModel(**old_obj.instrument_parameters):
-                    changed_fields += ["instrument_parameters"]
-
-            # We need to refresh if any of the significant fields changed during this save
-            refresh_dependent_data = any(changed_fields)
-
-            # Django accepts the foreign key under its field or column name
-            writes_surface = update_fields is None or not {
-                "surface",
-                "surface_id",
-            }.isdisjoint(update_fields)
-            if not writes_surface:
-                # A partial save keeps the row's dataset, which may differ from
-                # a stale `self.surface_id`
-                saved_surface_id = old_obj.surface_id
-            if writes_surface and self.surface_id != old_obj.surface_id:
-                # Moved to another dataset: one has lost a measurement, the
-                # other gained one
-                changed_surfaces += [old_obj.surface_id, self.surface_id]
+                    for name in changed_fields:
+                        _log.debug(
+                            f"{name}: was '{getattr(old_obj, name)}', is now '{getattr(self, name)}'"
+                        )
 
             if refresh_dependent_data:
-                _log.debug(
-                    f"The following significant fields of topography {self.id} changed: "
-                )
-                for name in changed_fields:
-                    _log.debug(
-                        f"{name}: was '{getattr(old_obj, name)}', is now '{getattr(self, name)}'"
-                    )
+                # What the data is computed from changed: the data is of a new
+                # version, which outdates what was computed from the old one (the
+                # analyses of the measurement and of its dataset): `read` takes the
+                # raw file until a run has written the derived files anew.
+                # Incremented in the database, so that concurrent edits each count.
+                self.data_version = F("data_version") + 1
+                self.data_changed_at = timezone.now()
+                if update_fields is not None:
+                    for name in ("data_version", "data_changed_at"):
+                        if name not in update_fields:
+                            update_fields.append(name)
+                changed_surfaces.append(saved_surface_id)
 
-        if refresh_dependent_data:
-            # What the data is computed from changed: the data is of a new
-            # version, which outdates what was computed from the old one (the
-            # analyses of the measurement and of its dataset): `read` takes the
-            # raw file until a run has written the derived files anew.
-            # Incremented in the database, so that concurrent edits each count.
-            self.data_version = F("data_version") + 1
-            self.data_changed_at = timezone.now()
-            if update_fields is not None:
-                for name in ("data_version", "data_changed_at"):
-                    if name not in update_fields:
-                        update_fields.append(name)
-            changed_surfaces.append(saved_surface_id)
-
-        # The dataset's version changes with the measurement's, in one
-        # transaction
-        with transaction.atomic():
+            # The dataset's version changes with the measurement's
             super().save(*args, **kwargs)
             Surface.bump_data_version(*changed_surfaces)
         if refresh_dependent_data:
@@ -1690,6 +1695,36 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             if not run_task(self) and self.task_state == TaskStateModel.STARTED:
                 run_task(self, force=True)
 
+    def _lock_with_dataset(self, *also):
+        """Lock the dataset this measurement belongs to as the row has it, and
+        the datasets `also`, in order of id, then this measurement's row, in
+        the surrounding transaction. Datasets are locked before measurements
+        everywhere (`Surface.lazy_delete`, `restore`), so that these locks
+        cannot deadlock. Should the measurement move before its row is locked,
+        the locks are taken again for its new dataset.
+
+        Returns the dataset as locked, or None if the measurement is gone.
+        """
+        rows = Topography.all_objects.filter(pk=self.pk)
+        while True:
+            surface_id = rows.values_list("surface_id", flat=True).first()
+            if surface_id is None:
+                return None
+            ids = {surface_id, *(pk for pk in also if pk is not None)}
+            surfaces = {
+                surface.pk: surface
+                for surface in Surface.all_objects.select_for_update()
+                .filter(pk__in=ids)
+                .order_by("pk")
+            }
+            locked_id = (
+                rows.select_for_update().values_list("surface_id", flat=True).first()
+            )
+            if locked_id is None:
+                return None
+            if locked_id == surface_id:
+                return surfaces[surface_id]
+
     @transaction.atomic
     def lazy_delete(self, deleted_by=None):
         """Mark this measurement for deletion.
@@ -1703,12 +1738,13 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         `restore` and `Surface.lazy_delete` take them, so that concurrent
         deletions and restores take effect one after the other.
         """
-        surface = Surface.all_objects.select_for_update().get(pk=self.surface_id)
-        locked = (
-            Topography.all_objects.select_for_update()
-            .only("deleted_at", "deleted_by")
-            .get(pk=self.pk)
+        # The dataset the measurement is in now, which may differ from the one
+        # cached on this instance
+        surface = self._lock_with_dataset()
+        locked = Topography.all_objects.only("deleted_at", "deleted_by").get(
+            pk=self.pk
         )
+        self.surface = surface
         if locked.deleted_at is not None:
             self.deleted_at = locked.deleted_at
             self.deleted_by = locked.deleted_by
@@ -1738,15 +1774,15 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         """
         from ..analysis.models import WorkflowResult
 
-        # Lock the dataset row first: `Surface.lazy_delete` holds the same lock,
-        # so the dataset cannot be deleted between the check below and the
-        # restore. Then reread this measurement's state under the lock.
-        surface = Surface.all_objects.select_for_update().get(pk=self.surface_id)
-        locked = (
-            Topography.all_objects.select_for_update()
-            .only("deleted_at", "deleted_by")
-            .get(pk=self.pk)
+        # Lock the dataset the measurement is in now first: `Surface.lazy_delete`
+        # holds the same lock, so the dataset cannot be deleted between the
+        # check below and the restore. Then reread this measurement's state
+        # under its lock.
+        surface = self._lock_with_dataset()
+        locked = Topography.all_objects.only("deleted_at", "deleted_by").get(
+            pk=self.pk
         )
+        self.surface = surface
         self.deleted_at = locked.deleted_at
         self.deleted_by = locked.deleted_by
         if self.deleted_at is None:

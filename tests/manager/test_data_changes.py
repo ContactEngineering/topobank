@@ -121,7 +121,7 @@ def test_an_edit_changes_the_data_at_once(analysis_of):
 
 
 def _surface_version(surface_id):
-    return Surface.objects.get(pk=surface_id).data_version
+    return Surface.all_objects.get(pk=surface_id).data_version
 
 
 @pytest.mark.django_db
@@ -373,3 +373,75 @@ def test_the_first_files_of_a_measurement_change_its_dataset(user_alice):
     _fresh(topo).refresh_cache()
 
     assert _versions(topo) == (version, surface_version + 1)
+
+
+#
+# Datasets and measurements as the row has them, not as an instance does
+#
+
+
+@pytest.mark.django_db
+def test_a_dataset_deleted_for_good_outdates_the_sets_it_was_in(
+    test_workflow, user_alice
+):
+    a = SurfaceFactory(created_by=user_alice)
+    b = SurfaceFactory(created_by=user_alice)
+    result = WorkflowResult.objects.create(
+        workflow_name=test_workflow.name,
+        kwargs=test_workflow.clean_kwargs(None),
+        created_by=user_alice,
+        task_state=WorkflowResult.SUCCESS,
+        task_start_time=timezone.now(),
+    )
+    result.surfaces.set([a, b])
+    assert not _outdated(result)
+
+    Surface.all_objects.get(pk=a.pk).delete()
+
+    assert _outdated(result)
+
+
+def _moved(topo):
+    """Moves `topo` to a new dataset through another instance, and returns the
+    new dataset."""
+    new_surface = SurfaceFactory(created_by=topo.created_by)
+    moved = _fresh(topo)
+    moved.surface = new_surface
+    moved.save()
+    return new_surface
+
+
+@pytest.mark.django_db
+def test_deleting_a_stale_instance_changes_the_current_dataset():
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    old_surface_id = topo.surface_id
+    stale = _fresh(topo)
+    stale.surface  # cached
+    new_surface = _moved(topo)
+    old_version = _surface_version(old_surface_id)
+    new_version = _surface_version(new_surface.pk)
+
+    stale.lazy_delete()
+
+    assert _surface_version(old_surface_id) == old_version
+    assert _surface_version(new_surface.pk) == new_version + 1
+
+
+@pytest.mark.django_db
+def test_restoring_a_stale_instance_changes_the_current_dataset():
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    old_surface_id = topo.surface_id
+    stale = _fresh(topo)
+    stale.surface  # cached
+    new_surface = _moved(topo)
+    Topography.all_objects.get(pk=topo.pk).lazy_delete()
+    old_version = _surface_version(old_surface_id)
+    new_version = _surface_version(new_surface.pk)
+
+    # The old dataset being deleted is no reason to refuse
+    Surface.all_objects.get(pk=old_surface_id).lazy_delete()
+    stale.restore()
+
+    assert Topography.objects.filter(pk=topo.pk, surface=new_surface).exists()
+    assert _surface_version(old_surface_id) == old_version
+    assert _surface_version(new_surface.pk) == new_version + 1

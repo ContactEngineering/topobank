@@ -3,6 +3,7 @@ import logging
 from django.db.models import OuterRef, Subquery
 from django.db.models.signals import m2m_changed, post_delete, pre_delete
 from django.dispatch import receiver
+from django.utils import timezone
 
 from ..authorization import get_permission_model
 from ..files.models import ManifestSet
@@ -85,6 +86,21 @@ def record_surface_data_versions(sender, instance, action, pk_set, **kwargs):
             )[:1]
         )
     )
+
+
+@receiver(pre_delete, sender=Surface)
+def pre_delete_surface(sender, instance, **kwargs):
+    """A result over a set of datasets loses its link to a dataset deleted for
+    good, and with it the version recorded for it, so that the versions of the
+    others would leave it current. It is marked out of date instead, before
+    the links go, in the transaction that deletes them; the custodian deletes
+    it unless it is named (see `deprecation_time`)."""
+    WorkflowResult.objects.filter(
+        pk__in=WorkflowResultSurface.objects.filter(surface=instance).values(
+            "workflowresult_id"
+        ),
+        deprecation_time__isnull=True,
+    ).update(deprecation_time=timezone.now())
 
 
 @receiver(pre_delete, sender=Topography)
