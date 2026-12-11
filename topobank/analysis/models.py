@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 import celery
 from django.conf import settings
 from django.db import models, transaction
-from django.db.models import Q
+from django.db.models import Exists, F, OuterRef, Q, Subquery
 from django.urls import resolve
 from django.urls.exceptions import Resolver404
 from django.utils import timezone
@@ -110,11 +110,25 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         related_name="workflow_results",
     )
 
-    # New surface set system (coexists with subject FKs)
+    # New surface set system (coexists with subject FKs). Each entry records the
+    # data version of its surface the result was computed for (see
+    # `WorkflowResultSurface`).
     surfaces = models.ManyToManyField(
         Surface,
         blank=True,
         related_name="workflow_result_sets",
+        through="WorkflowResultSurface",
+    )
+
+    # The data version of the subject (`subject_topography` or
+    # `subject_surface`: its `data_version`) the result was computed for,
+    # recorded when it is created and when it is submitted. The result is out
+    # of date once the subject's version is another one (see `outdated_q`).
+    # Null where nothing is recorded: for a tag or a surface set (whose
+    # versions are in `WorkflowResultSurface`), and for a result without a
+    # subject.
+    subject_data_version = models.PositiveIntegerField(
+        null=True, blank=True, editable=False
     )
     # Hash of subject IDs for quick lookup of existing results with the same subject set.
     # Prefixed with subject type, e.g. "surfaces:<sha256>".
@@ -193,7 +207,15 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         on_delete=models.CASCADE,
     )
 
-    # Invalid is True if the subject was changed after the WorkflowResult was computed
+    # A mark that the result is out of date whatever its data versions (see
+    # `outdated_q`), and since when: the custodian deletes it once that is
+    # longer ago than `TOPOBANK_ANALYSIS_DELETE_DELAY`. Topobank itself no
+    # longer sets it: a change of the data outdates results through their data
+    # versions. It is the way to outdate results for any other reason, e.g. a
+    # plugin's data migration for results its workflows now compute
+    # differently, which can set it with historical models:
+    # `WorkflowResult.objects.filter(...).update(deprecation_time=now())`.
+    # Cleared when the result is submitted again (`set_pending_state`).
     deprecation_time = models.DateTimeField(null=True)
 
     # If set, this result was soft-deleted. Stamped by container cascades (the
@@ -291,6 +313,11 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         **kwargs : dict
             Arbitrary keyword arguments.
         """
+
+        if self.pk is None and self.subject_data_version is None:
+            # Computed for the data as it is now, unless it is submitted later
+            # (see `set_pending_state`)
+            self.subject_data_version = self._current_subject_data_version()
 
         # Named results are detached from their subject
         if self.name and (
@@ -450,7 +477,8 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
 
     def set_pending_state(self, autosave=True):
         """Reset the task state for a new run, and drop the previous run's copy
-        of the result file with it.
+        of the result file with it. Records the data versions the run is
+        computed for (see `record_data_versions`).
 
         A run need not end in `save_result`, which replaces the copy: a
         dispatcher other than Celery (`TOPOBANK_WORKFLOW_DISPATCHER`) or an
@@ -461,10 +489,123 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         self.stored_result_metadata = None
         self._result_cache = None
         self._result_metadata_cache = None
+        self.record_data_versions()
+        # Computed anew for the data as it is now
+        self.deprecation_time = None
         if autosave:
             self.save(
-                update_fields=[*self.PENDING_STATE_FIELDS, "stored_result_metadata"]
+                update_fields=[
+                    *self.PENDING_STATE_FIELDS,
+                    "stored_result_metadata",
+                    "subject_data_version",
+                    "deprecation_time",
+                ]
             )
+
+    #
+    # Data versions
+    #
+
+    def _current_subject_data_version(self):
+        """The data version of `subject_topography` or `subject_surface` as the
+        database has it now; None for any other subject."""
+        if self.subject_topography_id is not None:
+            model, pk = Topography, self.subject_topography_id
+        elif self.subject_surface_id is not None:
+            model, pk = Surface, self.subject_surface_id
+        else:
+            return None
+        return (
+            model.all_objects.filter(pk=pk)
+            .values_list("data_version", flat=True)
+            .first()
+        )
+
+    def record_data_versions(self):
+        """Record the data versions of the subject as they are now, as those
+        the result is computed for: the subject's (`subject_data_version`, not
+        saved here) and those of the surfaces of a surface set
+        (`WorkflowResultSurface.data_version`, written to the database).
+
+        Read before the run, so that data that changes while it runs leaves the
+        result out of date rather than current."""
+        self.subject_data_version = self._current_subject_data_version()
+        if self.pk is not None:
+            WorkflowResultSurface.objects.filter(workflowresult_id=self.pk).update(
+                data_version=Subquery(
+                    Surface.all_objects.filter(pk=OuterRef("surface_id")).values(
+                        "data_version"
+                    )[:1]
+                )
+            )
+
+    @staticmethod
+    def outdated_q(changed_before=None):
+        """A condition for the results that are out of date: computed for data
+        versions other than the current ones (see `subject_data_version` and
+        `WorkflowResultSurface.data_version`), or marked out of date
+        (`deprecation_time`). A result for which no version is recorded is not
+        out of date by its versions (a tag's, or one without a subject).
+
+        With `changed_before` (a time), only those outdated by their versions
+        whose subject's data changed before it (`data_changed_at`); the
+        custodian deletes those marked by the time of the mark.
+        """
+
+        def differs(version):
+            return Q(data_version__lt=version) | Q(data_version__gt=version)
+
+        def changed(prefix=""):
+            if changed_before is None:
+                return Q()
+            return Q(**{f"{prefix}data_changed_at__lt": changed_before})
+
+        recorded = OuterRef("subject_data_version")
+        marked = Q(deprecation_time__isnull=False) if changed_before is None else Q()
+        return (
+            marked
+            | Q(
+                Exists(
+                    Topography.all_objects.filter(
+                        differs(recorded),
+                        changed(),
+                        pk=OuterRef("subject_topography_id"),
+                    )
+                )
+            )
+            | Q(
+                Exists(
+                    Surface.all_objects.filter(
+                        differs(recorded),
+                        changed(),
+                        pk=OuterRef("subject_surface_id"),
+                    )
+                )
+            )
+            | Q(
+                Exists(
+                    WorkflowResultSurface.objects.filter(
+                        differs(F("surface__data_version")),
+                        changed("surface__"),
+                        workflowresult_id=OuterRef("pk"),
+                    )
+                )
+            )
+        )
+
+    @classmethod
+    def current_q(cls):
+        """A condition for the results that are not out of date (see
+        `outdated_q`)."""
+        return ~cls.outdated_q()
+
+    @property
+    def is_outdated(self):
+        """Whether the result was computed for data versions other than the
+        current ones (see `outdated_q`)."""
+        if self.pk is None:
+            return False
+        return WorkflowResult.objects.filter(self.outdated_q(), pk=self.pk).exists()
 
     def store_result_metadata(self, content):
         """Keep the result file with `content` (bytes, as written to storage) in
@@ -673,6 +814,24 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
                 "subject_tag",
             ]
         )
+
+
+class WorkflowResultSurface(models.Model):
+    """A surface of the surface set of a result (`WorkflowResult.surfaces`),
+    with the data version of the surface the result was computed for."""
+
+    workflowresult = models.ForeignKey(WorkflowResult, on_delete=models.CASCADE)
+    surface = models.ForeignKey(Surface, on_delete=models.CASCADE)
+
+    # The surface's `data_version` the result was computed for, recorded when
+    # the surface is added to the set and when the result is submitted (see
+    # `WorkflowResult.record_data_versions`); null if unknown
+    data_version = models.PositiveIntegerField(null=True, blank=True)
+
+    class Meta:
+        # The table of the former automatic through model
+        db_table = "analysis_workflowresult_surfaces"
+        unique_together = [("workflowresult", "surface")]
 
 
 def dispatch_workflow(analysis: WorkflowResult, force_submit: bool):
@@ -959,11 +1118,11 @@ class Workflow:
             json.dumps(kwargs, sort_keys=True, default=str),
         ):
             # All current WorkflowResults for this subject and parameter set.
-            # Deprecated ones were computed from data that has changed since
+            # Outdated ones were computed from data that has changed since
             # (e.g. instrument parameters); they must neither be returned nor
             # deleted here, the custodian removes them after a delay.
             existing_analyses = WorkflowResult.objects.for_user(user).filter(
-                q, deprecation_time__isnull=True
+                q, WorkflowResult.current_q()
             )
 
             # WorkflowResults, excluding those that have failed or that have not
@@ -1111,12 +1270,12 @@ class Workflow:
             json.dumps(kwargs, sort_keys=True, default=str),
         ):
             # Dedup check using subject_hash
-            # (Deprecated results are skipped, see Workflow.submit.)
+            # (Outdated results are skipped, see Workflow.submit.)
             existing = WorkflowResult.objects.filter(
+                WorkflowResult.current_q(),
                 workflow_name=self.name,
                 subject_hash=surface_set.subject_hash,
                 kwargs=kwargs,
-                deprecation_time__isnull=True,
             )
 
             successful_or_running = existing.filter(

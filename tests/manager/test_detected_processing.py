@@ -21,7 +21,7 @@ from topobank_file_processing.data_history import DATA_HISTORIES
 from topobank.manager.container_schema import DatafileMeta, TopographyMeta
 from topobank.manager.export_zip import export_container_zip
 from topobank.manager.import_zip import container_processing, import_container_zip
-from topobank.manager.models import Topography, post_refresh_cache
+from topobank.manager.models import Surface, Topography
 from topobank.testing.factories import (
     Topography1DFactory,
     Topography2DFactory,
@@ -204,27 +204,19 @@ def test_malformed_steps_are_cleaned():
 @pytest.mark.django_db
 def test_detected_processing_does_not_change_the_data():
     """Neither a detected history nor other steps found by a later inspection
-    are a new version of the data, nor are they announced as a change of it
-    (which would outdate the analyses)."""
+    are a new version of the data (which would outdate the analyses)."""
     topo = Topography1DFactory()
     topo = _inspect(topo)
     data_version = topo.data_version
-    announced = []
+    surface_version = Surface.objects.get(pk=topo.surface_id).data_version
 
-    def receiver(sender, instance, **kwargs):
-        announced.append(instance.pk)
+    with _file_says({"history": "raw", "steps": STEPS}):
+        topo = _inspect(topo)
+    with _file_says({"history": "manually-processed", "steps": STEPS[:1]}):
+        topo = _inspect(topo)
 
-    post_refresh_cache.connect(receiver, sender=Topography)
-    try:
-        with _file_says({"history": "raw", "steps": STEPS}):
-            topo = _inspect(topo)
-        with _file_says({"history": "manually-processed", "steps": STEPS[:1]}):
-            topo = _inspect(topo)
-    finally:
-        post_refresh_cache.disconnect(receiver, sender=Topography)
-    assert announced == []
     assert topo.data_version == data_version
-    assert not topo.data_changed
+    assert Surface.objects.get(pk=topo.surface_id).data_version == surface_version
 
 
 @pytest.mark.django_db
