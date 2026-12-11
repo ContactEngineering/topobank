@@ -858,18 +858,33 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
                 update_fields.append("attachments")
         super().save(*args, **kwargs)
 
+    @transaction.atomic
     def lazy_delete(self, deleted_by=None):
         """Mark this dataset and its measurements for deletion.
 
         `deleted_by` is the user performing the deletion, recorded on both this
         dataset and the measurements this call cascades to. Pass None for system
         operations.
+
+        Deleting a dataset that is already deleted keeps the original time of
+        deletion, which `restore` uses to find the measurements deleted with it.
+        The dataset row is locked, so concurrent deletions and restores of the
+        dataset or its measurements take effect one after the other.
         """
-        self.deleted_at = timezone.now()
-        self.deleted_by = deleted_by
-        self.save(update_fields=["deleted_at", "deleted_by"])
+        locked = (
+            Surface.all_objects.select_for_update()
+            .only("deleted_at", "deleted_by")
+            .get(pk=self.pk)
+        )
+        if locked.deleted_at is None:
+            self.deleted_at = timezone.now()
+            self.deleted_by = deleted_by
+            self.save(update_fields=["deleted_at", "deleted_by"])
+        else:
+            self.deleted_at = locked.deleted_at
+            self.deleted_by = locked.deleted_by
         self.topography_set.filter(deleted_at__isnull=True).update(
-            deleted_at=self.deleted_at, deleted_by=deleted_by
+            deleted_at=self.deleted_at, deleted_by=self.deleted_by
         )
 
     @property
@@ -888,6 +903,11 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
         """
         from ..analysis.models import WorkflowResult
 
+        # Lock the row and read the time of deletion from it, so that a
+        # concurrent deletion or restore cannot interleave with this one
+        locked = Surface.all_objects.select_for_update().get(pk=self.pk)
+        self.deleted_at = locked.deleted_at
+        self.deleted_by = locked.deleted_by
         if self.deleted_at is None:
             raise RestoreError(f"Digital surface twin {self.id} is not deleted.")
         deleted_at = self.deleted_at
@@ -907,8 +927,10 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
         # The data version stays: the data of a deleted dataset cannot change,
         # so that the analyses restored with it are as current as before
         self.save(update_fields=["deleted_at", "deleted_by"])
-        # The search document includes the measurements, which were hidden
-        self.update_search_vector()
+        # The search document includes the measurements, which were hidden.
+        # Built from the row as locked, not from this instance, whose name or
+        # description may predate an edit.
+        locked.update_search_vector()
 
     def build_search_document(self):
         """Assemble the plain-text document used for full-text search.
@@ -1668,20 +1690,37 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             if not run_task(self) and self.task_state == TaskStateModel.STARTED:
                 run_task(self, force=True)
 
+    @transaction.atomic
     def lazy_delete(self, deleted_by=None):
         """Mark this measurement for deletion.
 
         `deleted_by` is the user performing the deletion. Pass None for system
         operations.
+
+        Deleting a measurement that is already deleted keeps the original time
+        of deletion and user, which `restore` uses to find what was deleted
+        with it. The dataset row is locked first, then this one, in the order
+        `restore` and `Surface.lazy_delete` take them, so that concurrent
+        deletions and restores take effect one after the other.
         """
+        surface = Surface.all_objects.select_for_update().get(pk=self.surface_id)
+        locked = (
+            Topography.all_objects.select_for_update()
+            .only("deleted_at", "deleted_by")
+            .get(pk=self.pk)
+        )
+        if locked.deleted_at is not None:
+            self.deleted_at = locked.deleted_at
+            self.deleted_by = locked.deleted_by
+            return
         self.deleted_at = timezone.now()
         self.deleted_by = deleted_by
-        with transaction.atomic():
-            self.save(update_fields=["deleted_at", "deleted_by"])
-            # The dataset has lost a measurement: a new version of its data
-            # (see `outdate_surface_analyses`), in this transaction
-            measurements_changed.send(sender=Topography, surface=self.surface)
-        self.surface.update_search_vector()
+        self.save(update_fields=["deleted_at", "deleted_by"])
+        # The dataset has lost a measurement: a new version of its data (see
+        # `outdate_surface_analyses`), in this transaction
+        measurements_changed.send(sender=Topography, surface=surface)
+        # From the dataset as locked, not the one cached on this instance
+        surface.update_search_vector()
 
     @property
     def permanently_deleted_at(self):
@@ -1699,9 +1738,19 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         """
         from ..analysis.models import WorkflowResult
 
+        # Lock the dataset row first: `Surface.lazy_delete` holds the same lock,
+        # so the dataset cannot be deleted between the check below and the
+        # restore. Then reread this measurement's state under the lock.
+        surface = Surface.all_objects.select_for_update().get(pk=self.surface_id)
+        locked = (
+            Topography.all_objects.select_for_update()
+            .only("deleted_at", "deleted_by")
+            .get(pk=self.pk)
+        )
+        self.deleted_at = locked.deleted_at
+        self.deleted_by = locked.deleted_by
         if self.deleted_at is None:
             raise RestoreError(f"Measurement {self.id} is not deleted.")
-        surface = Surface.all_objects.get(pk=self.surface_id)
         if surface.deleted_at is not None:
             raise RestoreError(
                 f"Measurement {self.id} belongs to digital surface twin "
