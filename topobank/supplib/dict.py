@@ -72,7 +72,8 @@ def store_split_dict(folder, name, src_dict):
 
     Returns
     -------
-    None
+    bytes
+        The content of the root file, `<name>.json`.
 
     The stored data can be retrieved again from multiple files by using
     `load_split_dict`, given the `storage prefix` and `name` used here to store the
@@ -112,14 +113,12 @@ def store_split_dict(folder, name, src_dict):
             return d
 
     split_d = _split_dict(src_dict)
-    folder.save_file(
-        f"{name}.json",
-        "der",
-        ContentFile(json.dumps(split_d, cls=encoder_cls).encode("utf-8")),
-    )
+    content = json.dumps(split_d, cls=encoder_cls).encode("utf-8")
+    folder.save_file(f"{name}.json", "der", ContentFile(content))
+    return content
 
 
-def load_split_dict(folder, name):
+def load_split_dict(folder, name, root=None):
     """Load split dicts from storage, previously written by `store_split_dict`.
 
     Parameters
@@ -128,6 +127,9 @@ def load_split_dict(folder, name):
         ManifestSet that contains the dictionary files written by `store_split_dict`.
     name: str
         Name used as parameter of `store_split_dict`.
+    root: dict, optional
+        The content of the root file, `<name>.json`, if the caller has it
+        already; it is then not read from storage.
 
     Returns
     -------
@@ -155,8 +157,9 @@ def load_split_dict(folder, name):
         else:
             return d
 
-    d = json.load(folder.open_file(f"{name}.json"))
-    return _unsplit_dict(d)
+    if root is None:
+        root = json.load(folder.open_file(f"{name}.json"))
+    return _unsplit_dict(root)
 
 
 def unsplit_dict(d):

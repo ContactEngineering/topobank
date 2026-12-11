@@ -34,6 +34,11 @@ _log = logging.getLogger(__name__)
 
 RESULT_FILE_BASENAME = "result"
 
+#: The largest result file (`result.json`, without its data series) that is kept
+#: in the database (`WorkflowResult.stored_result_metadata`). Larger ones are
+#: read from storage every time.
+STORED_RESULT_METADATA_MAX_SIZE = 64 * 1024
+
 
 def cascade_or_set_null(collector, field, sub_objs, using):
     """Cascade delete unless the WorkflowResult has a name, in which case set null."""
@@ -138,6 +143,15 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
 
     # Results
     folder = models.ForeignKey(ManifestSet, on_delete=models.CASCADE, null=True)
+
+    # A copy of the result file (`result.json`: the top level of the result,
+    # without the data series stored next to it), so that what lists and plots
+    # read from every result (units, labels, the names and extents of the
+    # series) needs no request to the object store. Written with the file; null
+    # if the file is larger than `STORED_RESULT_METADATA_MAX_SIZE`, and for
+    # results from before this field, which fill it the first time they are
+    # read (see `result_metadata`).
+    stored_result_metadata = models.JSONField(null=True, blank=True)
 
     # Bibliography
     dois = models.JSONField(default=list)
@@ -324,8 +338,12 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
 
         # We now have an id
         if self._result:
-            store_split_dict(self.folder, RESULT_FILE_BASENAME, self._result)
+            content = store_split_dict(self.folder, RESULT_FILE_BASENAME, self._result)
             self._result = None
+            self.store_result_metadata(content)
+            WorkflowResult.objects.filter(pk=self.pk).update(
+                stored_result_metadata=self.stored_result_metadata
+            )
 
     @property
     def subject(self):
@@ -370,7 +388,9 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         if self._result_cache is None:
             try:
                 self._result_cache = load_split_dict(
-                    self.folder, RESULT_FILE_BASENAME
+                    self.folder,
+                    RESULT_FILE_BASENAME,
+                    root=self.stored_result_metadata,
                 )
             except FileNotFoundError:
                 # Artifact-only workflows (e.g. the v3 map tasks) return None
@@ -386,9 +406,9 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         Return the toplevel result object without series data, i.e. the raw result.json
         without unsplitting it.
 
-        This property checks if the result metadata cache is empty. If it is, it loads
-        the metadata from the storage backend using the storage prefix and result file
-        basename. The loaded metadata is then cached for future access.
+        The copy in the database (`stored_result_metadata`) is read if there is
+        one. Otherwise the file is read from storage, and the copy is filled for
+        the next time, if the result has succeeded and the file is small enough.
 
         Returns
         -------
@@ -396,10 +416,39 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
             The toplevel result object without series data.
         """
         if self._result_metadata_cache is None:
-            self._result_metadata_cache = json.load(
-                self.folder.open_file(f"{RESULT_FILE_BASENAME}.json")
-            )
+            if self.stored_result_metadata is not None:
+                self._result_metadata_cache = self.stored_result_metadata
+            else:
+                with self.folder.open_file(
+                    f"{RESULT_FILE_BASENAME}.json", "rb"
+                ) as f:
+                    content = f.read()
+                if (
+                    self.pk is not None
+                    and self.task_state == self.SUCCESS
+                    and self.store_result_metadata(content)
+                ):
+                    # Only for the run that wrote the file: another run may
+                    # have replaced it since this instance was loaded
+                    WorkflowResult.objects.filter(
+                        pk=self.pk,
+                        task_id=self.task_id,
+                        task_state=self.SUCCESS,
+                        stored_result_metadata__isnull=True,
+                    ).update(stored_result_metadata=self.stored_result_metadata)
+                self._result_metadata_cache = json.loads(content)
         return self._result_metadata_cache
+
+    def store_result_metadata(self, content):
+        """Keep the result file with `content` (bytes, as written to storage) in
+        `stored_result_metadata`, if it is small enough. Does not save. Returns
+        whether it is kept."""
+        if content is not None and len(content) <= STORED_RESULT_METADATA_MAX_SIZE:
+            self.stored_result_metadata = json.loads(content)
+        else:
+            self.stored_result_metadata = None
+        self._result_metadata_cache = self.stored_result_metadata
+        return self.stored_result_metadata is not None
 
     @property
     def result_file_name(self):
