@@ -808,18 +808,33 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
             )
         super().save(*args, **kwargs)
 
+    @transaction.atomic
     def lazy_delete(self, deleted_by=None):
         """Mark this dataset and its measurements for deletion.
 
         `deleted_by` is the user performing the deletion, recorded on both this
         dataset and the measurements this call cascades to. Pass None for system
         operations.
+
+        Deleting a dataset that is already deleted keeps the original time of
+        deletion, which `restore` uses to find the measurements deleted with it.
+        The dataset row is locked, so concurrent deletions and restores of the
+        dataset or its measurements take effect one after the other.
         """
-        self.deleted_at = timezone.now()
-        self.deleted_by = deleted_by
-        self.save(update_fields=["deleted_at", "deleted_by"])
+        locked = (
+            Surface.all_objects.select_for_update()
+            .only("deleted_at", "deleted_by")
+            .get(pk=self.pk)
+        )
+        if locked.deleted_at is None:
+            self.deleted_at = timezone.now()
+            self.deleted_by = deleted_by
+            self.save(update_fields=["deleted_at", "deleted_by"])
+        else:
+            self.deleted_at = locked.deleted_at
+            self.deleted_by = locked.deleted_by
         self.topography_set.filter(deleted_at__isnull=True).update(
-            deleted_at=self.deleted_at, deleted_by=deleted_by
+            deleted_at=self.deleted_at, deleted_by=self.deleted_by
         )
 
     @property
@@ -838,6 +853,15 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
         """
         from ..analysis.models import WorkflowResult
 
+        # Lock the row and read the time of deletion from it, so that a
+        # concurrent deletion or restore cannot interleave with this one
+        locked = (
+            Surface.all_objects.select_for_update()
+            .only("deleted_at", "deleted_by")
+            .get(pk=self.pk)
+        )
+        self.deleted_at = locked.deleted_at
+        self.deleted_by = locked.deleted_by
         if self.deleted_at is None:
             raise RestoreError(f"Digital surface twin {self.id} is not deleted.")
         deleted_at = self.deleted_at
@@ -1612,9 +1636,19 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         """
         from ..analysis.models import WorkflowResult
 
+        # Lock the dataset row first: `Surface.lazy_delete` holds the same lock,
+        # so the dataset cannot be deleted between the check below and the
+        # restore. Then reread this measurement's state under the lock.
+        surface = Surface.all_objects.select_for_update().get(pk=self.surface_id)
+        locked = (
+            Topography.all_objects.select_for_update()
+            .only("deleted_at", "deleted_by")
+            .get(pk=self.pk)
+        )
+        self.deleted_at = locked.deleted_at
+        self.deleted_by = locked.deleted_by
         if self.deleted_at is None:
             raise RestoreError(f"Measurement {self.id} is not deleted.")
-        surface = Surface.all_objects.get(pk=self.surface_id)
         if surface.deleted_at is not None:
             raise RestoreError(
                 f"Measurement {self.id} belongs to digital surface twin "

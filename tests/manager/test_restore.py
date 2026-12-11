@@ -174,3 +174,50 @@ def test_permanently_deleted_at_of_measurement(settings):
         topo.deleted_at + settings.TOPOBANK_DELETE_DELAY
     )
     assert topo.permanently_deleted_at > timezone.now()
+
+
+@pytest.mark.django_db
+def test_deleting_a_deleted_dataset_keeps_its_time_of_deletion():
+    user = UserFactory()
+    surface = SurfaceFactory(created_by=user)
+    topo = Topography1DFactory(surface=surface)
+    surface.lazy_delete(deleted_by=user)
+    first = _reload(surface).deleted_at
+
+    # A second request, e.g. a repeated or concurrent DELETE, on a fresh copy
+    _reload(surface).lazy_delete(deleted_by=UserFactory())
+
+    surface = _reload(surface)
+    assert surface.deleted_at == first
+    assert surface.deleted_by == user
+    surface.restore()
+    assert _reload(topo).deleted_at is None
+    assert Topography.objects.filter(pk=topo.pk).exists()
+
+
+@pytest.mark.django_db
+def test_restore_measurement_rereads_the_dataset_state():
+    user = UserFactory()
+    surface = SurfaceFactory(created_by=user)
+    topo = Topography1DFactory(surface=surface)
+    topo.lazy_delete(deleted_by=user)
+    # An instance loaded before the dataset was deleted
+    stale = _reload(topo)
+    _reload(surface).lazy_delete(deleted_by=user)
+
+    with pytest.raises(RestoreError):
+        stale.restore()
+    assert _reload(topo).deleted_at is not None
+
+
+@pytest.mark.django_db
+def test_restore_dataset_rereads_its_state():
+    user = UserFactory()
+    surface = SurfaceFactory(created_by=user)
+    stale = _reload(surface)
+    surface.lazy_delete(deleted_by=user)
+    _reload(surface).restore()
+
+    # The stale copy still thinks the dataset is deleted
+    with pytest.raises(RestoreError):
+        stale.restore()
