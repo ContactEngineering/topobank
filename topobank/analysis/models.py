@@ -387,10 +387,12 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         """
         if self._result_cache is None:
             try:
+                # Through `result_metadata`, which reads the copy in the
+                # database, or fills it if there is none yet
                 self._result_cache = load_split_dict(
                     self.folder,
                     RESULT_FILE_BASENAME,
-                    root=self.stored_result_metadata,
+                    root=self.result_metadata,
                 )
             except FileNotFoundError:
                 # Artifact-only workflows (e.g. the v3 map tasks) return None
@@ -438,6 +440,24 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
                     ).update(stored_result_metadata=self.stored_result_metadata)
                 self._result_metadata_cache = json.loads(content)
         return self._result_metadata_cache
+
+    def set_pending_state(self, autosave=True):
+        """Reset the task state for a new run, and drop the previous run's copy
+        of the result file with it.
+
+        A run need not end in `save_result`, which replaces the copy: a
+        dispatcher other than Celery (`TOPOBANK_WORKFLOW_DISPATCHER`) or an
+        implementation may write the result file itself. Its copy is then filled
+        when it is first read, from the new file.
+        """
+        super().set_pending_state(autosave=False)
+        self.stored_result_metadata = None
+        self._result_cache = None
+        self._result_metadata_cache = None
+        if autosave:
+            self.save(
+                update_fields=[*self.PENDING_STATE_FIELDS, "stored_result_metadata"]
+            )
 
     def store_result_metadata(self, content):
         """Keep the result file with `content` (bytes, as written to storage) in

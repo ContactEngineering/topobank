@@ -12,6 +12,7 @@ import pytest
 from topobank.analysis import models as analysis_models
 from topobank.analysis.models import RESULT_FILE_BASENAME, Workflow, WorkflowResult
 from topobank.analysis.tasks import execute_workflow
+from topobank.supplib.dict import store_split_dict
 from topobank.files.models import ManifestSet
 from topobank.manager.models import Topography
 from topobank.testing.factories import TopographyAnalysisFactory
@@ -155,3 +156,49 @@ def test_the_full_result_reads_only_the_series_from_storage(test_workflow):
 
     opened = [call.args[1] for call in open_file.call_args_list]
     assert f"{RESULT_FILE_BASENAME}.json" not in opened
+
+
+@pytest.mark.django_db
+def test_reading_the_full_result_fills_the_copy(test_workflow):
+    analysis = TopographyAnalysisFactory()
+    WorkflowResult.objects.filter(pk=analysis.pk).update(stored_result_metadata=None)
+    analysis = WorkflowResult.objects.get(pk=analysis.pk)
+
+    analysis.result
+
+    assert (
+        WorkflowResult.objects.get(pk=analysis.pk).stored_result_metadata
+        == _file_content(analysis)
+    )
+
+
+@pytest.mark.django_db
+def test_a_resubmitted_result_drops_the_previous_copy(two_topos, returning_workflow):
+    """A run need not end in `save_result`: a dispatcher other than Celery may
+    write the result file itself. The previous run's copy must not outlive it."""
+    analysis = _pending_analysis(Topography.objects.first(), "topobank.testing.test")
+    execute_workflow.apply(args=(analysis.id,))
+    analysis = WorkflowResult.objects.get(pk=analysis.pk)
+    assert analysis.result_metadata["name"] == "Returned"
+    assert analysis.result["name"] == "Returned"
+
+    analysis.submit()
+
+    assert analysis.stored_result_metadata is None
+    assert WorkflowResult.objects.get(pk=analysis.pk).stored_result_metadata is None
+
+    # The new run writes its result itself and succeeds
+    new_result = {"name": "Rerun", "xunit": "m", "series": []}
+    store_split_dict(analysis.folder, RESULT_FILE_BASENAME, new_result)
+    WorkflowResult.objects.filter(pk=analysis.pk).update(
+        task_state=WorkflowResult.SUCCESS, task_id=uuid.uuid4()
+    )
+
+    # Neither this instance nor a fresh one sees the previous run's result
+    assert analysis.result_metadata["name"] == "Rerun"
+    assert analysis.result["name"] == "Rerun"
+    analysis = WorkflowResult.objects.get(pk=analysis.pk)
+    assert analysis.result_metadata == new_result
+    assert WorkflowResult.objects.get(pk=analysis.pk).stored_result_metadata == (
+        new_result
+    )
