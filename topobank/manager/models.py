@@ -135,7 +135,12 @@ def permanent_deletion_time(deleted_at):
 
 def _restore_results(results, deleted_at):
     """Undelete the workflow results among `results` that were deleted together
-    with their container, i.e. carry its exact `deleted_at`."""
+    with their container, i.e. carry its exact `deleted_at`.
+
+    Topobank itself never marks results as deleted: deleting a dataset or
+    measurement leaves its results unmarked, hidden with their subject. The
+    marks come from applications built on topobank that delete containers of
+    results along with them (see topobank#1394); this undoes those."""
     from ..analysis.models import WorkflowResult
 
     pks = list(
@@ -1606,6 +1611,36 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             if not run_task(self) and self.task_state == TaskStateModel.STARTED:
                 run_task(self, force=True)
 
+    def _lock_with_dataset(self, *also):
+        """Lock the dataset this measurement belongs to as the row has it, and
+        the datasets `also`, in order of id, then this measurement's row, in
+        the surrounding transaction. Datasets are locked before measurements
+        everywhere (`Surface.lazy_delete`, `restore`), so that these locks
+        cannot deadlock. Should the measurement move before its row is locked,
+        the locks are taken again for its new dataset.
+
+        Returns the dataset as locked, or None if the measurement is gone.
+        """
+        rows = Topography.all_objects.filter(pk=self.pk)
+        while True:
+            surface_id = rows.values_list("surface_id", flat=True).first()
+            if surface_id is None:
+                return None
+            ids = {surface_id, *(pk for pk in also if pk is not None)}
+            surfaces = {
+                surface.pk: surface
+                for surface in Surface.all_objects.select_for_update()
+                .filter(pk__in=ids)
+                .order_by("pk")
+            }
+            locked_id = (
+                rows.select_for_update().values_list("surface_id", flat=True).first()
+            )
+            if locked_id is None:
+                return None
+            if locked_id == surface_id:
+                return surfaces[surface_id]
+
     @transaction.atomic
     def lazy_delete(self, deleted_by=None):
         """Mark this measurement for deletion.
@@ -1619,12 +1654,13 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         `restore` and `Surface.lazy_delete` take them, so that concurrent
         deletions and restores take effect one after the other.
         """
-        surface = Surface.all_objects.select_for_update().get(pk=self.surface_id)
-        locked = (
-            Topography.all_objects.select_for_update()
-            .only("deleted_at", "deleted_by")
-            .get(pk=self.pk)
+        # The dataset the measurement is in now, which may differ from the one
+        # cached on this instance
+        surface = self._lock_with_dataset()
+        locked = Topography.all_objects.only("deleted_at", "deleted_by").get(
+            pk=self.pk
         )
+        self.surface = surface
         if locked.deleted_at is not None:
             self.deleted_at = locked.deleted_at
             self.deleted_by = locked.deleted_by
@@ -1652,15 +1688,15 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         """
         from ..analysis.models import WorkflowResult
 
-        # Lock the dataset row first: `Surface.lazy_delete` holds the same lock,
-        # so the dataset cannot be deleted between the check below and the
-        # restore. Then reread this measurement's state under the lock.
-        surface = Surface.all_objects.select_for_update().get(pk=self.surface_id)
-        locked = (
-            Topography.all_objects.select_for_update()
-            .only("deleted_at", "deleted_by")
-            .get(pk=self.pk)
+        # Lock the dataset the measurement is in now first: `Surface.lazy_delete`
+        # holds the same lock, so the dataset cannot be deleted between the
+        # check below and the restore. Then reread this measurement's state
+        # under its lock.
+        surface = self._lock_with_dataset()
+        locked = Topography.all_objects.only("deleted_at", "deleted_by").get(
+            pk=self.pk
         )
+        self.surface = surface
         self.deleted_at = locked.deleted_at
         self.deleted_by = locked.deleted_by
         if self.deleted_at is None:

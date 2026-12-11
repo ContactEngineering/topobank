@@ -259,3 +259,51 @@ def test_restore_dataset_indexes_its_current_name():
     assert Surface.objects.filter(
         pk=surface.pk, search_vector="zirconia"
     ).exists()
+
+
+def _moved(topo):
+    """Moves `topo` to a new dataset through another instance; returns it."""
+    new_surface = SurfaceFactory(created_by=topo.surface.created_by)
+    moved = _reload(topo)
+    moved.surface = new_surface
+    moved.save()
+    return new_surface
+
+
+@pytest.mark.django_db
+def test_deleting_a_stale_instance_after_a_move_uses_the_current_dataset():
+    from topobank.manager.models import measurements_changed
+
+    topo = Topography1DFactory()
+    stale = _reload(topo)
+    stale.surface  # cached
+    new_surface = _moved(topo)
+    seen = []
+
+    def receiver(sender, surface, **kwargs):
+        seen.append(surface.pk)
+
+    measurements_changed.connect(receiver, sender=Topography)
+    try:
+        stale.lazy_delete()
+    finally:
+        measurements_changed.disconnect(receiver, sender=Topography)
+
+    assert seen == [new_surface.pk]
+    assert _reload(topo).surface_id == new_surface.pk
+
+
+@pytest.mark.django_db
+def test_restoring_a_stale_instance_after_a_move_checks_the_current_dataset():
+    topo = Topography1DFactory()
+    old_surface = topo.surface
+    stale = _reload(topo)
+    stale.surface  # cached
+    new_surface = _moved(topo)
+    _reload(topo).lazy_delete()
+    # The dataset the stale instance points at is deleted, the current one not
+    _reload(old_surface).lazy_delete()
+
+    stale.restore()
+
+    assert Topography.objects.filter(pk=topo.pk, surface=new_surface).exists()
