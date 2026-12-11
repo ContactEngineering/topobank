@@ -134,7 +134,12 @@ def permanent_deletion_time(deleted_at):
 
 def _restore_results(results, deleted_at):
     """Undelete the workflow results among `results` that were deleted together
-    with their container, i.e. carry its exact `deleted_at`."""
+    with their container, i.e. carry its exact `deleted_at`.
+
+    Topobank itself never marks results as deleted: deleting a dataset or
+    measurement leaves its results unmarked, hidden with their subject. The
+    marks come from applications built on topobank that delete containers of
+    results along with them (see topobank#1394); this undoes those."""
     from ..analysis.models import WorkflowResult
 
     pks = list(
