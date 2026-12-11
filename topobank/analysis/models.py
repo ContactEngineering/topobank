@@ -26,7 +26,12 @@ from ..files.models import ManifestSet
 from ..manager.models import Surface, Tag, Topography
 from ..settings import defaults
 from ..supplib.db import advisory_lock
-from ..supplib.dict import load_split_dict, store_split_dict
+from ..supplib.dict import (
+    decode_constants,
+    load_split_dict,
+    loads_with_constants_as_strings,
+    store_split_dict,
+)
 from ..taskapp.models import Configuration, TaskStateModel
 from .registry import WorkflowNotImplementedException, get_implementation
 
@@ -419,7 +424,9 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         """
         if self._result_metadata_cache is None:
             if self.stored_result_metadata is not None:
-                self._result_metadata_cache = self.stored_result_metadata
+                self._result_metadata_cache = decode_constants(
+                    self.stored_result_metadata
+                )
             else:
                 with self.folder.open_file(
                     f"{RESULT_FILE_BASENAME}.json", "rb"
@@ -462,12 +469,18 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
     def store_result_metadata(self, content):
         """Keep the result file with `content` (bytes, as written to storage) in
         `stored_result_metadata`, if it is small enough. Does not save. Returns
-        whether it is kept."""
+        whether it is kept.
+
+        The database stores standard JSON only, while a result file may hold
+        `NaN` or `Infinity`: those are kept as strings, which `result_metadata`
+        turns back into floats, as `load_split_dict` does for the whole result.
+        """
         if content is not None and len(content) <= STORED_RESULT_METADATA_MAX_SIZE:
-            self.stored_result_metadata = json.loads(content)
+            self.stored_result_metadata = loads_with_constants_as_strings(content)
+            self._result_metadata_cache = json.loads(content)
         else:
             self.stored_result_metadata = None
-        self._result_metadata_cache = self.stored_result_metadata
+            self._result_metadata_cache = None
         return self.stored_result_metadata is not None
 
     @property

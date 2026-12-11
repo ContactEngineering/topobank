@@ -4,9 +4,11 @@ per result whenever a list or a plot reads the result's units, labels or
 series names."""
 
 import json
+import math
 import uuid
 from unittest import mock
 
+import numpy as np
 import pytest
 
 from topobank.analysis import models as analysis_models
@@ -202,3 +204,38 @@ def test_a_resubmitted_result_drops_the_previous_copy(two_topos, returning_workf
     assert WorkflowResult.objects.get(pk=analysis.pk).stored_result_metadata == (
         new_result
     )
+
+
+@pytest.mark.django_db
+def test_non_finite_values_are_stored(two_topos, test_workflow, monkeypatch):
+    """The database stores standard JSON only, which has no NaN or Infinity; a
+    result file has them, e.g. for a roughness parameter that is undefined."""
+
+    def topography_implementation(self, analysis, progress_recorder=None, timer=None):
+        return {
+            "name": "Non-finite",
+            "undefined": np.float32("nan"),  # written as NaN
+            "large": math.inf,
+            "small": -math.inf,
+            "rows": [{"value": np.float32("nan")}, {"value": 1.5}],
+            "series": [],
+        }
+
+    monkeypatch.setattr(
+        test_workflow.implementation, "topography_implementation",
+        topography_implementation,
+    )
+    analysis = _pending_analysis(Topography.objects.first(), "topobank.testing.test")
+
+    execute_workflow.apply(args=(analysis.id,))
+
+    analysis = WorkflowResult.objects.get(pk=analysis.pk)
+    assert analysis.task_state == WorkflowResult.SUCCESS
+    assert analysis.stored_result_metadata is not None
+    with _no_storage_reads():
+        metadata = analysis.result_metadata
+    assert math.isnan(metadata["undefined"])
+    assert metadata["large"] == math.inf
+    assert metadata["small"] == -math.inf
+    assert math.isnan(metadata["rows"][0]["value"])
+    assert metadata["rows"][1]["value"] == 1.5

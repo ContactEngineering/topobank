@@ -11,6 +11,26 @@ JSON_CONSTANTS = {
 }
 
 
+def loads_with_constants_as_strings(content):
+    """Parse JSON `content`, with the non-standard constants `NaN`, `Infinity`
+    and `-Infinity` (which Python writes for such floats) as the strings of the
+    same name. The result is then standard JSON, as a database stores it;
+    `decode_constants` turns the strings back into floats."""
+    return json.loads(content, parse_constant=str)
+
+
+def decode_constants(d):
+    """Turn the strings "NaN", "Infinity" and "-Infinity" in `d` into the
+    corresponding floats (see `loads_with_constants_as_strings`)."""
+    if isinstance(d, dict):
+        return {key: decode_constants(value) for key, value in d.items()}
+    elif isinstance(d, list):
+        return [decode_constants(value) for value in d]
+    elif isinstance(d, str) and d in JSON_CONSTANTS:
+        return JSON_CONSTANTS[d]
+    return d
+
+
 class SplitDictionaryHere:
     """Wrapper class for usage with `store_split_dict`.
 
