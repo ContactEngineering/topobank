@@ -114,6 +114,37 @@ def _is_missing_file_error(exc) -> bool:
 
 
 pre_refresh_cache = django.dispatch.Signal()
+# Sent with `surface` when one of its measurements is soft-deleted or restored
+# on its own (not together with the dataset): what the dataset's analyses are
+# computed from has changed.
+measurements_changed = django.dispatch.Signal()
+
+
+class RestoreError(Exception):
+    """A deleted dataset or measurement cannot be restored."""
+
+
+def permanent_deletion_time(deleted_at):
+    """When an item deleted at `deleted_at` is removed for good by the
+    custodian (after ``TOPOBANK_DELETE_DELAY``), or None if it is not deleted."""
+    if deleted_at is None:
+        return None
+    return deleted_at + settings.TOPOBANK_DELETE_DELAY
+
+
+def _restore_results(results, deleted_at):
+    """Undelete the workflow results among `results` that were deleted together
+    with their container, i.e. carry its exact `deleted_at`."""
+    from ..analysis.models import WorkflowResult
+
+    pks = list(
+        results.filter(deleted_at=deleted_at).values_list("pk", flat=True).distinct()
+    )
+    if pks:
+        WorkflowResult.objects.filter(pk__in=pks).update(
+            deleted_at=None, deleted_by=None
+        )
+
 
 MAX_LENGTH_DATAFILE_FORMAT = (
     15  # some more characters than currently needed, we may have sub formats in future
@@ -840,6 +871,44 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
         self.topography_set.filter(deleted_at__isnull=True).update(
             deleted_at=self.deleted_at, deleted_by=deleted_by
         )
+
+    @property
+    def permanently_deleted_at(self):
+        """When this dataset is removed for good, or None if it is not deleted."""
+        return permanent_deletion_time(self.deleted_at)
+
+    @transaction.atomic
+    def restore(self):
+        """Undo `lazy_delete`: restore this dataset, the measurements deleted
+        together with it, and the workflow results deleted with either.
+
+        Items are matched by the exact time of deletion, so that a measurement
+        deleted on its own before the dataset stays deleted. Raises
+        `RestoreError` if the dataset is not deleted.
+        """
+        from ..analysis.models import WorkflowResult
+
+        if self.deleted_at is None:
+            raise RestoreError(f"Digital surface twin {self.id} is not deleted.")
+        deleted_at = self.deleted_at
+        Topography.all_objects.filter(surface=self, deleted_at=deleted_at).update(
+            deleted_at=None, deleted_by=None
+        )
+        _restore_results(
+            WorkflowResult.objects.filter(
+                Q(subject_surface=self)
+                | Q(surfaces=self)
+                | Q(subject_topography__surface=self)
+            ),
+            deleted_at,
+        )
+        self.deleted_at = None
+        self.deleted_by = None
+        # The data version stays: the data of a deleted dataset cannot change,
+        # so that the analyses restored with it are as current as before
+        self.save(update_fields=["deleted_at", "deleted_by"])
+        # The search document includes the measurements, which were hidden
+        self.update_search_vector()
 
     def build_search_document(self):
         """Assemble the plain-text document used for full-text search.
@@ -1600,9 +1669,44 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         self.deleted_by = deleted_by
         with transaction.atomic():
             self.save(update_fields=["deleted_at", "deleted_by"])
-            # The dataset has lost a measurement. (Restoring one must do the
-            # same: it gains one.)
-            Surface.bump_data_version(self.surface_id)
+            # The dataset has lost a measurement: a new version of its data
+            # (see `outdate_surface_analyses`), in this transaction
+            measurements_changed.send(sender=Topography, surface=self.surface)
+        self.surface.update_search_vector()
+
+    @property
+    def permanently_deleted_at(self):
+        """When this measurement is removed for good, or None if it is not
+        deleted."""
+        return permanent_deletion_time(self.deleted_at)
+
+    @transaction.atomic
+    def restore(self):
+        """Undo `lazy_delete`: restore this measurement and the workflow results
+        deleted with it.
+
+        Raises `RestoreError` if the measurement is not deleted, or if its
+        dataset is: the measurement is then restored with the dataset.
+        """
+        from ..analysis.models import WorkflowResult
+
+        if self.deleted_at is None:
+            raise RestoreError(f"Measurement {self.id} is not deleted.")
+        surface = Surface.all_objects.get(pk=self.surface_id)
+        if surface.deleted_at is not None:
+            raise RestoreError(
+                f"Measurement {self.id} belongs to digital surface twin "
+                f"{surface.id}, which is deleted. Restore the digital surface "
+                "twin instead."
+            )
+        _restore_results(
+            WorkflowResult.objects.filter(subject_topography=self), self.deleted_at
+        )
+        self.deleted_at = None
+        self.deleted_by = None
+        self.save(update_fields=["deleted_at", "deleted_by"])
+        measurements_changed.send(sender=Topography, surface=surface)
+        surface.update_search_vector()
 
     def save_datafile(self, fobj):
         self.datafile = Manifest.objects.create(

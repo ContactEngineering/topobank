@@ -6,7 +6,7 @@ from django.dispatch import receiver
 
 from ..authorization import get_permission_model
 from ..files.models import ManifestSet
-from ..manager.models import Surface, Topography
+from ..manager.models import Surface, Topography, measurements_changed
 from .models import WorkflowResult, WorkflowResultSurface
 from .zip_model import ResultZipContainer
 
@@ -97,3 +97,13 @@ def pre_delete_topography(sender, instance, **kwargs):
         "dataset..."
     )
     Surface.bump_data_version(instance.surface_id)
+
+
+@receiver(measurements_changed, sender=Topography)
+def outdate_surface_analyses(sender, surface, **kwargs):
+    """A measurement of `surface` was soft-deleted or restored: the dataset's
+    analyses (averages over its measurements) are out of date, and so are
+    those of sets that include it. Its data version is incremented in the
+    transaction of the change; a later restore, or deleting again, is a
+    change of its own, so that no result is lost."""
+    Surface.bump_data_version(surface.pk)
