@@ -9,6 +9,7 @@ from topobank_file_processing.schemas import InspectionResult
 from topobank.manager.models import Topography
 from topobank.testing.factories import Topography1DFactory
 
+
 def _fresh(topo):
     return Topography.objects.get(pk=topo.pk)
 
