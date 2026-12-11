@@ -239,3 +239,26 @@ def test_non_finite_values_are_stored(two_topos, test_workflow, monkeypatch):
     assert metadata["small"] == -math.inf
     assert math.isnan(metadata["rows"][0]["value"])
     assert metadata["rows"][1]["value"] == 1.5
+
+
+@pytest.mark.django_db
+def test_non_finite_values_are_stored_when_first_read(test_workflow):
+    """An older result whose file holds `Infinity` gets its copy like any other,
+    the first time it is read."""
+    analysis = TopographyAnalysisFactory()
+    store_split_dict(
+        analysis.folder,
+        RESULT_FILE_BASENAME,
+        {"name": "Older", "large": math.inf, "small": -math.inf, "series": []},
+    )
+    WorkflowResult.objects.filter(pk=analysis.pk).update(stored_result_metadata=None)
+    analysis = WorkflowResult.objects.get(pk=analysis.pk)
+
+    assert analysis.result_metadata["large"] == math.inf
+
+    analysis = WorkflowResult.objects.get(pk=analysis.pk)
+    assert analysis.stored_result_metadata is not None
+    with _no_storage_reads():
+        metadata = analysis.result_metadata
+    assert metadata["large"] == math.inf
+    assert metadata["small"] == -math.inf
