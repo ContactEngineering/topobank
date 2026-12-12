@@ -32,8 +32,8 @@ _delete_tolerating_restrict = delete_tolerating_restrict
 
 @app.task
 def periodic_cleanup():
-    # Delete all workflow results that were marked as deprecated and that are
-    # not saved
+    # Delete all workflow results that are out of date, since their subject's
+    # data changed longer than the delay ago, and that are not saved
     analysis_delay = getattr(
         settings, "TOPOBANK_ANALYSIS_DELETE_DELAY", settings.TOPOBANK_DELETE_DELAY
     )
@@ -50,7 +50,10 @@ def periodic_cleanup():
         | Q(subject_surface__isnull=False)
         | Q(subject_tag__isnull=False)
         | linked_to_surface,
-        deprecation_time__lt=timezone.now() - analysis_delay,
+        # Out of date (see `WorkflowResult.outdated_q`) since the delay; or
+        # marked deprecated before the data versions were recorded
+        WorkflowResult.outdated_q(changed_before=timezone.now() - analysis_delay)
+        | Q(deprecation_time__lt=timezone.now() - analysis_delay),
         name__isnull=True,
         # Soft-deleted rows belong to the retention clause below; they stay
         # restorable until their window closes.
@@ -60,7 +63,7 @@ def periodic_cleanup():
     if count:
         _log.info(
             f"Custodian: Deleting {count} workflow results because "
-            "they were marked as deprecated."
+            "they are out of date."
         )
         delete_tolerating_restrict(
             deprecated, "deprecated workflow results", deadline=deadline

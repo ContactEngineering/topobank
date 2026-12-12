@@ -1,14 +1,14 @@
 import logging
 
-from django.db.models import Q
-from django.db.models.signals import post_delete, pre_delete, pre_save
+from django.db.models import OuterRef, Subquery
+from django.db.models.signals import m2m_changed, post_delete, pre_delete
 from django.dispatch import receiver
 from django.utils import timezone
 
 from ..authorization import get_permission_model
 from ..files.models import ManifestSet
-from ..manager.models import Topography, post_refresh_cache
-from .models import WorkflowResult
+from ..manager.models import Surface, Topography, measurements_changed
+from .models import WorkflowResult, WorkflowResultSurface
 from .zip_model import ResultZipContainer
 
 _log = logging.getLogger(__name__)
@@ -70,80 +70,56 @@ def post_delete_analysis(sender, instance, **kwargs):
             pass
 
 
-def _surface_scoped_analysis_pks(surface):
-    """Primary keys of analyses attached to ``surface`` (legacy FK or M2M).
-
-    A surface-set analysis over surfaces [A, B] has ``subject_surface`` NULL,
-    so it is only reachable through the ``surfaces`` M2M. ``distinct()`` is
-    required because the M2M join can return a row more than once.
-    """
-    return list(
-        WorkflowResult.objects.filter(
-            Q(subject_surface=surface) | Q(surfaces=surface)
+@receiver(m2m_changed, sender=WorkflowResult.surfaces.through)
+def record_surface_data_versions(sender, instance, action, pk_set, **kwargs):
+    """The surfaces added to a result's surface set are recorded with their
+    data versions as they are now (see `WorkflowResultSurface.data_version`).
+    Only from the result's side: `instance` is a result."""
+    if action != "post_add" or not isinstance(instance, WorkflowResult) or not pk_set:
+        return
+    WorkflowResultSurface.objects.filter(
+        workflowresult=instance, surface_id__in=pk_set, data_version__isnull=True
+    ).update(
+        data_version=Subquery(
+            Surface.all_objects.filter(pk=OuterRef("surface_id")).values(
+                "data_version"
+            )[:1]
         )
-        .values_list("pk", flat=True)
-        .distinct()
     )
 
 
-def _related_analysis_pks(instance):
-    """Primary keys of all analyses affected by a change to a saved topography.
-
-    Covers the topography's own analysis plus every analysis attached to its
-    surface via the legacy FK or the surface-set M2M. Only valid for a saved
-    instance (``instance.pk`` set); for a not-yet-saved measurement use
-    ``_surface_scoped_analysis_pks`` so ``subject_topography=instance`` does
-    not degenerate into an ``IS NULL`` match on unrelated analyses.
-    """
-    return list(
-        WorkflowResult.objects.filter(
-            Q(subject_topography=instance)
-            | Q(subject_surface=instance.surface)
-            | Q(surfaces=instance.surface)
-        )
-        .values_list("pk", flat=True)
-        .distinct()
-    )
-
-
-@receiver(post_refresh_cache, sender=Topography)
-def delete_all_related_analyses(sender, instance, **kwargs):
-    # Cache is renewed, this means something significant changed and we need to remove
-    # the analyses
-    _log.debug(
-        f"Cache of measurement {instance} was renewed: Marking all affected "
-        "analyses as invalid..."
-    )
-    # Resolve distinct PKs first, then update by pk, so the M2M join cannot
-    # duplicate rows or interfere with the update.
-    pks = _related_analysis_pks(instance)
-    WorkflowResult.objects.filter(pk__in=pks).update(deprecation_time=timezone.now())
-
-
-@receiver(pre_save, sender=Topography)
-def pre_measurement_save(sender, instance, **kwargs):
-    created = instance.pk is None
-    if created:
-        # Measurement was created and added to a dataset: We need to delete the
-        # corresponding dataset analysis (both legacy surface analyses and
-        # surface-set analyses that include this surface). The instance is not
-        # yet saved, so scope by surface only.
-        pks = _surface_scoped_analysis_pks(instance.surface)
-        analyses = WorkflowResult.objects.filter(pk__in=pks)
-        if pks:
-            _log.debug(
-                "INVALIDATE WORKFLOWS: A measurement was added to dataset "
-                f"{instance.surface}: Deleting all affected workflow results with "
-                f"ids {', '.join(str(i) for i in pks)}..."
-            )
-        analyses.delete()
+@receiver(pre_delete, sender=Surface)
+def pre_delete_surface(sender, instance, **kwargs):
+    """A result over a set of datasets loses its link to a dataset deleted for
+    good, and with it the version recorded for it, so that the versions of the
+    others would leave it current. It is marked out of date instead, before
+    the links go, in the transaction that deletes them; the custodian deletes
+    it unless it is named (see `deprecation_time`)."""
+    WorkflowResult.objects.filter(
+        pk__in=WorkflowResultSurface.objects.filter(surface=instance).values(
+            "workflowresult_id"
+        ),
+        deprecation_time__isnull=True,
+    ).update(deprecation_time=timezone.now())
 
 
 @receiver(pre_delete, sender=Topography)
 def pre_delete_topography(sender, instance, **kwargs):
-    # The topography analysis is automatically deleted, but we have to delete the
-    # corresponding surface analysis; we do this after the transaction has finished
-    # so we can check whether the surface still exists.
-    _log.debug(f"Measurement {instance} was deleted: Deleting all affected analyses...")
-    pks = _related_analysis_pks(instance)
-    WorkflowResult.objects.filter(pk__in=pks).delete()
+    """A measurement deleted from a dataset outdates the dataset's analyses (see
+    `Surface.bump_data_version`), in the transaction that deletes it. Its own
+    analyses are deleted with it (`WorkflowResult.subject_topography`)."""
+    _log.debug(
+        f"Measurement {instance} was deleted: Incrementing the data version of its "
+        "dataset..."
+    )
+    Surface.bump_data_version(instance.surface_id)
+
+
+@receiver(measurements_changed, sender=Topography)
+def outdate_surface_analyses(sender, surface, **kwargs):
+    """A measurement of `surface` was soft-deleted or restored: the dataset's
+    analyses (averages over its measurements) are out of date, and so are
+    those of sets that include it. Its data version is incremented in the
+    transaction of the change; a later restore, or deleting again, is a
+    change of its own, so that no result is lost."""
+    Surface.bump_data_version(surface.pk)
