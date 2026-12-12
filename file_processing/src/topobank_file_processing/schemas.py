@@ -351,6 +351,43 @@ class InspectionParameters(pydantic.BaseModel):
             and self.height_scale is not None
         )
 
+    def reading_arguments(self, apply_filters=True, with_instrument_info=True):
+        """The keyword arguments of SurfaceTopography's `read_measurement` that
+        read the measurement as these parameters describe it.
+
+        apply_filters: bool, optional
+            If False, the measurement is neither filled nor detrended.
+        with_instrument_info: bool, optional
+            If False, the instrument information of the file is kept (see
+            `MeasurementRef.with_instrument_info`).
+        """
+        if self.size_x is None:
+            physical_sizes = None
+        elif self.size_y is None:
+            physical_sizes = (self.size_x,)
+        else:
+            physical_sizes = (self.size_x, self.size_y)
+        fill = self.fill_undefined_data_mode
+        return dict(
+            channel_index=self.data_source,
+            physical_sizes=physical_sizes,
+            unit=self.unit,
+            # A height scale of zero has always been read as not set
+            height_scale_factor=self.height_scale or None,
+            periodic=self.is_periodic,
+            instrument=(
+                {"name": self.instrument_name, "parameters": self.instrument_parameters}
+                if with_instrument_info
+                else None
+            ),
+            fill_undefined_data_mode=(
+                None
+                if not apply_filters or fill == FILL_UNDEFINED_DATA_MODE_NOFILLING
+                else fill
+            ),
+            detrend_mode=self.detrend_mode if apply_filters else None,
+        )
+
     def _digest(self, names):
         # A form of its own, not pydantic's: the digests are stored, and must
         # not change with how pydantic serializes
@@ -526,6 +563,13 @@ class MeasurementRef(pydantic.BaseModel):
     #: The values the user set: size, unit, height scale, detrending,
     #: undefined-data fill, periodicity, instrument
     parameters: InspectionParameters
+
+    def reading_arguments(self):
+        """The keyword arguments of SurfaceTopography's `read_measurement` that
+        read this measurement (`InspectionParameters.reading_arguments`)."""
+        return self.parameters.reading_arguments(
+            with_instrument_info=self.with_instrument_info
+        )
 
     def read(self, file):
         """Read the measurement from `file`, its data file opened for reading

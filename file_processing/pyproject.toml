@@ -23,7 +23,7 @@ classifiers = [
 ]
 dependencies = [
     "numpy",
-    "SurfaceTopography>=1.30.0",
+    "SurfaceTopography>=1.31.0",
     "matplotlib",
     "Pillow",
     "pydantic>=2",
@@ -31,7 +31,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # The step `pyramid`, which writes the zoomable height pyramid (`pyramid.ozx`)
-pyramid = ["SurfaceTopography[zarr]>=1.30.0"]
+pyramid = ["SurfaceTopography[zarr]>=1.31.0"]
 # `S3Storage`
 s3 = ["boto3"]
 dev = ["pytest", "import-linter"]

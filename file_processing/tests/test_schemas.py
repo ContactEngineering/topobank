@@ -240,3 +240,66 @@ def test_what_is_built_in_python_is_of_the_current_version():
     assert schemas.RunReport(target="t", task_id="x", measurement=1).version == (
         schemas.REPORT_VERSION
     )
+
+
+#
+# Reading arguments
+#
+
+
+def test_reading_arguments_map_the_parameters_onto_read_measurement():
+    params = _parameters(
+        data_source=2,
+        size_x=3.0,
+        size_y=4.0,
+        unit="µm",
+        height_scale=0.5,
+        is_periodic=True,
+        fill_undefined_data_mode="harmonic",
+        detrend_mode="curvature",
+        instrument_name="AFM",
+        instrument_parameters={"tip_radius": {"value": 10, "unit": "nm"}},
+    )
+    assert params.reading_arguments() == dict(
+        channel_index=2,
+        physical_sizes=(3.0, 4.0),
+        unit="µm",
+        height_scale_factor=0.5,
+        periodic=True,
+        instrument={
+            "name": "AFM",
+            "parameters": {"tip_radius": {"value": 10, "unit": "nm"}},
+        },
+        fill_undefined_data_mode="harmonic",
+        detrend_mode="curvature",
+    )
+
+
+def test_reading_arguments_of_a_line_scan_without_sizes_and_filters():
+    params = _parameters(
+        size_x=None, size_y=None, height_scale=0.0, fill_undefined_data_mode="harmonic"
+    )
+    arguments = params.reading_arguments(apply_filters=False, with_instrument_info=False)
+    assert arguments["physical_sizes"] is None
+    # A height scale of zero has always been read as not set
+    assert arguments["height_scale_factor"] is None
+    assert arguments["instrument"] is None
+    assert arguments["fill_undefined_data_mode"] is None
+    assert arguments["detrend_mode"] is None
+    assert _parameters(size_y=None).reading_arguments()["physical_sizes"] == (1.0,)
+
+
+def test_reading_arguments_do_not_fill_is_none():
+    assert _parameters().reading_arguments()["fill_undefined_data_mode"] is None
+
+
+def test_measurement_ref_reading_arguments_follow_with_instrument_info():
+    ref = schemas.MeasurementRef(
+        id="1",
+        ref="s3://bucket/file",
+        name="m",
+        datafile_format=None,
+        with_instrument_info=False,
+        parameters=_parameters(),
+    )
+    assert ref.reading_arguments()["instrument"] is None
