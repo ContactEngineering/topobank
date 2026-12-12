@@ -2,11 +2,11 @@
 
 from typing import Optional
 
-from SurfaceTopography import open_topography
+from SurfaceTopography import open_topography, read_measurement
 from SurfaceTopography.IO import ReaderBase
 from SurfaceTopography.Metadata import InstrumentParametersModel
 
-from .schemas import FILL_UNDEFINED_DATA_MODE_NOFILLING, InspectionParameters
+from .schemas import InspectionParameters
 
 #
 # Reading
@@ -61,7 +61,8 @@ def read_topography(
     apply_filters=True,
     with_instrument_info=True,
 ):
-    """Read the measurement `params` describe from `reader`.
+    """Read the measurement `params` describe from `reader`, with
+    SurfaceTopography's `read_measurement`.
 
     The file's own metadata takes precedence; the measurement's values fill in
     what the file lacks.
@@ -75,50 +76,12 @@ def read_topography(
         file's. False reads with the file's, for a measurement whose instrument
         fields still hold their defaults (see `Topography.has_instrument_info`).
     """
-    reader_kwargs = dict(channel_index=params.data_source, periodic=params.is_periodic)
-
-    channel = reader.channels[
-        reader.default_channel.index
-        if params.data_source is None
-        else params.data_source
-    ]
-
-    # Set size if physical size was not given in datafile
-    # (see also  TopographyCreateWizard.get_form_initial)
-    # Physical size is always a tuple or None.
-    if channel.physical_sizes is None:
-        if params.size_y is None:
-            reader_kwargs["physical_sizes"] = (params.size_x,)
-        else:
-            reader_kwargs["physical_sizes"] = params.size_x, params.size_y
-
-    if channel.height_scale_factor is None and params.height_scale:
-        # Adjust height scale to value chosen by user
-        reader_kwargs["height_scale_factor"] = params.height_scale
-
-        # This is only possible and needed, if no height scale was given in the data file already.
-        # So default is to use the factor from the file.
-
-    # Set the unit, if not already given by file contents
-    if channel.unit is None:
-        reader_kwargs["unit"] = params.unit
-
-    # Populate instrument information
-    if with_instrument_info:
-        reader_kwargs["info"] = instrument_info(
-            params.instrument_name, params.instrument_parameters
-        )
-
-    # Eventually get topography from module "SurfaceTopography" using the given keywords
-    topo = reader.topography(**reader_kwargs)
-    if apply_filters:
-        if (
-            params.fill_undefined_data_mode != FILL_UNDEFINED_DATA_MODE_NOFILLING
-            and topo.is_uniform
-        ):
-            topo = topo.interpolate_undefined_data(params.fill_undefined_data_mode)
-        topo = topo.detrend(detrend_mode=params.detrend_mode)
-    return topo
+    return read_measurement(
+        reader,
+        **params.reading_arguments(
+            apply_filters=apply_filters, with_instrument_info=with_instrument_info
+        ),
+    )
 
 
 #
