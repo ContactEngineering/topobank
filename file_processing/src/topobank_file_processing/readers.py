@@ -3,6 +3,7 @@
 from typing import Optional
 
 from SurfaceTopography import open_topography
+from SurfaceTopography import read_topography as read_file
 from SurfaceTopography.IO import ReaderBase
 from SurfaceTopography.Metadata import InstrumentParametersModel
 
@@ -75,42 +76,31 @@ def read_topography(
         file's. False reads with the file's, for a measurement whose instrument
         fields still hold their defaults (see `Topography.has_instrument_info`).
     """
-    reader_kwargs = dict(channel_index=params.data_source, periodic=params.is_periodic)
+    if params.size_x is None:
+        physical_sizes = None
+    elif params.size_y is None:
+        physical_sizes = (params.size_x,)
+    else:
+        physical_sizes = (params.size_x, params.size_y)
 
-    channel = reader.channels[
-        reader.default_channel.index
-        if params.data_source is None
-        else params.data_source
-    ]
-
-    # Set size if physical size was not given in datafile
-    # (see also  TopographyCreateWizard.get_form_initial)
-    # Physical size is always a tuple or None.
-    if channel.physical_sizes is None:
-        if params.size_y is None:
-            reader_kwargs["physical_sizes"] = (params.size_x,)
-        else:
-            reader_kwargs["physical_sizes"] = params.size_x, params.size_y
-
-    if channel.height_scale_factor is None and params.height_scale:
-        # Adjust height scale to value chosen by user
-        reader_kwargs["height_scale_factor"] = params.height_scale
-
-        # This is only possible and needed, if no height scale was given in the data file already.
-        # So default is to use the factor from the file.
-
-    # Set the unit, if not already given by file contents
-    if channel.unit is None:
-        reader_kwargs["unit"] = params.unit
-
-    # Populate instrument information
-    if with_instrument_info:
-        reader_kwargs["info"] = instrument_info(
-            params.instrument_name, params.instrument_parameters
-        )
-
-    # Eventually get topography from module "SurfaceTopography" using the given keywords
-    topo = reader.topography(**reader_kwargs)
+    # The file's own size, unit and height scale win; the measurement's values
+    # are used only where the file lacks them (see also
+    # TopographyCreateWizard.get_form_initial). A height scale of 0 means none
+    # was set.
+    topo = read_file(
+        reader,
+        prefer_file_metadata=True,
+        channel_index=params.data_source,
+        physical_sizes=physical_sizes,
+        unit=params.unit,
+        height_scale_factor=params.height_scale or None,
+        periodic=params.is_periodic,
+        info=(
+            instrument_info(params.instrument_name, params.instrument_parameters)
+            if with_instrument_info
+            else {}
+        ),
+    )
     if apply_filters:
         if (
             params.fill_undefined_data_mode != FILL_UNDEFINED_DATA_MODE_NOFILLING

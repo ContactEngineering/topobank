@@ -15,6 +15,7 @@ import zipfile
 from unittest import mock
 
 import pytest
+from SurfaceTopography.IO import ReaderBase
 from topobank_file_processing import inspection
 from topobank_file_processing.data_history import DATA_HISTORIES
 
@@ -68,6 +69,10 @@ class _Reader:
 
     def __getattr__(self, name):
         return getattr(self._reader, name)
+
+
+# A reader to SurfaceTopography's `read_topography`, not a file to open
+ReaderBase.register(_Reader)
 
 
 @contextlib.contextmanager
