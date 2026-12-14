@@ -174,6 +174,25 @@ def _is_excluded(filename: str) -> bool:
     return any(part in EXCLUDED_DIRECTORIES for part in filename.split("/")[:-1])
 
 
+def _download_layout(result, filenames) -> dict:
+    """The workflow's layout of the files of `result` in the archive (see
+    `WorkflowImplementation.download_layout`). A workflow whose layout fails
+    has its files bundled as stored rather than failing the archive."""
+    implementation = result.implementation
+    if implementation is None:
+        return {}
+    try:
+        return implementation.download_layout(result, filenames) or {}
+    except Exception:
+        _log.warning(
+            "Cannot lay out the files of workflow result %s for download; "
+            "bundling them as stored.",
+            result.id,
+            exc_info=True,
+        )
+        return {}
+
+
 def export_results_zip(fobj, results, progress_recorder=None):
     """
     Write a ZIP archive containing the result files of the given workflow
@@ -225,6 +244,9 @@ def export_results_zip(fobj, results, progress_recorder=None):
             zip_file.writestr(
                 os.path.join(directory_name, "info.txt"), result_info_text(result)
             )
+            layout = _download_layout(
+                result, [manifest.filename for manifest in manifests]
+            )
 
             for manifest in manifests:
                 step += 1
@@ -232,10 +254,17 @@ def export_results_zip(fobj, results, progress_recorder=None):
                     progress_recorder.set_progress(
                         step, nb_steps, message=f"Bundling '{result.subject.name}'"
                     )
+                filename, content = layout.get(
+                    manifest.filename, (manifest.filename, None)
+                )
+                if content is not None:
+                    # The workflow presents this file differently from storage
+                    zip_file.writestr(os.path.join(directory_name, filename), content)
+                    continue
                 try:
                     with manifest.open(mode="rb") as source:
                         with zip_file.open(
-                            os.path.join(directory_name, manifest.filename), mode="w"
+                            os.path.join(directory_name, filename), mode="w"
                         ) as destination:
                             shutil.copyfileobj(source, destination)
                 except (OSError, ValueError) as exc:
@@ -248,7 +277,7 @@ def export_results_zip(fobj, results, progress_recorder=None):
                         exc,
                     )
                     zip_file.writestr(
-                        os.path.join(directory_name, f"{manifest.filename}-error.txt"),
+                        os.path.join(directory_name, f"{filename}-error.txt"),
                         f"Cannot store file {manifest.filename} in this archive, "
                         f"reason: {exc}\n",
                     )

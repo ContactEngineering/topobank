@@ -151,6 +151,44 @@ def test_readme_includes_workflow_specific_documentation(mocker):
         assert "Contents of a test result" in zip_file.read("README.txt").decode()
 
 
+@pytest.mark.django_db
+def test_workflow_lays_out_its_files_in_the_archive(mocker):
+    analysis = TopographyAnalysisFactory()
+    directory = analysis.subject.name.lower()
+    layout = mocker.patch.object(
+        analysis.implementation,
+        "download_layout",
+        return_value={
+            "test.txt": ("renamed/test.txt", None),
+            "result.json": ("result.json", b'{"rewritten": true}'),
+        },
+    )
+
+    with _archive([analysis]) as zip_file:
+        names = zip_file.namelist()
+        assert f"{directory}/renamed/test.txt" in names
+        assert f"{directory}/test.txt" not in names
+        assert zip_file.read(f"{directory}/renamed/test.txt") == b"Test!!!"
+        assert zip_file.read(f"{directory}/result.json") == b'{"rewritten": true}'
+        # Files the layout does not mention are copied as stored
+        assert f"{directory}/series-0.json" in names
+    (result, filenames), _ = layout.call_args
+    assert result == analysis
+    assert "test.txt" in filenames
+
+
+@pytest.mark.django_db
+def test_failing_layout_bundles_files_as_stored(mocker):
+    analysis = TopographyAnalysisFactory()
+    directory = analysis.subject.name.lower()
+    mocker.patch.object(
+        analysis.implementation, "download_layout", side_effect=RuntimeError("bug")
+    )
+
+    with _archive([analysis]) as zip_file:
+        assert zip_file.read(f"{directory}/test.txt") == b"Test!!!"
+
+
 class RecordingProgressRecorder:
     """Captures what a task reports, standing in for the Celery-backed recorder."""
 
