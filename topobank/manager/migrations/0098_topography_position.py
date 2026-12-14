@@ -32,7 +32,7 @@ def initialize_positions(apps, schema_editor):
 class Migration(migrations.Migration):
 
     dependencies = [
-        ("manager", "0095_topography_detected_processing"),
+        ("manager", "0097_remove_topography_data_changed"),
     ]
 
     operations = [

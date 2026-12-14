@@ -9,7 +9,7 @@ from django.apps import apps
 from topobank.manager.models import Topography
 from topobank.testing.factories import SurfaceFactory, Topography1DFactory
 
-migration = importlib.import_module("topobank.manager.migrations.0096_topography_position")
+migration = importlib.import_module("topobank.manager.migrations.0098_topography_position")
 
 
 def _names(surface):

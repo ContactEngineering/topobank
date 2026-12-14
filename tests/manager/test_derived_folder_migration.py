@@ -35,6 +35,16 @@ removal_migration = importlib.import_module(
 BEFORE_REMOVAL = ("manager", "0092_topography_data_version")
 #: The migration that removed them
 REMOVAL = ("manager", "0093_remove_deprecated_derived_fields")
+#: The last migration of the analysis app that needs none after
+#: `BEFORE_REMOVAL`
+ANALYSIS_BEFORE = ("analysis", "0070_workflowresult_stored_result_metadata")
+#: The migration that removed `Topography.data_changed`, which the models of
+#: `BEFORE_REMOVAL` still have, and the state it was applied to
+DATA_CHANGED_REMOVAL = ("manager", "0097_remove_topography_data_changed")
+BEFORE_DATA_CHANGED_REMOVAL = [
+    ("manager", "0096_data_versions_of_surfaces"),
+    ("analysis", "0072_record_data_versions"),
+]
 
 
 @pytest.fixture
@@ -44,17 +54,31 @@ def legacy_apps(transactional_db):
     columns later migrations added stay, so that the current models, which the
     factories and the code under test use, still work alongside."""
     loader = MigrationLoader(connection)
-    # The other apps as they are now
-    before = [
-        node for node in loader.graph.leaf_nodes() if node[0] != "manager"
-    ] + [BEFORE_REMOVAL]
+    # The other apps as they are now, but for the analysis app, whose later
+    # migrations need later ones of the manager
+    others = [
+        node
+        for node in loader.graph.leaf_nodes()
+        if node[0] not in ("manager", "analysis")
+    ]
+    before = others + [ANALYSIS_BEFORE, BEFORE_REMOVAL]
     state = loader.project_state(before)
     removal = loader.get_migration(*REMOVAL)
+    data_changed_state = loader.project_state(others + BEFORE_DATA_CHANGED_REMOVAL)
+    data_changed_removal = loader.get_migration(*DATA_CHANGED_REMOVAL)
     with connection.schema_editor() as schema_editor:
+        data_changed_removal.unapply(data_changed_state.clone(), schema_editor)
+        # The factories, which build measurements of today, know nothing of
+        # the column the reversal brings back
+        schema_editor.execute(
+            "ALTER TABLE manager_topography "
+            "ALTER COLUMN data_changed SET DEFAULT false"
+        )
         removal.unapply(state.clone(), schema_editor)
     yield state.apps
     with connection.schema_editor() as schema_editor:
         removal.apply(state.clone(), schema_editor)
+        data_changed_removal.apply(data_changed_state.clone(), schema_editor)
 
 
 def _make_legacy(legacy_apps, topo):
@@ -200,20 +224,3 @@ def test_a_deep_zoom_step_recorded_with_options_wrote_the_pyramid_too():
 
     assert topo.processing_steps.get(name="pyramid").version == "1"
     assert not older.processing_steps.filter(name="pyramid").exists()
-
-
-@pytest.mark.django_db
-def test_only_measurements_processed_successfully_start_as_announced():
-    flag = importlib.import_module(
-        "topobank.manager.migrations.0090_topography_data_changed"
-    )
-    done = Topography2DFactory(size_x=1, size_y=1)
-    failed = Topography2DFactory(size_x=1, size_y=1)
-    # As the column is added: unset everywhere
-    Topography.objects.update(data_changed=False)
-    Topography.objects.filter(pk=failed.pk).update(task_state=Topography.FAILURE)
-
-    flag.flag_unsettled(apps, None)
-
-    assert not Topography.objects.get(pk=done.pk).data_changed
-    assert Topography.objects.get(pk=failed.pk).data_changed

@@ -376,3 +376,58 @@ def test_horizon_does_not_touch_started_or_undispatched_rows():
 def test_cleanup_on_empty_database_is_noop():
     periodic_cleanup()
     assert WorkflowResult.objects.count() == 0
+
+
+# ---------------------------------------------------------------------------
+# Cleanup of outdated results, by their data versions (#1469)
+# ---------------------------------------------------------------------------
+
+
+def _data_changed(topography, ago):
+    """A new version of the measurement's data, made `ago` ago."""
+    from django.db.models import F
+
+    from topobank.manager.models import Topography
+
+    Topography.objects.filter(pk=topography.pk).update(
+        data_version=F("data_version") + 1, data_changed_at=timezone.now() - ago
+    )
+
+
+@pytest.mark.django_db
+def test_deletes_result_outdated_long_ago():
+    analysis = TopographyAnalysisFactory()
+    _data_changed(
+        analysis.subject_topography,
+        settings.TOPOBANK_ANALYSIS_DELETE_DELAY + datetime.timedelta(days=1),
+    )
+    assert WorkflowResult.objects.get(pk=analysis.pk).is_outdated
+
+    periodic_cleanup()
+
+    assert not WorkflowResult.objects.filter(pk=analysis.pk).exists()
+
+
+@pytest.mark.django_db
+def test_keeps_recently_outdated_result():
+    analysis = TopographyAnalysisFactory()
+    _data_changed(analysis.subject_topography, datetime.timedelta(days=1))
+
+    periodic_cleanup()
+
+    assert WorkflowResult.objects.filter(pk=analysis.pk).exists()
+
+
+@pytest.mark.django_db
+def test_keeps_result_computed_after_the_data_changed_long_ago():
+    """A long-ago change outdates only what was computed before it."""
+    topography = TopographyAnalysisFactory().subject_topography
+    _data_changed(
+        topography, settings.TOPOBANK_ANALYSIS_DELETE_DELAY + datetime.timedelta(days=1)
+    )
+    current = TopographyAnalysisFactory(subject_topography=topography)
+    assert not current.is_outdated
+
+    periodic_cleanup()
+
+    assert WorkflowResult.objects.filter(pk=current.pk).exists()
