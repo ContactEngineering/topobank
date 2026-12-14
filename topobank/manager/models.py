@@ -115,6 +115,42 @@ def _is_missing_file_error(exc) -> bool:
 
 pre_refresh_cache = django.dispatch.Signal()
 post_refresh_cache = django.dispatch.Signal()
+# Sent with `surface` when one of its measurements is soft-deleted or restored
+# on its own (not together with the dataset): what the dataset's analyses are
+# computed from has changed.
+measurements_changed = django.dispatch.Signal()
+
+
+class RestoreError(Exception):
+    """A deleted dataset or measurement cannot be restored."""
+
+
+def permanent_deletion_time(deleted_at):
+    """When an item deleted at `deleted_at` is removed for good by the
+    custodian (after ``TOPOBANK_DELETE_DELAY``), or None if it is not deleted."""
+    if deleted_at is None:
+        return None
+    return deleted_at + settings.TOPOBANK_DELETE_DELAY
+
+
+def _restore_results(results, deleted_at):
+    """Undelete the workflow results among `results` that were deleted together
+    with their container, i.e. carry its exact `deleted_at`.
+
+    Topobank itself never marks results as deleted: deleting a dataset or
+    measurement leaves its results unmarked, hidden with their subject. The
+    marks come from applications built on topobank that delete containers of
+    results along with them (see topobank#1394); this undoes those."""
+    from ..analysis.models import WorkflowResult
+
+    pks = list(
+        results.filter(deleted_at=deleted_at).values_list("pk", flat=True).distinct()
+    )
+    if pks:
+        WorkflowResult.objects.filter(pk__in=pks).update(
+            deleted_at=None, deleted_by=None
+        )
+
 
 MAX_LENGTH_DATAFILE_FORMAT = (
     15  # some more characters than currently needed, we may have sub formats in future
@@ -777,19 +813,77 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
             )
         super().save(*args, **kwargs)
 
+    @transaction.atomic
     def lazy_delete(self, deleted_by=None):
         """Mark this dataset and its measurements for deletion.
 
         `deleted_by` is the user performing the deletion, recorded on both this
         dataset and the measurements this call cascades to. Pass None for system
         operations.
+
+        Deleting a dataset that is already deleted keeps the original time of
+        deletion, which `restore` uses to find the measurements deleted with it.
+        The dataset row is locked, so concurrent deletions and restores of the
+        dataset or its measurements take effect one after the other.
         """
-        self.deleted_at = timezone.now()
-        self.deleted_by = deleted_by
-        self.save(update_fields=["deleted_at", "deleted_by"])
-        self.topography_set.filter(deleted_at__isnull=True).update(
-            deleted_at=self.deleted_at, deleted_by=deleted_by
+        locked = (
+            Surface.all_objects.select_for_update()
+            .only("deleted_at", "deleted_by")
+            .get(pk=self.pk)
         )
+        if locked.deleted_at is None:
+            self.deleted_at = timezone.now()
+            self.deleted_by = deleted_by
+            self.save(update_fields=["deleted_at", "deleted_by"])
+        else:
+            self.deleted_at = locked.deleted_at
+            self.deleted_by = locked.deleted_by
+        self.topography_set.filter(deleted_at__isnull=True).update(
+            deleted_at=self.deleted_at, deleted_by=self.deleted_by
+        )
+
+    @property
+    def permanently_deleted_at(self):
+        """When this dataset is removed for good, or None if it is not deleted."""
+        return permanent_deletion_time(self.deleted_at)
+
+    @transaction.atomic
+    def restore(self):
+        """Undo `lazy_delete`: restore this dataset, the measurements deleted
+        together with it, and the workflow results deleted with either.
+
+        Items are matched by the exact time of deletion, so that a measurement
+        deleted on its own before the dataset stays deleted. Raises
+        `RestoreError` if the dataset is not deleted.
+        """
+        from ..analysis.models import WorkflowResult
+
+        # Lock the row and read the time of deletion from it, so that a
+        # concurrent deletion or restore cannot interleave with this one
+        locked = Surface.all_objects.select_for_update().get(pk=self.pk)
+        self.deleted_at = locked.deleted_at
+        self.deleted_by = locked.deleted_by
+        if self.deleted_at is None:
+            raise RestoreError(f"Digital surface twin {self.id} is not deleted.")
+        deleted_at = self.deleted_at
+        Topography.all_objects.filter(surface=self, deleted_at=deleted_at).update(
+            deleted_at=None, deleted_by=None
+        )
+        _restore_results(
+            WorkflowResult.objects.filter(
+                Q(subject_surface=self)
+                | Q(surfaces=self)
+                | Q(subject_topography__surface=self)
+            ),
+            deleted_at,
+        )
+        self.deleted_at = None
+        self.deleted_by = None
+        self.save(update_fields=["deleted_at", "deleted_by"])
+        # The search document includes the measurements, which were hidden.
+        # Built from the row as locked, not from this instance, whose name or
+        # description may predate an edit.
+        locked.update_search_vector()
 
     def build_search_document(self):
         """Assemble the plain-text document used for full-text search.
@@ -1517,15 +1611,110 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             if not run_task(self) and self.task_state == TaskStateModel.STARTED:
                 run_task(self, force=True)
 
+    def _lock_with_dataset(self, *also):
+        """Lock the dataset this measurement belongs to as the row has it, and
+        the datasets `also`, in order of id, then this measurement's row, in
+        the surrounding transaction. Datasets are locked before measurements
+        everywhere (`Surface.lazy_delete`, `restore`), so that these locks
+        cannot deadlock. Should the measurement move before its row is locked,
+        the locks are taken again for its new dataset.
+
+        Returns the dataset as locked, or None if the measurement is gone.
+        """
+        rows = Topography.all_objects.filter(pk=self.pk)
+        while True:
+            surface_id = rows.values_list("surface_id", flat=True).first()
+            if surface_id is None:
+                return None
+            ids = {surface_id, *(pk for pk in also if pk is not None)}
+            surfaces = {
+                surface.pk: surface
+                for surface in Surface.all_objects.select_for_update()
+                .filter(pk__in=ids)
+                .order_by("pk")
+            }
+            locked_id = (
+                rows.select_for_update().values_list("surface_id", flat=True).first()
+            )
+            if locked_id is None:
+                return None
+            if locked_id == surface_id:
+                return surfaces[surface_id]
+
+    @transaction.atomic
     def lazy_delete(self, deleted_by=None):
         """Mark this measurement for deletion.
 
         `deleted_by` is the user performing the deletion. Pass None for system
         operations.
+
+        Deleting a measurement that is already deleted keeps the original time
+        of deletion and user, which `restore` uses to find what was deleted
+        with it. The dataset row is locked first, then this one, in the order
+        `restore` and `Surface.lazy_delete` take them, so that concurrent
+        deletions and restores take effect one after the other.
         """
+        # The dataset the measurement is in now, which may differ from the one
+        # cached on this instance
+        surface = self._lock_with_dataset()
+        locked = Topography.all_objects.only("deleted_at", "deleted_by").get(
+            pk=self.pk
+        )
+        self.surface = surface
+        if locked.deleted_at is not None:
+            self.deleted_at = locked.deleted_at
+            self.deleted_by = locked.deleted_by
+            return
         self.deleted_at = timezone.now()
         self.deleted_by = deleted_by
         self.save(update_fields=["deleted_at", "deleted_by"])
+        measurements_changed.send(sender=Topography, surface=surface)
+        # From the dataset as locked, not the one cached on this instance
+        surface.update_search_vector()
+
+    @property
+    def permanently_deleted_at(self):
+        """When this measurement is removed for good, or None if it is not
+        deleted."""
+        return permanent_deletion_time(self.deleted_at)
+
+    @transaction.atomic
+    def restore(self):
+        """Undo `lazy_delete`: restore this measurement and the workflow results
+        deleted with it.
+
+        Raises `RestoreError` if the measurement is not deleted, or if its
+        dataset is: the measurement is then restored with the dataset.
+        """
+        from ..analysis.models import WorkflowResult
+
+        # Lock the dataset the measurement is in now first: `Surface.lazy_delete`
+        # holds the same lock, so the dataset cannot be deleted between the
+        # check below and the restore. Then reread this measurement's state
+        # under its lock.
+        surface = self._lock_with_dataset()
+        locked = Topography.all_objects.only("deleted_at", "deleted_by").get(
+            pk=self.pk
+        )
+        self.surface = surface
+        self.deleted_at = locked.deleted_at
+        self.deleted_by = locked.deleted_by
+        if self.deleted_at is None:
+            raise RestoreError(f"Measurement {self.id} is not deleted.")
+        if surface.deleted_at is not None:
+            raise RestoreError(
+                f"Measurement {self.id} belongs to digital surface twin "
+                f"{surface.id}, which is deleted. Restore the digital surface "
+                "twin instead."
+            )
+        _restore_results(
+            WorkflowResult.objects.filter(subject_topography=self), self.deleted_at
+        )
+        self.deleted_at = None
+        self.deleted_by = None
+        self.save(update_fields=["deleted_at", "deleted_by"])
+        measurements_changed.send(sender=Topography, surface=surface)
+        surface.update_search_vector()
 
     def save_datafile(self, fobj):
         self.datafile = Manifest.objects.create(

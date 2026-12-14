@@ -7,7 +7,7 @@ from django.utils import timezone
 
 from ..authorization import get_permission_model
 from ..files.models import ManifestSet
-from ..manager.models import Topography, post_refresh_cache
+from ..manager.models import Topography, measurements_changed, post_refresh_cache
 from .models import WorkflowResult
 from .zip_model import ResultZipContainer
 
@@ -147,3 +147,16 @@ def pre_delete_topography(sender, instance, **kwargs):
     _log.debug(f"Measurement {instance} was deleted: Deleting all affected analyses...")
     pks = _related_analysis_pks(instance)
     WorkflowResult.objects.filter(pk__in=pks).delete()
+
+
+@receiver(measurements_changed, sender=Topography)
+def outdate_surface_analyses(sender, surface, **kwargs):
+    """A measurement of `surface` was soft-deleted or restored: the dataset's
+    analyses (averages over its measurements) are out of date. Marked rather
+    than deleted, as for a data change, so that a restore can be undone by
+    deleting again without losing named results."""
+    pks = _surface_scoped_analysis_pks(surface)
+    if pks:
+        WorkflowResult.objects.filter(pk__in=pks).update(
+            deprecation_time=timezone.now()
+        )
