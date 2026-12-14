@@ -253,3 +253,41 @@ def test_filter_and_order_analyses_drops_surface_analysis_for_single_topography(
     # With only one topography the surface-level (averaged) analysis is dropped.
     assert ta in ordered
     assert sa not in ordered
+
+
+@pytest.mark.django_db
+def test_filter_and_order_analyses_follows_measurement_order(test_workflow):
+    import topobank.testing.workflows  # noqa: F401
+
+    from topobank.testing.factories import (
+        SurfaceAnalysisFactory,
+        SurfaceFactory,
+        Topography2DFactory,
+    )
+
+    user = UserFactory()
+    surface = SurfaceFactory(created_by=user)
+    topos = [Topography2DFactory(surface=surface) for _ in range(3)]
+    analyses = {
+        t.pk: TopographyAnalysisFactory(
+            subject_topography=t, workflow_name=test_workflow.name, result=None
+        )
+        for t in topos
+    }
+    sa = SurfaceAnalysisFactory(
+        subject_surface=surface, workflow_name=test_workflow.name, result=None
+    )
+
+    # Uploaded as 0, 1, 2; the user wants 2, 0, 1
+    surface.set_measurement_order([topos[2], topos[0], topos[1]])
+    for a in analyses.values():
+        a.subject_topography.refresh_from_db()
+
+    ordered = filter_and_order_analyses([*analyses.values(), sa])
+
+    assert ordered == [
+        sa,
+        analyses[topos[2].pk],
+        analyses[topos[0].pk],
+        analyses[topos[1].pk],
+    ]

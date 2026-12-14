@@ -30,7 +30,7 @@ from django.core.files import File
 from django.core.files.storage import default_storage
 from django.core.validators import MinValueValidator
 from django.db import models, transaction
-from django.db.models import F, Q, Value
+from django.db.models import Case, F, Q, Value, When
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from SurfaceTopography.Container.SurfaceContainer import SurfaceContainer
@@ -755,6 +755,51 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
     def num_topographies(self):
         return self.topography_set.count()
 
+    def next_measurement_position(self):
+        """The position of a measurement appended to this dataset."""
+        last = Topography.all_objects.filter(surface=self).aggregate(
+            last=models.Max("position")
+        )["last"]
+        return 0 if last is None else last + 1
+
+    def set_measurement_order(self, measurements):
+        """Store the order of the measurements of this dataset.
+
+        The order decides how the measurements are listed, exported and plotted.
+        Callers are responsible for checking that the user may edit the
+        dataset.
+
+        Parameters
+        ----------
+        measurements : list of Topography or int
+            Every measurement of this dataset that is not deleted (instances
+            or ids), each exactly once, in the new order.
+
+        Raises
+        ------
+        ValueError
+            If `measurements` are not exactly the measurements of this dataset.
+        """
+        ids = [getattr(m, "pk", m) for m in measurements]
+        with transaction.atomic():
+            # Reorders of the same dataset happen one after the other
+            Surface.all_objects.select_for_update().filter(pk=self.pk).first()
+            current = Topography.objects.filter(surface=self).values_list(
+                "pk", flat=True
+            )
+            if sorted(ids) != sorted(current):
+                raise ValueError(
+                    "The new order must list every measurement of the dataset "
+                    "exactly once."
+                )
+            if ids:
+                Topography.objects.filter(pk__in=ids).update(
+                    position=Case(
+                        *[When(pk=pk, then=Value(i)) for i, pk in enumerate(ids)],
+                        output_field=models.PositiveIntegerField(),
+                    )
+                )
+
     def save(self, *args, **kwargs):
         created = self.pk is None
         if created:
@@ -1037,7 +1082,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     ]
 
     class Meta(TaskStateModel.Meta):
-        ordering = ["measurement_date", "pk"]
+        # The measurements of a dataset in the order its users gave them
+        # (`position`), which is how they are listed, exported and plotted
+        ordering = ["surface_id", "position", "pk"]
         unique_together = (("surface", "name"),)
         verbose_name = "measurement"
         verbose_name_plural = "measurements"
@@ -1045,6 +1092,10 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             # Index on surface foreign key for JOIN optimization
             # Used in: surface.topography_set.all() and filtering by surface__deleted_at
             models.Index(fields=['surface'], name='topography_surface_idx'),
+            # Listing the measurements of a dataset in their order
+            models.Index(
+                fields=['surface', 'position'], name='topography_position_idx'
+            ),
             # Composite index for filtering and ordering
             # Used in: list queries with deleted_at filter
             models.Index(fields=['deleted_at', 'name'], name='topography_list_idx'),
@@ -1078,6 +1129,12 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         on_delete=models.CASCADE, null=True
     )
     surface = models.ForeignKey(Surface, on_delete=models.CASCADE)
+    #
+    # Position of this measurement in its dataset, which users can change
+    # (`Surface.set_measurement_order`). A new measurement goes to the end.
+    # Ties (e.g. of concurrent uploads) are broken by the primary key.
+    #
+    position = models.PositiveIntegerField(editable=False)
 
     #
     # Descriptive fields
@@ -1331,12 +1388,13 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     # before a dispatch or a refresh cannot write a stale claim or a reference
     # to a deleted file back over them. So are `data_changed` and
     # `data_version`, which `save` writes only to set and increment them, and
-    # `derived_version`, which only processing writes. The other cache columns are not
+    # `derived_version`, which only processing writes, and `position`, which
+    # only `Surface.set_measurement_order` changes. The other cache columns are not
     # protected: a stale full save may still revert what a refresh computed.
     _OWNED_ELSEWHERE = (
         _TASK_FIELDS
         | frozenset(_DERIVED_FIELDS)
-        | {"data_changed", "data_version", "derived_version"}
+        | {"data_changed", "data_version", "derived_version", "position"}
     )
 
     # The columns `_attach_derived` sets: the derived-file references, and the
@@ -1401,6 +1459,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 and field.attname not in deferred
             ]
         if created:
+            if self.position is None:
+                # A new measurement goes to the end of its dataset
+                self.position = self.surface.next_measurement_position()
             if self.permissions is None:
                 _log.debug(
                     f"NEW TOPOGRAPHY: Attaching topography to surface permissions {self}."

@@ -28,14 +28,18 @@ def filter_and_order_analyses(analyses):
 
     #
     # Order analyses by surface
-    # such that for each surface the analyses are ordered by subject id
+    # such that for each surface the analyses follow the order of the
+    # measurements in the dataset (`Topography.position`)
     #
     analysis_groups = (
         OrderedDict()
     )  # always the same order of surfaces for same list of subjects
     for topography_analysis in sorted(
         [a for a in analyses if a.subject_topography_id is not None],
-        key=lambda a: a.subject_topography_id,
+        key=lambda a: (
+            a.subject_topography.position,
+            a.subject_topography_id,
+        ),
     ):
         surface = topography_analysis.subject_topography.surface
         if surface not in analysis_groups:
