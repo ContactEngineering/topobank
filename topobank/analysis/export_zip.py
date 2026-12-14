@@ -14,6 +14,7 @@ import logging
 import os.path
 import shutil
 import zipfile
+from collections.abc import Mapping
 
 from django.utils.text import slugify
 
@@ -174,15 +175,69 @@ def _is_excluded(filename: str) -> bool:
     return any(part in EXCLUDED_DIRECTORIES for part in filename.split("/")[:-1])
 
 
+def _is_safe_archive_name(name) -> bool:
+    """Whether `name` is a relative path that stays in the result's directory."""
+    if not isinstance(name, str) or not name or "\\" in name:
+        return False
+    parts = name.split("/")
+    return not name.startswith("/") and all(
+        part not in ("", ".", "..") for part in parts
+    )
+
+
+def _validated_layout(layout, filenames) -> dict:
+    """`layout` as `_download_layout` returns it: entries for `filenames` only,
+    each `(archive filename, content)`. Raises `ValueError` where the layout
+    does not keep to `WorkflowImplementation.download_layout`."""
+    if layout is None:
+        return {}
+    if not isinstance(layout, Mapping):
+        raise ValueError(f"The layout is a {type(layout).__name__}, not a mapping.")
+    stored = set(filenames)
+    validated = {}
+    for filename, entry in layout.items():
+        if filename not in stored:
+            # Not a file of this archive: nothing to lay out
+            continue
+        if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+            raise ValueError(
+                f"The layout of '{filename}' is not an (archive filename, "
+                "content) pair."
+            )
+        name, content = entry
+        if not _is_safe_archive_name(name):
+            raise ValueError(
+                f"The archive filename {name!r} of '{filename}' is not a "
+                "relative path within the result's directory."
+            )
+        if content is not None and not isinstance(content, (bytes, bytearray)):
+            raise ValueError(
+                f"The content of '{filename}' is a {type(content).__name__}, "
+                "not bytes or None."
+            )
+        validated[filename] = (name, content)
+    # No two files under one name, where one would hide the other
+    names = [validated.get(filename, (filename,))[0] for filename in filenames]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise ValueError(
+            f"The layout puts several files under {', '.join(duplicates)}."
+        )
+    return validated
+
+
 def _download_layout(result, filenames) -> dict:
     """The workflow's layout of the files of `result` in the archive (see
-    `WorkflowImplementation.download_layout`). A workflow whose layout fails
-    has its files bundled as stored rather than failing the archive."""
+    `WorkflowImplementation.download_layout`), validated. A workflow whose
+    layout fails, or does not keep to that contract, has its files bundled as
+    stored rather than failing the archive."""
     implementation = result.implementation
     if implementation is None:
         return {}
     try:
-        return implementation.download_layout(result, filenames) or {}
+        return _validated_layout(
+            implementation.download_layout(result, filenames), filenames
+        )
     except Exception:
         _log.warning(
             "Cannot lay out the files of workflow result %s for download; "

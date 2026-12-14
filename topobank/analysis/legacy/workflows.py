@@ -348,7 +348,10 @@ class WorkflowImplementation:
             Maps a stored filename to `(archive filename, content)`: `content`
             is None to copy the stored file, or bytes to write instead of it.
             Files not in the mapping are copied under their stored names. The
-            default changes nothing.
+            default changes nothing. Archive filenames are relative paths
+            within the result's directory (no ``..``, no leading ``/``), and
+            no two files may share one; a layout that does not keep to this,
+            or raises, is ignored and the files are bundled as stored.
         """
         return {}
 
