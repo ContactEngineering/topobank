@@ -107,12 +107,22 @@ def pre_delete_surface(sender, instance, **kwargs):
 def pre_delete_topography(sender, instance, **kwargs):
     """A measurement deleted from a dataset outdates the dataset's analyses (see
     `Surface.bump_data_version`), in the transaction that deletes it. Its own
-    analyses are deleted with it (`WorkflowResult.subject_topography`)."""
+    analyses are deleted with it (`WorkflowResult.subject_topography`).
+
+    The dataset is the one the row is in, which may differ from the one cached
+    on a stale `instance`."""
     _log.debug(
         f"Measurement {instance} was deleted: Incrementing the data version of its "
         "dataset..."
     )
-    Surface.bump_data_version(instance.surface_id)
+    surface_id = (
+        Topography.all_objects.filter(pk=instance.pk)
+        .values_list("surface_id", flat=True)
+        .first()
+    )
+    Surface.bump_data_version(
+        instance.surface_id if surface_id is None else surface_id
+    )
 
 
 @receiver(measurements_changed, sender=Topography)

@@ -45,14 +45,24 @@ def periodic_cleanup():
     linked_to_surface = Exists(
         WorkflowResult.surfaces.through.objects.filter(workflowresult=OuterRef("pk"))
     )
-    deprecated = WorkflowResult.objects.filter(
+    has_subject = (
         Q(subject_topography__isnull=False)
         | Q(subject_surface__isnull=False)
         | Q(subject_tag__isnull=False)
-        | linked_to_surface,
+        | linked_to_surface
+    )
+    deprecated = WorkflowResult.objects.filter(
         # Out of date (see `WorkflowResult.outdated_q`) since the delay; or
-        # marked deprecated before the data versions were recorded
-        WorkflowResult.outdated_q(changed_before=timezone.now() - analysis_delay)
+        # marked deprecated (before the data versions were recorded, or when
+        # a dataset of its set was deleted for good). A marked result needs no
+        # surviving subject: deleting the last dataset of a set removes its
+        # last link.
+        (
+            has_subject
+            & WorkflowResult.outdated_q(
+                changed_before=timezone.now() - analysis_delay
+            )
+        )
         | Q(deprecation_time__lt=timezone.now() - analysis_delay),
         name__isnull=True,
         # Soft-deleted rows belong to the retention clause below; they stay
