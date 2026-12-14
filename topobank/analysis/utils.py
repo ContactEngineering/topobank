@@ -29,14 +29,24 @@ def filter_and_order_analyses(analyses):
     #
     # Order analyses by surface
     # such that for each surface the analyses follow the order of the
-    # measurements in the dataset (`Topography.position`)
+    # measurements in the dataset (`Topography.position`). The surfaces are
+    # ordered by the smallest id of their measurements, as before there was
+    # an order: always the same order of surfaces for the same subjects,
+    # which reordering the measurements of one does not change
     #
-    analysis_groups = (
-        OrderedDict()
-    )  # always the same order of surfaces for same list of subjects
+    topography_analyses = [a for a in analyses if a.subject_topography_id is not None]
+    first_measurement = {}
+    for a in topography_analyses:
+        surface_id = a.subject_topography.surface_id
+        first_measurement[surface_id] = min(
+            first_measurement.get(surface_id, a.subject_topography_id),
+            a.subject_topography_id,
+        )
+    analysis_groups = OrderedDict()
     for topography_analysis in sorted(
-        [a for a in analyses if a.subject_topography_id is not None],
+        topography_analyses,
         key=lambda a: (
+            first_measurement[a.subject_topography.surface_id],
             a.subject_topography.position,
             a.subject_topography_id,
         ),

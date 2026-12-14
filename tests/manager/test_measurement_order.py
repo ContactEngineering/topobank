@@ -59,6 +59,73 @@ def test_set_measurement_order():
 
 
 @pytest.mark.django_db
+def test_reordering_keeps_the_places_of_deleted_measurements():
+    surface = SurfaceFactory()
+    a, b, c, d = [Topography1DFactory(surface=surface, name=n) for n in "abcd"]
+    b.lazy_delete()
+    c.lazy_delete()
+
+    # The order as it is: restored measurements return to where they were
+    surface.set_measurement_order([a, d])
+    b.restore()
+    c.restore()
+    assert _names(surface) == ["a", "b", "c", "d"]
+
+
+@pytest.mark.django_db
+def test_reordered_measurements_fill_the_places_of_those_not_deleted():
+    surface = SurfaceFactory()
+    a, b, c, d = [Topography1DFactory(surface=surface, name=n) for n in "abcd"]
+    b.lazy_delete()
+
+    surface.set_measurement_order([d, c, a])
+    assert _names(surface) == ["d", "c", "a"]
+    b.restore()
+    assert _names(surface) == ["d", "b", "c", "a"]
+
+
+@pytest.mark.django_db
+def test_reordering_separates_ties():
+    surface = SurfaceFactory()
+    a, b, c = [Topography1DFactory(surface=surface, name=n) for n in "abc"]
+    # As concurrent uploads may leave them
+    Topography.objects.filter(pk__in=[a.pk, b.pk]).update(position=0)
+
+    surface.set_measurement_order([b, a, c])
+
+    assert sorted(
+        Topography.objects.filter(surface=surface).values_list("position", flat=True)
+    ) == [0, 1, 2]
+    assert _names(surface) == ["b", "a", "c"]
+
+
+@pytest.mark.django_db
+def test_a_copied_measurement_is_appended():
+    source = Topography1DFactory(name="copied")
+    assert source.position == 0
+    surface = SurfaceFactory(created_by=source.created_by)
+    for n in "abc":
+        Topography1DFactory(surface=surface, name=n)
+
+    copy = source.deepcopy(surface)
+
+    assert copy.position == 3
+    assert _names(surface) == ["a", "b", "c", "copied"]
+
+
+@pytest.mark.django_db
+def test_a_copied_dataset_keeps_the_order():
+    surface = SurfaceFactory()
+    a, b, c = [Topography1DFactory(surface=surface, name=n) for n in "abc"]
+    surface.set_measurement_order([c, a, b])
+
+    copy = surface.deepcopy()
+
+    assert _names(copy) == ["c", "a", "b"]
+    assert list(copy.topography_set.values_list("position", flat=True)) == [0, 1, 2]
+
+
+@pytest.mark.django_db
 def test_a_stale_save_keeps_the_order():
     surface = SurfaceFactory()
     topo1 = Topography1DFactory(surface=surface, name="a")

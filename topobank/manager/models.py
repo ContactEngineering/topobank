@@ -840,18 +840,33 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
         with transaction.atomic():
             # Reorders of the same dataset happen one after the other
             Surface.all_objects.select_for_update().filter(pk=self.pk).first()
-            current = Topography.objects.filter(surface=self).values_list(
-                "pk", flat=True
+            # Every measurement of the dataset in its current order, those
+            # marked for deletion included
+            places = list(
+                Topography.all_objects.filter(surface=self)
+                .order_by("position", "pk")
+                .values_list("pk", "deleted_at")
             )
+            current = [pk for pk, deleted_at in places if deleted_at is None]
             if sorted(ids) != sorted(current):
                 raise ValueError(
                     "The new order must list every measurement of the dataset "
                     "exactly once."
                 )
             if ids:
-                Topography.objects.filter(pk__in=ids).update(
+                # The measurements marked for deletion keep their places among
+                # the others, so that a restored one returns to where it was:
+                # the new order fills the places of those not deleted, and
+                # every measurement is numbered anew in that sequence (which
+                # also separates ties)
+                reordered = iter(ids)
+                sequence = [
+                    pk if deleted_at is not None else next(reordered)
+                    for pk, deleted_at in places
+                ]
+                Topography.all_objects.filter(pk__in=sequence).update(
                     position=Case(
-                        *[When(pk=pk, then=Value(i)) for i, pk in enumerate(ids)],
+                        *[When(pk=pk, then=Value(i)) for i, pk in enumerate(sequence)],
                         output_field=models.PositiveIntegerField(),
                     )
                 )
@@ -2199,6 +2214,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         # ...and must not inherit an in-flight state, which would block the claim
         copy.task_state = Topography.NOTRUN
         copy.surface = to_surface
+        # Appended to the dataset it is copied to (see `save`); copying a whole
+        # dataset copies its measurements in order, which keeps their order
+        copy.position = None
 
         # Set permissions
         copy.permissions = to_surface.permissions
