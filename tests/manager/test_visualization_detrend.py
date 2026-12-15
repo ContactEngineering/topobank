@@ -94,3 +94,42 @@ def test_refresh_cache_renders_images_but_not_data_detrended(settings, mocker):
     assert render_deepzoom.call_args.args[0].detrend_mode == "height"
     # Analyses read the measurement with its own detrending
     assert topo.read(allow_squeezed=False).detrend_mode == "center"
+
+
+@pytest.mark.parametrize("mode", ["scan-line-x", "scan-line-y"])
+def test_scan_line_modes_are_no_visualization(settings, mode):
+    settings.TOPOBANK_VISUALIZATION_DETREND_MODE = mode
+    with pytest.raises(ValueError, match="TOPOBANK_VISUALIZATION_DETREND_MODE"):
+        Topography(detrend_mode="center")._visualization_topography(
+            _tilted_topography()
+        )
+
+
+@pytest.mark.parametrize("visualization_mode", ["height", "curvature"])
+def test_a_measurement_with_aligned_scan_lines_is_shown_as_is(
+    settings, visualization_mode
+):
+    settings.TOPOBANK_VISUALIZATION_DETREND_MODE = visualization_mode
+    st_topo = _tilted_topography().scan_line_align("x").detrend("center")
+    topo = Topography(detrend_mode="scan-line-x")
+    assert topo._visualization_topography(st_topo) is st_topo
+
+
+@pytest.mark.parametrize("mode", ["scan-line-x", "scan-line-y"])
+@pytest.mark.parametrize(
+    "visualization_mode,changes", [("height", False), ("curvature", True)]
+)
+def test_a_line_scan_with_a_scan_line_mode_is_shown_like_one_set_to_height(
+    settings, mode, visualization_mode, changes
+):
+    # A line scan is read with its tilt removed instead of aligned: the images
+    # treat it as set to "height", so curvature is still removed for them
+    settings.TOPOBANK_VISUALIZATION_DETREND_MODE = visualization_mode
+    x = np.arange(64) * SIZE_X / 64
+    st_topo = UniformLineScan(x**2, physical_sizes=SIZE_X, unit="µm").detrend(
+        "height"
+    )
+    visualized = Topography(detrend_mode=mode)._visualization_topography(st_topo)
+    expected = Topography(detrend_mode="height")._visualization_topography(st_topo)
+    assert (visualized is st_topo) is not changes
+    np.testing.assert_allclose(visualized.heights(), expected.heights())
