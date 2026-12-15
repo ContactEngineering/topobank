@@ -13,12 +13,14 @@ from unittest import mock
 
 import pytest
 from django.core.management import call_command
+from django.db import connection, transaction
 from django.db.models import F
 from django.utils import timezone
 from topobank_file_processing.steps import SqueezedStep
 
 from topobank.analysis.models import WorkflowResult
 from topobank.manager.models import Surface, Topography
+from topobank.taskapp.models import TaskStateModel
 from topobank.testing.factories import (
     SurfaceFactory,
     Topography1DFactory,
@@ -428,6 +430,81 @@ def test_deleting_a_stale_instance_changes_the_current_dataset():
 
 
 @pytest.mark.django_db
+def test_deleting_a_stale_instance_for_good_changes_the_current_dataset():
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    old_surface_id = topo.surface_id
+    stale = _fresh(topo)
+    stale.surface  # cached
+    new_surface = _moved(topo)
+    old_version = _surface_version(old_surface_id)
+    new_version = _surface_version(new_surface.pk)
+
+    stale.delete()
+
+    assert _surface_version(old_surface_id) == old_version
+    assert _surface_version(new_surface.pk) == new_version + 1
+
+
+@pytest.mark.django_db
+def test_locking_a_measurement_that_moves_meanwhile_locks_its_new_dataset():
+    # `_lock_with_dataset` reads the dataset, locks it, then the measurement;
+    # a move in between is retried (in a savepoint that releases the first
+    # attempt's locks) and the new dataset is locked and returned
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    new_surface = SurfaceFactory(created_by=topo.created_by)
+    reads = []
+
+    def move_after_first_read(execute, sql, params, many, context):
+        result = execute(sql, params, many, context)
+        if (
+            not reads
+            and sql.startswith('SELECT "manager_topography"."surface_id"')
+            and "FOR UPDATE" not in sql
+        ):
+            reads.append(sql)
+            # On the database connection, past this wrapper, in the same
+            # transaction but outside the savepoint of the locking attempt
+            context["connection"].connection.cursor().execute(
+                'UPDATE "manager_topography" SET "surface_id" = %s WHERE "id" = %s',
+                [new_surface.pk, topo.pk],
+            )
+        return result
+
+    with transaction.atomic(), connection.execute_wrapper(move_after_first_read):
+        locked = _fresh(topo)._lock_with_dataset()
+
+    assert reads
+    assert locked.pk == new_surface.pk
+
+
+@pytest.mark.django_db
+def test_the_task_machinery_locks_the_dataset_before_the_measurement():
+    # Recording a run's result locks the measurement through `_lock_row`,
+    # and then may increment its dataset's version or save it, which locks
+    # the dataset: the dataset is locked first, as everywhere else
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    order = []
+    lock_with_dataset = Topography._lock_with_dataset
+
+    def record(self, *also):
+        order.append("dataset")
+        return lock_with_dataset(self, *also)
+
+    lock_row = TaskStateModel._lock_row
+
+    def record_row(self, *fields):
+        order.append("measurement")
+        return lock_row(self, *fields)
+
+    with transaction.atomic(), mock.patch.object(
+        Topography, "_lock_with_dataset", record
+    ), mock.patch.object(TaskStateModel, "_lock_row", record_row):
+        assert _fresh(topo)._lock_row("surface_id")["surface_id"] == topo.surface_id
+
+    assert order == ["dataset", "measurement"]
+
+
+@pytest.mark.django_db
 def test_restoring_a_stale_instance_changes_the_current_dataset():
     topo = Topography2DFactory(size_x=1, size_y=1)
     old_surface_id = topo.surface_id
@@ -445,3 +522,35 @@ def test_restoring_a_stale_instance_changes_the_current_dataset():
     assert Topography.objects.filter(pk=topo.pk, surface=new_surface).exists()
     assert _surface_version(old_surface_id) == old_version
     assert _surface_version(new_surface.pk) == new_version + 1
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("via_queryset", [False, True])
+def test_deleting_for_good_locks_the_dataset_before_touching_the_measurement(
+    via_queryset,
+):
+    # Removing the files sets the measurement's file references to NULL,
+    # which locks its row: the dataset must be locked before that
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    order = []
+    lock_with_dataset = Topography._lock_with_dataset
+    remove_files = Topography.remove_files
+
+    def record_lock(self, *also):
+        order.append("dataset")
+        return lock_with_dataset(self, *also)
+
+    def record_remove(self):
+        order.append("files")
+        return remove_files(self)
+
+    with mock.patch.object(
+        Topography, "_lock_with_dataset", record_lock
+    ), mock.patch.object(Topography, "remove_files", record_remove):
+        if via_queryset:
+            Topography.all_objects.filter(pk=topo.pk).delete()
+        else:
+            _fresh(topo).delete()
+
+    assert order[:2] == ["dataset", "files"]
+    assert not Topography.all_objects.filter(pk=topo.pk).exists()

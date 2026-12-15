@@ -1160,6 +1160,11 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
         return TopobankLazySurfaceContainer(self, **kwargs)
 
 
+class _MovedWhileLocking(Exception):
+    """The measurement moved to another dataset while `_lock_with_dataset`
+    was locking it."""
+
+
 class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     """
     A single topography measurement of a surface of a specimen.
@@ -1676,11 +1681,18 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
 
             # Strategies to detect changes in significant fields:
             # https://stackoverflow.com/questions/1355150/when-saving-how-can-you-check-if-a-field-has-changed
+            # Django accepts the foreign key under its field or column name
+            writes_surface = update_fields is None or not {
+                "surface",
+                "surface_id",
+            }.isdisjoint(update_fields)
             if not created:
                 # The row is read under lock, with its dataset and the one it may
                 # move to locked first (see `_lock_with_dataset`): a concurrent
-                # move or edit cannot change it between this read and the save
-                self._lock_with_dataset(self.surface_id)
+                # move or edit cannot change it between this read and the save.
+                # A save that does not write the foreign key locks the row's
+                # dataset only: a stale `self.surface_id` is no dataset it changes.
+                self._lock_with_dataset(self.surface_id if writes_surface else None)
             try:
                 # Do not check for None in self.id as this breaks should we switch to UUIDs
                 old_obj = Topography.all_objects.get(pk=self.pk)
@@ -1723,11 +1735,6 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 # We need to refresh if any of the significant fields changed during this save
                 refresh_dependent_data = any(changed_fields)
 
-                # Django accepts the foreign key under its field or column name
-                writes_surface = update_fields is None or not {
-                    "surface",
-                    "surface_id",
-                }.isdisjoint(update_fields)
                 if not writes_surface:
                     # A partial save keeps the row's dataset, which may differ from
                     # a stale `self.surface_id`
@@ -1780,9 +1787,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         """Lock the dataset this measurement belongs to as the row has it, and
         the datasets `also`, in order of id, then this measurement's row, in
         the surrounding transaction. Datasets are locked before measurements
-        everywhere (`Surface.lazy_delete`, `restore`), so that these locks
-        cannot deadlock. Should the measurement move before its row is locked,
-        the locks are taken again for its new dataset.
+        everywhere (`Surface.lazy_delete`, `restore`, and the task machinery
+        through `_lock_row`), so that these locks cannot deadlock. Should the
+        measurement move before its row is locked, the attempt is rolled back
+        to a savepoint, which releases its locks, and the locks are taken again
+        for the new dataset.
 
         Returns the dataset as locked, or None if the measurement is gone.
         """
@@ -1792,19 +1801,39 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             if surface_id is None:
                 return None
             ids = {surface_id, *(pk for pk in also if pk is not None)}
-            surfaces = {
-                surface.pk: surface
-                for surface in Surface.all_objects.select_for_update()
-                .filter(pk__in=ids)
-                .order_by("pk")
-            }
-            locked_id = (
-                rows.select_for_update().values_list("surface_id", flat=True).first()
-            )
+            try:
+                with transaction.atomic():
+                    surfaces = {
+                        surface.pk: surface
+                        for surface in Surface.all_objects.select_for_update()
+                        .filter(pk__in=ids)
+                        .order_by("pk")
+                    }
+                    locked_id = (
+                        rows.select_for_update()
+                        .values_list("surface_id", flat=True)
+                        .first()
+                    )
+                    if locked_id is not None and locked_id != surface_id:
+                        # Moved meanwhile: release this attempt's locks, so
+                        # that the measurement's lock is not held while
+                        # waiting for its new dataset's
+                        raise _MovedWhileLocking
+            except _MovedWhileLocking:
+                continue
             if locked_id is None:
                 return None
-            if locked_id == surface_id:
-                return surfaces[surface_id]
+            return surfaces[surface_id]
+
+    def _lock_row(self, *fields):
+        # The dataset is locked before the measurement (see
+        # `_lock_with_dataset`), also where the task machinery locks the row:
+        # what it records may increment the dataset's version
+        # (`_record_inspection`, `_attach_written`) or save the measurement
+        # (`_save_task_result`), which locks the dataset as well
+        if self._lock_with_dataset() is None:
+            return None
+        return super()._lock_row(*fields)
 
     @transaction.atomic
     def lazy_delete(self, deleted_by=None):

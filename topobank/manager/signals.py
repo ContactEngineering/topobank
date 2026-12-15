@@ -27,6 +27,13 @@ def _remove_notifications(instance):
 
 @receiver(pre_delete, sender=Topography)
 def pre_delete_topography(sender, instance, using, **kwargs):
+    # Lock the dataset, then the measurement, before anything else touches
+    # the measurement's row: removing its files sets its file references to
+    # NULL, and the dataset's version is incremented afterwards (see
+    # `topobank.analysis.signals`). Taking the locks in the order every other
+    # writer takes them keeps a deletion from deadlocking with them. Django
+    # deletes in a transaction, also for querysets and cascades.
+    instance._lock_with_dataset()
     _remove_notifications(instance)
     instance.remove_files()
 

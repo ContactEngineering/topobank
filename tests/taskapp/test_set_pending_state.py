@@ -96,3 +96,42 @@ class TestSetPendingState:
         assert analysis.task_start_time is not None
         assert analysis.task_end_time is not None
         assert analysis.task_state == WorkflowResult.SUCCESS
+
+
+@pytest.mark.django_db
+def test_autosave_false_leaves_the_versions_of_a_surface_set_alone(test_workflow):
+    """The versions of a surface set are written by the save that persists the
+    pending state, not by `set_pending_state(autosave=False)` itself."""
+    from topobank.analysis.models import WorkflowResultSurface
+    from topobank.manager.models import Surface
+    from topobank.testing.factories import SurfaceFactory, UserFactory
+
+    user = UserFactory()
+    a = SurfaceFactory(created_by=user)
+    result = WorkflowResult.objects.create(
+        workflow_name=test_workflow.name,
+        kwargs=test_workflow.clean_kwargs(None),
+        created_by=user,
+        task_state=WorkflowResult.SUCCESS,
+    )
+    result.surfaces.set([a])
+    Surface.bump_data_version(a.pk)
+    assert WorkflowResult.objects.filter(
+        WorkflowResult.outdated_q(), pk=result.pk
+    ).exists()
+
+    def recorded():
+        return WorkflowResultSurface.objects.get(
+            workflowresult=result, surface=a
+        ).data_version
+
+    before = recorded()
+    result.set_pending_state(autosave=False)
+    # Still out of date: nothing was written
+    assert recorded() == before
+    assert WorkflowResult.objects.filter(
+        WorkflowResult.outdated_q(), pk=result.pk
+    ).exists()
+
+    result.save()
+    assert recorded() == Surface.all_objects.get(pk=a.pk).data_version
