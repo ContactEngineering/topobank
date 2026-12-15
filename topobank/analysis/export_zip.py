@@ -26,6 +26,9 @@ _log = logging.getLogger(__name__)
 #: including them would add thousands of small files per result.
 EXCLUDED_DIRECTORIES = ["dzi"]
 
+#: The description of a result the exporter writes into its directory
+INFO_FILENAME = "info.txt"
+
 README = """\
 Contents of this ZIP archive
 ============================
@@ -177,7 +180,8 @@ def _is_excluded(filename: str) -> bool:
 
 def _is_safe_archive_name(name) -> bool:
     """Whether `name` is a relative path that stays in the result's directory."""
-    if not isinstance(name, str) or not name or "\\" in name:
+    # `zipfile` cuts a name at a NUL, which would let it collide unseen
+    if not isinstance(name, str) or not name or "\\" in name or "\x00" in name:
         return False
     parts = name.split("/")
     return not name.startswith("/") and all(
@@ -216,8 +220,12 @@ def _validated_layout(layout, filenames) -> dict:
                 "not bytes or None."
             )
         validated[filename] = (name, content)
-    # No two files under one name, where one would hide the other
+    if not validated:
+        return validated
+    # No two files under one name, where one would hide the other, and none
+    # under the name of the description the exporter writes itself
     names = [validated.get(filename, (filename,))[0] for filename in filenames]
+    names.append(INFO_FILENAME)
     duplicates = sorted({name for name in names if names.count(name) > 1})
     if duplicates:
         raise ValueError(
@@ -297,7 +305,7 @@ def export_results_zip(fobj, results, progress_recorder=None):
     with zipfile.ZipFile(fobj, mode="w", compression=zipfile.ZIP_DEFLATED) as zip_file:
         for directory_name, result, manifests in bundles:
             zip_file.writestr(
-                os.path.join(directory_name, "info.txt"), result_info_text(result)
+                os.path.join(directory_name, INFO_FILENAME), result_info_text(result)
             )
             layout = _download_layout(
                 result, [manifest.filename for manifest in manifests]

@@ -204,6 +204,9 @@ def test_failing_layout_bundles_files_as_stored(mocker):
         {"test.txt": ("a\\test.txt", None)},
         {"test.txt": ("test.txt", "not bytes")},  # content of another type
         {"test.txt": ("result.json", None)},  # two files under one name
+        # zipfile cuts the name at the NUL, so it would be a second result.json
+        {"test.txt": ("result.json\x00suffix", None)},
+        {"test.txt": ("info.txt", None)},  # the description the exporter writes
     ],
 )
 def test_malformed_layout_bundles_files_as_stored(mocker, layout):
@@ -219,6 +222,7 @@ def test_malformed_layout_bundles_files_as_stored(mocker, layout):
         assert f"{directory}/result.json" in names
         assert all(name.startswith(f"{directory}/") for name in names if "/" in name)
         assert len(names) == len(set(names))
+        assert "Analysis:" in zip_file.read(f"{directory}/info.txt").decode()
 
 
 @pytest.mark.django_db
