@@ -665,6 +665,15 @@ def _store_protected(model, entries, ttl):
         _log.warning("Custodian: could not write the protected-row cache.", exc_info=True)
 
 
+def _lock_for_deletion(model, queryset):
+    """Take the locks a model asks for before rows of it are deleted together
+    (`lock_for_deletion`, e.g. the datasets of measurements, in a fixed
+    order), in the surrounding transaction."""
+    lock = getattr(model, "lock_for_deletion", None)
+    if lock is not None:
+        lock(queryset)
+
+
 def delete_tolerating_restrict(
     queryset, description, *, deadline=None, batch_size=CUSTODIAN_DELETE_BATCH_SIZE
 ):
@@ -716,6 +725,7 @@ def delete_tolerating_restrict(
         # that attempt, also when the caller holds a transaction.
         try:
             with transaction.atomic():
+                _lock_for_deletion(model, queryset.filter(pk__in=batch))
                 _, per_model = queryset.filter(pk__in=batch).delete()
             outcome.deleted += per_model.get(model._meta.label, 0)
             continue

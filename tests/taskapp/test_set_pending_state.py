@@ -135,3 +135,44 @@ def test_autosave_false_leaves_the_versions_of_a_surface_set_alone(test_workflow
 
     result.save()
     assert recorded() == Surface.all_objects.get(pk=a.pk).data_version
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("update_fields", [[], ["kwargs"]])
+def test_a_save_that_leaves_the_pending_state_unsaved_leaves_the_versions(
+    test_workflow, update_fields
+):
+    """Only the save that persists the pending state writes the versions of a
+    surface set: another partial save keeps the stored result as it was."""
+    from topobank.analysis.models import WorkflowResultSurface
+    from topobank.manager.models import Surface
+    from topobank.testing.factories import SurfaceFactory, UserFactory
+
+    user = UserFactory()
+    a = SurfaceFactory(created_by=user)
+    result = WorkflowResult.objects.create(
+        workflow_name=test_workflow.name,
+        kwargs=test_workflow.clean_kwargs(None),
+        created_by=user,
+        task_state=WorkflowResult.SUCCESS,
+    )
+    result.surfaces.set([a])
+    Surface.bump_data_version(a.pk)
+    before = WorkflowResultSurface.objects.get(workflowresult=result).data_version
+
+    result.set_pending_state(autosave=False)
+    result.save(update_fields=update_fields)
+
+    assert (
+        WorkflowResultSurface.objects.get(workflowresult=result).data_version
+        == before
+    )
+    assert WorkflowResult.objects.filter(
+        WorkflowResult.outdated_q(), pk=result.pk
+    ).exists()
+    # The save that persists the pending state still writes them
+    result.save(update_fields=["task_state"])
+    assert (
+        WorkflowResultSurface.objects.get(workflowresult=result).data_version
+        == Surface.all_objects.get(pk=a.pk).data_version
+    )
