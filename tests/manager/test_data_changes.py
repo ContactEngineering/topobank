@@ -619,6 +619,32 @@ def test_bulk_deletion_locks_the_datasets_in_order_of_id():
         )
 
     assert calls[0] == sorted(t.pk for t in topos)
-    (sql,) = calls[1]
-    assert "FOR UPDATE" in sql and "ORDER BY" in sql
+    (sql,) = [sql for sql in calls[1] if "FOR UPDATE" in sql]
+    assert "ORDER BY" in sql
     assert not Topography.all_objects.filter(pk__in=[t.pk for t in topos]).exists()
+
+
+@pytest.mark.django_db
+def test_bulk_deletion_locks_again_if_a_measurement_moved_meanwhile():
+    # A measurement moves to another dataset while the batch takes its locks:
+    # the locks are taken again, for the datasets the measurements are in now
+    a, b, c = (SurfaceFactory() for _ in range(3))
+    topo = Topography2DFactory(size_x=1, size_y=1, surface=a)
+    other = Topography2DFactory(size_x=1, size_y=1, surface=b)
+    queryset = Topography.all_objects.filter(pk__in=[topo.pk, other.pk])
+    locked = []
+    select_for_update = type(Surface.all_objects.all()).select_for_update
+
+    def record(self, *args, **kwargs):
+        if not locked:
+            # Moved by a concurrent request after the datasets were read
+            Topography.all_objects.filter(pk=topo.pk).update(surface=c)
+        locked.append(True)
+        return select_for_update(self, *args, **kwargs)
+
+    with transaction.atomic(), mock.patch.object(
+        type(Surface.all_objects.all()), "select_for_update", record
+    ):
+        Topography.lock_for_deletion(queryset)
+
+    assert len(locked) == 2

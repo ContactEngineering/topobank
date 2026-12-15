@@ -1725,13 +1725,29 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         id, in the surrounding transaction, before they are deleted together:
         deleting each locks its dataset first (see `_lock_with_dataset`), and
         taking them in a batch's own order could deadlock with a move holding
-        one dataset and waiting for another."""
-        list(
-            Surface.all_objects.select_for_update()
-            .filter(pk__in=queryset.values("surface_id"))
-            .order_by("pk")
-            .values_list("pk", flat=True)
-        )
+        one dataset and waiting for another.
+
+        A measurement may move while the locks are taken. Its datasets are
+        read again under the locks; should one lie outside them, the attempt
+        is rolled back to a savepoint, which releases its locks, and taken
+        again for the datasets the measurements are in now."""
+        while True:
+            ids = set(queryset.values_list("surface_id", flat=True))
+            try:
+                with transaction.atomic():
+                    list(
+                        Surface.all_objects.select_for_update()
+                        .filter(pk__in=ids)
+                        .order_by("pk")
+                        .values_list("pk", flat=True)
+                    )
+                    now = set(queryset.values_list("surface_id", flat=True))
+                    if not now <= ids:
+                        # A measurement moved to a dataset not locked here
+                        raise _MovedWhileLocking
+            except _MovedWhileLocking:
+                continue
+            return
 
     def _lock_with_dataset(self, *also):
         """Lock the dataset this measurement belongs to as the row has it, and
