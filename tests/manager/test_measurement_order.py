@@ -188,8 +188,11 @@ def test_migration_numbers_measurements_as_listed_before():
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("field", ["surface", "surface_id"])
-def test_a_moved_measurement_is_appended(field):
+@pytest.mark.parametrize(
+    "update_fields",
+    [["surface"], ["surface_id"], ("surface",), {"surface"}],
+)
+def test_a_moved_measurement_is_appended(update_fields):
     source = SurfaceFactory()
     moved = Topography1DFactory(surface=source, name="moved")
     assert moved.position == 0
@@ -199,7 +202,7 @@ def test_a_moved_measurement_is_appended(field):
 
     moved = Topography.objects.get(pk=moved.pk)
     moved.surface = target
-    moved.save(update_fields=[field])
+    moved.save(update_fields=update_fields)
 
     assert Topography.objects.get(pk=moved.pk).position == 2
     assert _names(target) == ["a", "b", "moved"]

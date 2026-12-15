@@ -1633,7 +1633,10 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         to write one on purpose, name it in `update_fields`. Deferred fields are
         not written either, as Django does not write them.
         """
-        update_fields: list = kwargs.get("update_fields", None)
+        update_fields = kwargs.get("update_fields", None)
+        if update_fields is not None:
+            # Django accepts any iterable; this method appends to a list
+            kwargs["update_fields"] = update_fields = list(update_fields)
         created = self.pk is None
         deferred = self.get_deferred_fields()
         if update_fields is None and not created and not kwargs.get("force_insert"):
