@@ -554,3 +554,71 @@ def test_deleting_for_good_locks_the_dataset_before_touching_the_measurement(
 
     assert order[:2] == ["dataset", "files"]
     assert not Topography.all_objects.filter(pk=topo.pk).exists()
+
+
+def _indexed_surfaces(order):
+    """Records the datasets whose search document is written."""
+    update = Surface.update_search_vector
+
+    def record(self):
+        order.append(self.pk)
+        return update(self)
+
+    return mock.patch.object(Surface, "update_search_vector", record)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("operation", ["delete", "describe"])
+def test_a_stale_instance_indexes_the_dataset_the_row_is_in(operation):
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    old_surface_id = topo.surface_id
+    stale = _fresh(topo)
+    stale.surface  # cached
+    new_surface = _moved(topo)
+    indexed = []
+
+    with _indexed_surfaces(indexed):
+        if operation == "delete":
+            stale.delete()
+        else:
+            stale.description = "Searchable words"
+            stale.save(update_fields=["description"])
+
+    assert indexed and set(indexed) == {new_surface.pk}
+    assert old_surface_id not in indexed
+
+
+@pytest.mark.django_db
+def test_bulk_deletion_locks_the_datasets_in_order_of_id():
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from topobank.taskapp.utils import delete_tolerating_restrict
+
+    surfaces = sorted(
+        (SurfaceFactory() for _ in range(2)), key=lambda surface: surface.pk
+    )
+    # Measurements whose ids run against the ids of their datasets
+    topos = [
+        Topography2DFactory(size_x=1, size_y=1, surface=surface)
+        for surface in reversed(surfaces)
+    ]
+    calls = []
+    lock = Topography.lock_for_deletion
+
+    def record(queryset):
+        calls.append(sorted(queryset.values_list("pk", flat=True)))
+        with CaptureQueriesContext(connection) as queries:
+            lock(queryset)
+        calls.append([q["sql"] for q in queries.captured_queries])
+
+    with mock.patch.object(Topography, "lock_for_deletion", record):
+        delete_tolerating_restrict(
+            Topography.all_objects.filter(pk__in=[t.pk for t in topos]),
+            "test",
+        )
+
+    assert calls[0] == sorted(t.pk for t in topos)
+    (sql,) = calls[1]
+    assert "FOR UPDATE" in sql and "ORDER BY" in sql
+    assert not Topography.all_objects.filter(pk__in=[t.pk for t in topos]).exists()

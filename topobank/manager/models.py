@@ -812,6 +812,18 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
         return self.topography_set.count()
 
     @staticmethod
+    def lock_for_deletion(queryset):
+        """Lock the datasets in `queryset`, in order of id, in the surrounding
+        transaction, before they are deleted together with their measurements
+        (see `Topography.lock_for_deletion`)."""
+        list(
+            Surface.all_objects.select_for_update()
+            .filter(pk__in=queryset.values("pk"))
+            .order_by("pk")
+            .values_list("pk", flat=True)
+        )
+
+    @staticmethod
     def bump_data_version(*surface_ids):
         """Increment the data version of the datasets `surface_ids` (None is
         skipped), which outdates the analyses computed for the version before.
@@ -1706,6 +1718,20 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         if refresh_dependent_data:
             if not run_task(self) and self.task_state == TaskStateModel.STARTED:
                 run_task(self, force=True)
+
+    @staticmethod
+    def lock_for_deletion(queryset):
+        """Lock the datasets of the measurements in `queryset`, in order of
+        id, in the surrounding transaction, before they are deleted together:
+        deleting each locks its dataset first (see `_lock_with_dataset`), and
+        taking them in a batch's own order could deadlock with a move holding
+        one dataset and waiting for another."""
+        list(
+            Surface.all_objects.select_for_update()
+            .filter(pk__in=queryset.values("surface_id"))
+            .order_by("pk")
+            .values_list("pk", flat=True)
+        )
 
     def _lock_with_dataset(self, *also):
         """Lock the dataset this measurement belongs to as the row has it, and

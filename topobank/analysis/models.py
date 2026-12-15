@@ -366,9 +366,14 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         # If a result dict is given on input, we store it. However, we can only do
         # this once we have an id. This happens during testing.
         # TODO: Fix testing so that we do not need this workaround.
-        if getattr(self, "_surface_versions_pending", False):
+        update_fields = kwargs.get("update_fields")
+        if getattr(self, "_surface_versions_pending", False) and (
+            update_fields is None or "task_state" in update_fields
+        ):
             # The versions of a surface set, read by `set_pending_state`, are
-            # written with the save that persists the pending state
+            # written with the save that persists the pending state, and only
+            # with that one: another partial save leaves the stored result as
+            # it was, with the versions it was computed for
             with transaction.atomic():
                 super().save(*args, **kwargs)
                 self._record_surface_data_versions()
