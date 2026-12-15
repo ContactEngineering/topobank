@@ -41,8 +41,16 @@ INDEX_VERSION = 1
 #: writes the same version, since the two halves may run in different images.
 RESULT_VERSION = 2
 
-#: Detrend modes, ordered by how much they remove (`Topography.DETREND_MODE_CHOICES`)
-DETREND_MODES = ("center", "height", "curvature")
+#: Detrend modes that fit one trend to the whole measurement, ordered by how much
+#: they remove
+GLOBAL_DETREND_MODES = ("center", "height", "curvature")
+#: Detrend modes that align the scan lines of a map, by the direction the lines
+#: run in: every line loses its offset and tilt (a straight line fitted to it),
+#: and neighbouring lines are aligned by their medians; then the mean height is
+#: subtracted (`readers.read_topography`). Maps only.
+SCAN_LINE_DETREND_MODES = ("scan-line-x", "scan-line-y")
+#: All detrend modes (`Topography.DETREND_MODE_CHOICES`, in this order)
+DETREND_MODES = GLOBAL_DETREND_MODES + SCAN_LINE_DETREND_MODES
 
 #: Instrument types (`Topography.INSTRUMENT_TYPE_*`)
 INSTRUMENT_TYPE_UNDEFINED = "undefined"
@@ -326,7 +334,8 @@ class InspectionParameters(pydantic.BaseModel):
     height_scale: Optional[float]
     is_periodic: Optional[pydantic.StrictBool]
     fill_undefined_data_mode: str
-    detrend_mode: str
+    #: One of `DETREND_MODES`
+    detrend_mode: Literal[DETREND_MODES]
     instrument_name: str
     instrument_parameters: Dict[str, Any]
     #: The kind recorded on the measurement (`topobank_file_processing.kinds`); None
