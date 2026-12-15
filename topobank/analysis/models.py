@@ -366,7 +366,15 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         # If a result dict is given on input, we store it. However, we can only do
         # this once we have an id. This happens during testing.
         # TODO: Fix testing so that we do not need this workaround.
-        super().save(*args, **kwargs)
+        if getattr(self, "_surface_versions_pending", False):
+            # The versions of a surface set, read by `set_pending_state`, are
+            # written with the save that persists the pending state
+            with transaction.atomic():
+                super().save(*args, **kwargs)
+                self._record_surface_data_versions()
+            self._surface_versions_pending = False
+        else:
+            super().save(*args, **kwargs)
 
         # We now have an id
         if self._result:
@@ -478,7 +486,8 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
     def set_pending_state(self, autosave=True):
         """Reset the task state for a new run, and drop the previous run's copy
         of the result file with it. Records the data versions the run is
-        computed for (see `record_data_versions`).
+        computed for (see `record_data_versions`); with `autosave=False` they
+        are written by the next save, like the other fields reset here.
 
         A run need not end in `save_result`, which replaces the copy: a
         dispatcher other than Celery (`TOPOBANK_WORKFLOW_DISPATCHER`) or an
@@ -489,7 +498,10 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         self.stored_result_metadata = None
         self._result_cache = None
         self._result_metadata_cache = None
-        self.record_data_versions()
+        # Like the other fields reset here, the versions are written by the
+        # save that persists the pending state (see `save`), not before
+        self.subject_data_version = self._current_subject_data_version()
+        self._surface_versions_pending = True
         # Computed anew for the data as it is now
         self.deprecation_time = None
         if autosave:
@@ -530,6 +542,11 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         Read before the run, so that data that changes while it runs leaves the
         result out of date rather than current."""
         self.subject_data_version = self._current_subject_data_version()
+        self._record_surface_data_versions()
+
+    def _record_surface_data_versions(self):
+        """Write the data versions the surfaces of the surface set have now as
+        those the result is computed for (`WorkflowResultSurface.data_version`)."""
         if self.pk is not None:
             WorkflowResultSurface.objects.filter(workflowresult_id=self.pk).update(
                 data_version=Subquery(

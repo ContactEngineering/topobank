@@ -522,3 +522,35 @@ def test_restoring_a_stale_instance_changes_the_current_dataset():
     assert Topography.objects.filter(pk=topo.pk, surface=new_surface).exists()
     assert _surface_version(old_surface_id) == old_version
     assert _surface_version(new_surface.pk) == new_version + 1
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("via_queryset", [False, True])
+def test_deleting_for_good_locks_the_dataset_before_touching_the_measurement(
+    via_queryset,
+):
+    # Removing the files sets the measurement's file references to NULL,
+    # which locks its row: the dataset must be locked before that
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    order = []
+    lock_with_dataset = Topography._lock_with_dataset
+    remove_files = Topography.remove_files
+
+    def record_lock(self, *also):
+        order.append("dataset")
+        return lock_with_dataset(self, *also)
+
+    def record_remove(self):
+        order.append("files")
+        return remove_files(self)
+
+    with mock.patch.object(
+        Topography, "_lock_with_dataset", record_lock
+    ), mock.patch.object(Topography, "remove_files", record_remove):
+        if via_queryset:
+            Topography.all_objects.filter(pk=topo.pk).delete()
+        else:
+            _fresh(topo).delete()
+
+    assert order[:2] == ["dataset", "files"]
+    assert not Topography.all_objects.filter(pk=topo.pk).exists()
