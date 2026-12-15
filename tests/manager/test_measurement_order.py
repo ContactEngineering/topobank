@@ -203,4 +203,3 @@ def test_a_moved_measurement_is_appended(field):
 
     assert Topography.objects.get(pk=moved.pk).position == 2
     assert _names(target) == ["a", "b", "moved"]
-
