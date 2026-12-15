@@ -59,7 +59,7 @@ def record_data_versions(apps, schema_editor):
 class Migration(migrations.Migration):
     dependencies = [
         ("analysis", "0071_workflowresult_data_versions"),
-        ("manager", "0096_data_versions_of_surfaces"),
+        ("manager", "0097_data_versions_of_surfaces"),
     ]
 
     operations = [

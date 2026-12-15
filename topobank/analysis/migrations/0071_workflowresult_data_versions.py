@@ -5,7 +5,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
     dependencies = [
         ("analysis", "0070_workflowresult_stored_result_metadata"),
-        ("manager", "0096_data_versions_of_surfaces"),
+        ("manager", "0097_data_versions_of_surfaces"),
     ]
 
     operations = [
