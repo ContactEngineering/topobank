@@ -68,6 +68,7 @@ from topobank_file_processing.schemas import (
     INSTRUMENT_TYPE_CONTACT_BASED,
     INSTRUMENT_TYPE_MICROSCOPE_BASED,
     INSTRUMENT_TYPE_UNDEFINED,
+    SCAN_LINE_DETREND_MODES,
     InspectionParameters,
     InspectionResult,
     MeasurementRef,
@@ -1082,6 +1083,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         ),
     ]
 
+    # Detrend modes for maps only: the scan line modes align the scan lines of
+    # a map (`topobank_file_processing.readers.read_topography`), and a line
+    # scan has a single one. A line scan read with one is detrended for tilt.
+    MAP_ONLY_DETREND_MODES = SCAN_LINE_DETREND_MODES
+
     # In the order of `DETREND_MODES`
     DETREND_MODE_CHOICES = list(
         zip(
@@ -1090,6 +1096,8 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 "No detrending, but subtract mean height",
                 "Remove tilt",
                 "Remove curvature and tilt",
+                "Align scan lines along x (remove offset and tilt of each line)",
+                "Align scan lines along y (remove offset and tilt of each line)",
             ],
             strict=True,
         )

@@ -240,3 +240,25 @@ def test_what_is_built_in_python_is_of_the_current_version():
     assert schemas.RunReport(target="t", task_id="x", measurement=1).version == (
         schemas.REPORT_VERSION
     )
+
+
+@pytest.mark.parametrize("mode", schemas.DETREND_MODES)
+def test_every_detrend_mode_is_accepted(mode):
+    assert _parameters(detrend_mode=mode).detrend_mode == mode
+
+
+def test_an_unknown_detrend_mode_is_refused():
+    with pytest.raises(ValueError):
+        _parameters(detrend_mode="scan-line-z")
+
+
+def test_the_scan_line_modes_leave_the_contract_of_other_modes_alone():
+    """Requests and digests of the measurements with a global mode are what
+    they were before (`test_the_digests_do_not_change`); only the detrend mode
+    tells a scan line one apart."""
+    data = _parameters().model_dump(mode="json")
+    aligned = _parameters(detrend_mode="scan-line-x").model_dump(mode="json")
+
+    assert set(aligned) == set(data)
+    assert {k for k in data if data[k] != aligned[k]} == {"detrend_mode"}
+    assert _parameters(detrend_mode="scan-line-x").digest() != _parameters().digest()
