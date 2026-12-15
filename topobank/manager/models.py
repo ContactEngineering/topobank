@@ -848,7 +848,9 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
                 .values_list("pk", "deleted_at")
             )
             current = [pk for pk, deleted_at in places if deleted_at is None]
-            if sorted(ids) != sorted(current):
+            # Compared as sets, so that an unsaved measurement (no id) is
+            # refused like any other wrong entry
+            if len(ids) != len(set(ids)) or set(ids) != set(current):
                 raise ValueError(
                     "The new order must list every measurement of the dataset "
                     "exactly once."
@@ -1633,9 +1635,6 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 and field.attname not in deferred
             ]
         if created:
-            if self.position is None:
-                # A new measurement goes to the end of its dataset
-                self.position = self.surface.next_measurement_position()
             if self.permissions is None:
                 _log.debug(
                     f"NEW TOPOGRAPHY: Attaching topography to surface permissions {self}."
@@ -1693,6 +1692,14 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 # A save that does not write the foreign key locks the row's
                 # dataset only: a stale `self.surface_id` is no dataset it changes.
                 self._lock_with_dataset(self.surface_id if writes_surface else None)
+            elif self.position is None:
+                # A new measurement goes to the end of its dataset: the place is
+                # taken under the dataset's lock, which reorders and other
+                # inserts hold too, and kept through the insert
+                Surface.all_objects.select_for_update().filter(
+                    pk=self.surface_id
+                ).first()
+                self.position = Surface.next_measurement_position(self.surface)
             try:
                 # Do not check for None in self.id as this breaks should we switch to UUIDs
                 old_obj = Topography.all_objects.get(pk=self.pk)
@@ -1743,6 +1750,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                     # Moved to another dataset: one has lost a measurement, the
                     # other gained one
                     changed_surfaces += [old_obj.surface_id, self.surface_id]
+                    # It goes to the end of the dataset it moves to, a place
+                    # taken under that dataset's lock (`_lock_with_dataset`)
+                    self.position = Surface.next_measurement_position(self.surface)
+                    if "position" not in update_fields:
+                        update_fields.append("position")
 
                 if refresh_dependent_data:
                     _log.debug(

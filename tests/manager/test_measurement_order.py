@@ -145,6 +145,7 @@ def test_a_stale_save_keeps_the_order():
         lambda t, other: [t[0], t[1], t[1]],  # duplicate
         lambda t, other: [t[0], t[1], other],  # from another dataset
         lambda t, other: [t[0], t[1], t[2]],  # includes a deleted one
+        lambda t, other: [t[0], t[1], Topography(name="unsaved")],  # no id
     ],
 )
 def test_set_measurement_order_rejects_other_lists(order):
@@ -184,3 +185,22 @@ def test_migration_numbers_measurements_as_listed_before():
         "no-date": 3,
         "other": 0,
     }
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("field", ["surface", "surface_id"])
+def test_a_moved_measurement_is_appended(field):
+    source = SurfaceFactory()
+    moved = Topography1DFactory(surface=source, name="moved")
+    assert moved.position == 0
+    target = SurfaceFactory(created_by=source.created_by)
+    for name in "ab":
+        Topography1DFactory(surface=target, name=name)
+
+    moved = Topography.objects.get(pk=moved.pk)
+    moved.surface = target
+    moved.save(update_fields=[field])
+
+    assert Topography.objects.get(pk=moved.pk).position == 2
+    assert _names(target) == ["a", "b", "moved"]
+
