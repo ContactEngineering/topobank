@@ -601,17 +601,21 @@ class Manifest(PermissionMixin, models.Model):
                 Manifest.objects.filter(pk=self.pk).update(cached_content=None)
             self.cached_content = None
         elif self.cached_content is not None:
-            if "b" in mode:
-                self._cached_stream = io.BytesIO(self.cached_content.encode("utf-8"))
-                return self._cached_stream
-            return io.StringIO(self.cached_content)
+            stream = io.BytesIO(self.cached_content.encode("utf-8"))
+            if "b" not in mode:
+                # Decoded as storage does it, with universal newlines
+                stream = io.TextIOWrapper(stream, encoding="utf-8")
+            # Kept, so that `read` continues on it
+            self._cached_stream = stream
+            return stream
         file = self._file_or_raise()
         with missing_file_guard(self):
             return file.open(mode)
 
     def read(self, *args, **kwargs):
-        """Read from the file, as bytes, from where the last read stopped (see
-        `open`), as `FieldFile.read` does."""
+        """Read from the file from where the last read stopped, as
+        `FieldFile.read` does: as bytes, or as text after `open` in text
+        mode."""
         if self.cached_content is not None:
             stream = getattr(self, "_cached_stream", None)
             if stream is None or stream.closed:
@@ -622,6 +626,14 @@ class Manifest(PermissionMixin, models.Model):
         file = self._file_or_raise()
         with missing_file_guard(self):
             return file.read(*args, **kwargs)
+
+    def refresh_from_db(self, *args, **kwargs):
+        # A stream on a copy that is no longer this manifest's is dropped, so
+        # that `read` does not continue on the content of a replaced file
+        previous = self.__dict__.get("cached_content")
+        super().refresh_from_db(*args, **kwargs)
+        if self.__dict__.get("cached_content") != previous:
+            self._cached_stream = None
 
     def save(self, *args, **kwargs):
         created = self.pk is not None  # True on creation of the manifest

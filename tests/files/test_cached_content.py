@@ -249,3 +249,34 @@ def test_content_for_db_reads_until_the_end(settings):
     assert content_for_db(Short(b"abc")) == "abc"
     # A file beyond the limit is still recognized as one
     assert content_for_db(Short(b"0123456789")) is None
+
+
+@pytest.mark.django_db
+def test_text_mode_reads_as_storage_does(folder):
+    content = b"a\r\nb\rc\n"
+    folder.save_file("a.txt", "der", ContentFile(content), cache_in_db=True)
+    manifest = folder.find_file("a.txt")
+    with manifest.file.open("r") as f:
+        from_storage = f.read()
+    manifest = folder.find_file("a.txt")
+    with manifest.open("r") as f:
+        assert f.read() == from_storage == "a\nb\nc\n"
+
+
+@pytest.mark.django_db
+def test_reads_continue_on_a_text_stream(folder):
+    folder.save_file("a.txt", "der", ContentFile(b"abc"), cache_in_db=True)
+    manifest = folder.find_file("a.txt")
+    f = manifest.open("r")
+    assert f.read(1) == "a"
+    assert manifest.read() == "bc"
+
+
+@pytest.mark.django_db
+def test_refreshing_drops_the_stream_on_a_replaced_copy(folder):
+    folder.save_file("a.txt", "der", ContentFile(b"abc"), cache_in_db=True)
+    manifest = folder.find_file("a.txt")
+    assert manifest.read(1) == b"a"
+    folder.save_file("a.txt", "der", ContentFile(b"xyz"), cache_in_db=True)
+    manifest.refresh_from_db()
+    assert manifest.read() == b"xyz"
