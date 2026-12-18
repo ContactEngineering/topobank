@@ -17,7 +17,7 @@ from ..supplib.db import advisory_lock
 from ..supplib.dict import store_split_dict
 from ..taskapp.celeryapp import app
 from ..taskapp.memory import track_memory_usage
-from ..taskapp.models import Configuration
+from ..taskapp.models import Configuration, TaskRun
 from ..taskapp.tasks import ProgressRecorder
 from ..taskapp.utils import get_package_version
 from .sizing import check_memory_budget
@@ -365,6 +365,20 @@ def _read_dependencies(analysis):
     return deps
 
 
+def _is_current_run(analysis):
+    """Whether the row of *analysis* still belongs to the run in progress; locks
+    the row until the end of the surrounding transaction. Logs a superseded run."""
+    if analysis.is_current_task_run():
+        return True
+    _log.warning(
+        "%s/%s: Not recording the result: the workflow was submitted again "
+        "meanwhile.",
+        analysis.pk,
+        analysis._task_run.task_id,
+    )
+    return False
+
+
 def _update_unless_superseded(analysis, **fields):
     """Write *fields* to the row of *analysis* only if its state and task id are
     still the ones this run read. Returns whether the row was updated.
@@ -654,24 +668,36 @@ def execute_workflow(
     analysis.task_id = self.request.id
     analysis.task_start_time = task_start_time
     analysis.configuration = configuration
+    # This run, so that it records its result only while the row is still its
+    # own (see `is_current_task_run`): a resubmission meanwhile gives the row a
+    # new task id, and records the data versions the new run is computed for
+    analysis._task_run = TaskRun(str(self.request.id), task_start_time)
 
     # All dependencies succeeded (checked above, from the same read)
     finished_dependencies = {key: dep for key, _, dep in dependencies}
 
     def save_result(result, task_state, peak_memory=None, dois=set(), timer=None):
-        analysis.task_state = task_state
-        # Only store result if the implementation returned one. An
-        # implementation that returns none may have written the file itself:
-        # its copy is filled when it is first read (`result_metadata`).
-        content = None
-        if result is not None:
-            content = store_split_dict(analysis.folder, RESULT_FILE_BASENAME, result)
-        analysis.store_result_metadata(content)
-        analysis.task_memory = peak_memory
-        analysis.dois = list(dois)
-        if timer is not None:
-            analysis.task_timer = timer.to_dict()
-        analysis.save()
+        # The row stays locked from the check to the save, so a superseded run
+        # writes neither the result file nor the row: its output, computed for
+        # older data, would otherwise pass for the new run's
+        with transaction.atomic():
+            if not _is_current_run(analysis):
+                return
+            analysis.task_state = task_state
+            # Only store result if the implementation returned one. An
+            # implementation that returns none may have written the file itself:
+            # its copy is filled when it is first read (`result_metadata`).
+            content = None
+            if result is not None:
+                content = store_split_dict(
+                    analysis.folder, RESULT_FILE_BASENAME, result
+                )
+            analysis.store_result_metadata(content)
+            analysis.task_memory = peak_memory
+            analysis.dois = list(dois)
+            if timer is not None:
+                analysis.task_timer = timer.to_dict()
+            analysis.save()
 
         if peak_memory is not None:
             _log.debug(
@@ -773,7 +799,9 @@ def execute_workflow(
         timer_dict = timer.to_dict()
         if timer_dict.get("timers"):
             analysis.task_timer = timer_dict
-        analysis.save()
+        with transaction.atomic():
+            if _is_current_run(analysis):
+                analysis.save()
         # Propagate the failure to the parent when this ran as a dependency.
         #
         # The parent waits for its dependencies via a Celery chord whose callback
@@ -796,8 +824,10 @@ def execute_workflow(
             )
             pass
         else:
-            analysis.task_end_time = timezone.now()
-            analysis.save(update_fields=["task_end_time"])
+            # Not on the row of a newer run, which must look freshly submitted
+            if str(analysis.task_id) == str(self.request.id):
+                analysis.task_end_time = timezone.now()
+                analysis.save(update_fields=["task_end_time"])
     _log.debug(f"{analysis_id}/{self.request.id}: Workflow finished normally.")
 
 
