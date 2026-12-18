@@ -214,3 +214,38 @@ def test_reading_from_a_folder_is_one_query(folder):
     with CaptureQueriesContext(connection) as queries:
         assert folder.read_json("a.json") == {"v": 1}
     assert len(queries) == 1
+
+
+class _NoSeekable:
+    """A stream that does not say whether it can be rewound, and cannot."""
+
+    def __init__(self, data):
+        self._data = data
+        self.nb_reads = 0
+
+    def read(self, n=-1):
+        self.nb_reads += 1
+        return self._data
+
+    def seek(self, *args):
+        raise io.UnsupportedOperation("seek")
+
+
+def test_content_for_db_treats_a_failed_rewind_as_no_copy():
+    f = _NoSeekable(b"abc")
+    assert content_for_db(f) is None
+    assert f.nb_reads == 0  # nothing consumed for whoever stores it
+
+
+def test_content_for_db_reads_until_the_end(settings):
+    settings.TOPOBANK_MANIFEST_CACHED_CONTENT_MAX_BYTES = 4
+
+    class Short(io.BytesIO):
+        """Returns at most two bytes per read, as a socket may."""
+
+        def read(self, n=-1):
+            return super().read(2 if n < 0 else min(n, 2))
+
+    assert content_for_db(Short(b"abc")) == "abc"
+    # A file beyond the limit is still recognized as one
+    assert content_for_db(Short(b"0123456789")) is None

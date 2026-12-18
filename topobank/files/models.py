@@ -72,16 +72,33 @@ def content_for_db(content, filename=None):
             )
             return None
         seekable = getattr(content, "seekable", None)
-        if seekable is not None and not seekable():
+        rewound = seekable is None or seekable()
+        if rewound:
+            # A stream may say it can be rewound, or not say anything, and
+            # still fail to; it has not been read from then
+            try:
+                content.seek(0)
+            except (AttributeError, OSError, ValueError):
+                rewound = False
+        if not rewound:
             _log.warning(
                 "File '%s' cannot be rewound; no copy of it is kept in the "
                 "database.",
                 filename,
             )
             return None
-        content.seek(0)
-        # A file larger than the limit is only read up to just beyond it
-        data = content.read(max_bytes + 1)
+        # A file larger than the limit is only read up to just beyond it. A
+        # read may return less than asked for before the end of the file, so
+        # it is read until the end or the limit
+        chunks = []
+        nb_read = 0
+        while nb_read <= max_bytes:
+            chunk = content.read(max_bytes + 1 - nb_read)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            nb_read += len(chunk)
+        data = chunks[0][:0].join(chunks) if chunks else b""
         content.seek(0)
     else:
         data = content
