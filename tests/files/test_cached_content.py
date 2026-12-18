@@ -2,9 +2,11 @@
 
 import io
 import json
+from types import SimpleNamespace
 
 import pytest
 from django.apps import apps
+from django.contrib.admin.sites import site
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.db import connection
@@ -280,3 +282,20 @@ def test_refreshing_drops_the_stream_on_a_replaced_copy(folder):
     folder.save_file("a.txt", "der", ContentFile(b"xyz"), cache_in_db=True)
     manifest.refresh_from_db()
     assert manifest.read() == b"xyz"
+
+
+@pytest.mark.django_db
+def test_admin_does_not_edit_the_copy(folder, rf, admin_user):
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    manifest = Manifest.with_content.get(folder=folder, filename="a.json")
+    model_admin = site._registry[Manifest]
+    request = rf.get("/")
+    request.user = admin_user
+    form_class = model_admin.get_form(request, manifest)
+    assert "cached_content" not in form_class.base_fields
+    # A file replaced in the admin has no copy
+    manifest.file = ContentFile(b'{"v": 2}', name="a.json")
+    model_admin.save_model(
+        request, manifest, SimpleNamespace(changed_data=["file"]), change=True
+    )
+    assert Manifest.with_content.get(pk=manifest.pk).cached_content is None
