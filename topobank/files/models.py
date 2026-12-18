@@ -22,6 +22,7 @@ from storages.utils import clean_name
 
 from ..authorization.mixins import PermissionMixin
 from ..authorization.models import AuthorizedManager
+from ..settings import defaults
 from ..supplib.json import ExtendedJSONEncoder
 from .missing import missing_file_guard
 from .utils import confined_key, file_storage_path, is_folder_filename, is_storage_key
@@ -34,6 +35,74 @@ _log = logging.getLogger(__name__)
 #: neither does. A file stored by the application (`save_file`) is not an
 #: upload and sends nothing.
 upload_confirmed = Signal()
+
+
+def cached_content_max_bytes():
+    """Largest file of which a copy is kept in the database (see
+    `Manifest.cached_content`)."""
+    return getattr(
+        settings,
+        "TOPOBANK_MANIFEST_CACHED_CONTENT_MAX_BYTES",
+        defaults.TOPOBANK_MANIFEST_CACHED_CONTENT_MAX_BYTES,
+    )
+
+
+def content_for_db(content, filename=None):
+    """The copy of a file's `content` to keep in the database, or None if it
+    gets none: if it is larger than `cached_content_max_bytes` or not UTF-8
+    text.
+
+    `content` is bytes, a str, or a file object, which is read from its start
+    and rewound for whoever stores it.
+    """
+    if hasattr(content, "read"):
+        size = getattr(content, "size", None)
+        if size is not None and size > cached_content_max_bytes():
+            _log.warning(
+                "File '%s' (%d bytes) is larger than %d bytes; no copy of it is "
+                "kept in the database.",
+                filename,
+                size,
+                cached_content_max_bytes(),
+            )
+            return None
+        content.seek(0)
+        data = content.read()
+        content.seek(0)
+    else:
+        data = content
+    if isinstance(data, str):
+        text = data
+    else:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            _log.warning(
+                "File '%s' is not UTF-8 text; no copy of it is kept in the "
+                "database.",
+                filename,
+            )
+            return None
+    # The size of the file, not of the decoded text
+    nb_bytes = len(data) if isinstance(data, bytes) else len(text.encode("utf-8"))
+    if nb_bytes > cached_content_max_bytes():
+        _log.warning(
+            "File '%s' (%d bytes) is larger than %d bytes; no copy of it is kept "
+            "in the database.",
+            filename,
+            nb_bytes,
+            cached_content_max_bytes(),
+        )
+        return None
+    if "\x00" in text:
+        # PostgreSQL text cannot hold NUL characters
+        _log.warning(
+            "File '%s' contains NUL characters; no copy of it is kept in the "
+            "database.",
+            filename,
+        )
+        return None
+    return text
 
 
 class ManifestSet(PermissionMixin, models.Model):
@@ -83,7 +152,15 @@ class ManifestSet(PermissionMixin, models.Model):
             # property of the stream, which is not supported by the S3 storage backend.
             return xarray.load_dataset(io.BytesIO(f.read()), engine="scipy")
 
-    def save_file(self, filename: str, kind: str, fobj):
+    def save_file(self, filename: str, kind: str, fobj, cache_in_db: bool = False):
+        """Store `fobj` as the file `filename` of this folder, replacing a file
+        of that name.
+
+        With `cache_in_db`, a copy of the content is also kept in the database
+        (`Manifest.cached_content`), if it is text and small enough, so that
+        reading it needs no request to storage. The writer decides: nothing is
+        copied unless asked for.
+        """
         # Check whether file exists in this folder, and delete if it does
         fobj.name = filename  # Make sure the filenames are the same
         try:
@@ -97,12 +174,22 @@ class ManifestSet(PermissionMixin, models.Model):
         manifest.kind = kind
         if not created:
             manifest.file.delete()
+        # Also clears the copy of a file this one replaces
+        manifest.cached_content = (
+            content_for_db(fobj, filename=filename) if cache_in_db else None
+        )
         manifest.file = fobj
         manifest.confirmed_at = timezone.now()
         manifest.save()
 
-    def save_json(self, filename: str, data):
-        self.save_file(filename, "der", ContentFile(json.dumps(data, cls=ExtendedJSONEncoder)))
+    def save_json(self, filename: str, data, cache_in_db: bool = False):
+        """Store `data` as the JSON file `filename` (see `save_file`)."""
+        self.save_file(
+            filename,
+            "der",
+            ContentFile(json.dumps(data, cls=ExtendedJSONEncoder)),
+            cache_in_db=cache_in_db,
+        )
 
     def save_xarray(self, filename: str, data: xarray.Dataset):
         with NamedTemporaryFile(delete=False) as f:
@@ -202,6 +289,13 @@ class ManifestSet(PermissionMixin, models.Model):
         return copy
 
 
+class ManifestManager(AuthorizedManager):
+    """Default manager of `Manifest`, which defers `cached_content`."""
+
+    def get_queryset(self):
+        return super().get_queryset().defer("cached_content")
+
+
 # The Flow for "direct file upload" is heavily inspired from here:
 # https://www.hacksoft.io/blog/direct-to-s3-file-upload-with-django
 class Manifest(PermissionMixin, models.Model):
@@ -219,9 +313,13 @@ class Manifest(PermissionMixin, models.Model):
         ]
 
     #
-    # Manager
+    # Managers
     #
-    objects = AuthorizedManager()
+    # The default manager leaves out the copy of the content
+    # (`cached_content`): listings and lookups of manifests do not need it. It
+    # is loaded when it is first read, or up front with `with_content`.
+    objects = ManifestManager()
+    with_content = AuthorizedManager()
 
     #
     # Permissions
@@ -299,6 +397,16 @@ class Manifest(PermissionMixin, models.Model):
     # therefore whether a browser will render the file inline. Derive it rather
     # than trusting a client-declared value.
     content_type = models.CharField(max_length=127, blank=True, default="")
+
+    # A copy of the file's content, kept when the writer of the file asks for it
+    # (`save_file(..., cache_in_db=True)`), so that reading the file needs no
+    # request to storage. Storage remains the original: the copy is written with
+    # the file, cleared whenever the file is replaced without one, and null for
+    # every file whose writer did not ask, or that is not text or too large
+    # (`TOPOBANK_MANIFEST_CACHED_CONTENT_MAX_BYTES`). It is not meant to be
+    # queried: data that should be queryable belongs into the result of a
+    # workflow (`WorkflowResult.result_data`).
+    cached_content = models.TextField(null=True, blank=True)
 
     #
     # Dates - all three dates are typically similar
@@ -391,6 +499,8 @@ class Manifest(PermissionMixin, models.Model):
                         file=storage_path,
                         size_bytes=size_bytes,
                         confirmed_at=Coalesce("confirmed_at", Value(now)),
+                        # An upload has no copy in the database
+                        cached_content=None,
                     )
                 )
                 if confirmed:
@@ -398,6 +508,7 @@ class Manifest(PermissionMixin, models.Model):
                         self, self.file.field, storage_path
                     )
                     self.size_bytes = size_bytes
+                    self.cached_content = None
                     if self.confirmed_at is None:
                         self.confirmed_at = now
                     # Whatever the upload starts (the processing of a data file)
@@ -440,12 +551,21 @@ class Manifest(PermissionMixin, models.Model):
             )
         return self.file
 
-    def open(self, *args, **kwargs):
+    def open(self, mode="rb"):
+        """Open the file. A file with a copy in the database (`cached_content`)
+        is read from there, without a request to storage."""
+        if not any(c in mode for c in "wax+") and self.cached_content is not None:
+            if "b" in mode:
+                return io.BytesIO(self.cached_content.encode("utf-8"))
+            return io.StringIO(self.cached_content)
         file = self._file_or_raise()
         with missing_file_guard(self):
-            return file.open(*args, **kwargs)
+            return file.open(mode)
 
     def read(self, *args, **kwargs):
+        """The content of the file, as bytes (see `open`)."""
+        if self.cached_content is not None:
+            return io.BytesIO(self.cached_content.encode("utf-8")).read(*args, **kwargs)
         file = self._file_or_raise()
         with missing_file_guard(self):
             return file.read(*args, **kwargs)
@@ -486,12 +606,14 @@ class Manifest(PermissionMixin, models.Model):
                         f"DELETE_EXISTING_FILES to True to ignore this error."
                     )
 
-    def save_file(self, fobj, size_bytes=None):
+    def save_file(self, fobj, size_bytes=None, cache_in_db=False):
         """Store `fobj` as this manifest's file, replacing the file it has.
 
         The manifest is confirmed with it: a file stored by the application
         itself is as confirmed as an upload that was found in storage. Pass
         `size_bytes` where the caller knows it, so that storage need not be asked.
+        With `cache_in_db`, a copy of the content is kept in the database (see
+        `cached_content`); otherwise the copy of the file it replaces is cleared.
         """
         if self.kind == "att":
             # A storage backend that is not told the type guesses it from the
@@ -503,24 +625,36 @@ class Manifest(PermissionMixin, models.Model):
             fobj.content_type = self.content_type or storage_content_type(
                 self.filename
             )
+        cached_content = (
+            content_for_db(fobj, filename=self.filename) if cache_in_db else None
+        )
         if self.file:
             # The reference goes with the file: should storing the new file
-            # fail, the manifest must not keep pointing at a deleted one
+            # fail, the manifest must not keep pointing at a deleted one, nor
+            # keep the copy of its content
             self.file.delete(save=False)
-            self.save(update_fields=["file"])
+            self.cached_content = None
+            self.save(update_fields=["file", "cached_content"])
         self.file.save(self.filename, fobj, save=False)
         self.confirmed_at = timezone.now()
+        self.cached_content = cached_content
         # The size of an in-memory or local file comes from the content; only
         # for a file that lives in storage would `fobj.size` ask storage
         if size_bytes is None:
             size_bytes = getattr(fobj, "size", None)
         self.size_bytes = size_bytes if size_bytes is not None else self.file.size
-        self.save(update_fields=["file", "confirmed_at", "size_bytes"])
+        self.save(
+            update_fields=["file", "confirmed_at", "size_bytes", "cached_content"]
+        )
 
     def deepcopy(self, permissions=None):
-        copy = Manifest.objects.get(pk=self.pk)
+        # With all fields: an instance with deferred ones is saved as an update
+        # of them, which it cannot be without a primary key
+        copy = Manifest.with_content.get(pk=self.pk)
+        cached_content = copy.cached_content
         copy.pk = None  # This will lead to the creation of a new instance on save
         copy.file = None
+        copy.cached_content = None
         # Confirmed once its own file is in place (see `save_file`), not before
         copy.confirmed_at = None
         copy.size_bytes = None
@@ -536,6 +670,11 @@ class Manifest(PermissionMixin, models.Model):
         # Copy the actual data file; its size is known, storage need not be asked
         with missing_file_guard(self), self.file.open(mode="rb") as file:
             copy.save_file(file, size_bytes=self.size_bytes)
+
+        # ...and the copy of its content, which is the same
+        if cached_content is not None:
+            copy.cached_content = cached_content
+            copy.save(update_fields=["cached_content"])
 
         # Save again
         copy.save()
