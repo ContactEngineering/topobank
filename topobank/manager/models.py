@@ -1645,9 +1645,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         if update_fields is not None:
             # Django accepts any iterable; this method appends to a list
             kwargs["update_fields"] = update_fields = list(update_fields)
-        created = self.pk is None
+        # A new row has no primary key yet, or is inserted with one chosen by
+        # the caller (`objects.create(pk=...)` forces the insert)
+        created = self.pk is None or bool(kwargs.get("force_insert"))
         deferred = self.get_deferred_fields()
-        if update_fields is None and not created and not kwargs.get("force_insert"):
+        if update_fields is None and not created:
             # A full save of an existing row writes every column but those of
             # `_OWNED_ELSEWHERE`; an insert still writes everything
             kwargs["update_fields"] = update_fields = [

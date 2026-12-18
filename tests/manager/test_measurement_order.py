@@ -37,6 +37,16 @@ def test_positions_are_per_dataset():
 
 
 @pytest.mark.django_db
+def test_a_measurement_created_with_its_id_is_appended():
+    surface = SurfaceFactory()
+    Topography1DFactory(surface=surface)
+    topo = Topography1DFactory(surface=surface, pk=1000)
+    assert topo.position == 1
+    topo.refresh_from_db()
+    assert topo.position == 1
+
+
+@pytest.mark.django_db
 def test_a_deleted_measurement_keeps_its_place():
     surface = SurfaceFactory()
     topo1 = Topography1DFactory(surface=surface)
