@@ -4,6 +4,7 @@ Models related to analyses.
 
 import json
 import logging
+import warnings
 from functools import partial
 from typing import Union
 from urllib.parse import urlparse
@@ -28,8 +29,8 @@ from ..settings import defaults
 from ..supplib.db import advisory_lock
 from ..supplib.dict import (
     decode_constants,
-    load_split_dict,
     loads_with_constants_as_strings,
+    rename_legacy_file_keys,
     store_split_dict,
 )
 from ..taskapp.models import Configuration, TaskStateModel
@@ -39,10 +40,10 @@ _log = logging.getLogger(__name__)
 
 RESULT_FILE_BASENAME = "result"
 
-#: The largest result file (`result.json`, without its data series) that is kept
-#: in the database (`WorkflowResult.stored_result_metadata`). Larger ones are
-#: read from storage every time.
-STORED_RESULT_METADATA_MAX_SIZE = 64 * 1024
+#: The largest result file (`result.json`), in bytes, that is kept in the database
+#: (`WorkflowResult.result_data`). A larger one is only kept in storage, read
+#: from there, and cannot be queried.
+RESULT_DATA_MAX_BYTES = 64 * 1024
 
 
 def cascade_or_set_null(collector, field, sub_objs, using):
@@ -149,14 +150,19 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
     # Results
     folder = models.ForeignKey(ManifestSet, on_delete=models.CASCADE, null=True)
 
-    # A copy of the result file (`result.json`: the top level of the result,
-    # without the data series stored next to it), so that what lists and plots
-    # read from every result (units, labels, the names and extents of the
-    # series) needs no request to the object store. Written with the file; null
-    # if the file is larger than `STORED_RESULT_METADATA_MAX_SIZE`, and for
-    # results from before this field, which fill it the first time they are
-    # read (see `result_metadata`).
-    stored_result_metadata = models.JSONField(null=True, blank=True)
+    # The result: what the workflow returned, as written to the result file
+    # (`result.json`). Everything about a result that can be queried is in here;
+    # larger data (the data series of a plot, say) are files of their own in
+    # `folder`, which the result names. Written with the file; null while there
+    # is no result, if the file is larger than `RESULT_DATA_MAX_BYTES`, and for
+    # results from before this field until they are first read (see `result`).
+    # `NaN` and `Infinity` are stored as the strings of the same name.
+    result_data = models.JSONField(null=True, blank=True)
+
+    # Size of the result file in bytes, if known. A result without `result_data`
+    # whose size is larger than `RESULT_DATA_MAX_BYTES` is too large to be kept
+    # in the database.
+    result_size = models.PositiveIntegerField(null=True, blank=True)
 
     # Bibliography
     dois = models.JSONField(default=list)
@@ -256,8 +262,7 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
     def __init__(self, *args, result=None, **kwargs):
         super().__init__(*args, **kwargs)
         self._result = result  # temporary storage
-        self._result_cache = result  # cached result
-        self._result_metadata_cache = None  # cached toplevel result file
+        self._result_cache = None  # cached result, as stored
 
     def __str__(self):
         return f"WorkflowResult {self.id} on subject {self.subject} with state {self.task_state}"
@@ -278,8 +283,8 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         2. Calls the superclass's save method to persist the changes to the database and create
            the WorkflowResult instance if it is new.
         3. If a result dictionary was provided during initialization, it stores the result
-           in the storage backend using the store_split_dict function and clears the
-           temporary result storage.
+           in the storage backend and in `result_data`, and clears the temporary
+           result storage.
 
         Note: When a result is given a name, its subject FKs are cleared so that
         named results are not tied to any specific subject and survive subject deletion.
@@ -345,9 +350,9 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         if self._result:
             content = store_split_dict(self.folder, RESULT_FILE_BASENAME, self._result)
             self._result = None
-            self.store_result_metadata(content)
+            self.store_result_data(content)
             WorkflowResult.objects.filter(pk=self.pk).update(
-                stored_result_metadata=self.stored_result_metadata
+                result_data=self.result_data, result_size=self.result_size
             )
 
     @property
@@ -379,109 +384,114 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
     @property
     def result(self):
         """
-        Return the result object or None if there is nothing yet.
+        The result: what the workflow returned, as written to the result file
+        (`result.json`), or None if there is none yet.
 
-        This property checks if the result cache is empty. If it is, it loads the result
-        from the storage backend using the storage prefix and result file basename.
-        The loaded result is then cached for future access.
+        It is read from the database (`result_data`). A result without a copy
+        there is read from storage, and its copy is filled for the next time, if
+        the result has succeeded and the file is small enough. Files of the
+        result other than `result.json` are not read: the result names them
+        (under the key `file`), and whoever needs them reads them from `folder`.
 
         Returns
         -------
         dict or None
-            The result object if available, otherwise None.
+            The result, if there is one.
         """
         if self._result_cache is None:
-            try:
-                # Through `result_metadata`, which reads the copy in the
-                # database, or fills it if there is none yet
-                self._result_cache = load_split_dict(
-                    self.folder,
-                    RESULT_FILE_BASENAME,
-                    root=self.result_metadata,
-                )
-            except FileNotFoundError:
-                # Artifact-only workflows (e.g. the v3 map tasks) return None
-                # from their implementation, so no result.json is stored —
-                # honor the documented "None if there is nothing yet" contract
-                # instead of leaking the storage lookup failure.
-                return None
+            if self.result_data is not None:
+                self._result_cache = decode_constants(self.result_data)
+            else:
+                try:
+                    with self.folder.open_file(
+                        f"{RESULT_FILE_BASENAME}.json", "rb"
+                    ) as f:
+                        content = f.read()
+                except FileNotFoundError:
+                    # Artifact-only workflows (e.g. the v3 map tasks) return
+                    # None from their implementation, so no result.json is
+                    # stored - honor the documented "None if there is nothing
+                    # yet" contract instead of leaking the storage lookup
+                    # failure.
+                    return None
+                if self.pk is not None and self.task_state == self.SUCCESS:
+                    known_size = self.result_size
+                    if self.store_result_data(content) or known_size is None:
+                        # Only for the run that wrote the file: another run
+                        # may have replaced it since this instance was loaded
+                        WorkflowResult.objects.filter(
+                            pk=self.pk,
+                            task_id=self.task_id,
+                            task_state=self.SUCCESS,
+                            result_data__isnull=True,
+                        ).update(
+                            result_data=self.result_data, result_size=self.result_size
+                        )
+                else:
+                    self._result_cache = rename_legacy_file_keys(json.loads(content))
         return self._result_cache
 
     @property
     def result_metadata(self):
-        """
-        Return the toplevel result object without series data, i.e. the raw result.json
-        without unsplitting it.
-
-        The copy in the database (`stored_result_metadata`) is read if there is
-        one. Otherwise the file is read from storage, and the copy is filled for
-        the next time, if the result has succeeded and the file is small enough.
-
-        Returns
-        -------
-        dict
-            The toplevel result object without series data.
-        """
-        if self._result_metadata_cache is None:
-            if self.stored_result_metadata is not None:
-                self._result_metadata_cache = decode_constants(
-                    self.stored_result_metadata
-                )
-            else:
-                with self.folder.open_file(
-                    f"{RESULT_FILE_BASENAME}.json", "rb"
-                ) as f:
-                    content = f.read()
-                if (
-                    self.pk is not None
-                    and self.task_state == self.SUCCESS
-                    and self.store_result_metadata(content)
-                ):
-                    # Only for the run that wrote the file: another run may
-                    # have replaced it since this instance was loaded
-                    WorkflowResult.objects.filter(
-                        pk=self.pk,
-                        task_id=self.task_id,
-                        task_state=self.SUCCESS,
-                        stored_result_metadata__isnull=True,
-                    ).update(stored_result_metadata=self.stored_result_metadata)
-                self._result_metadata_cache = json.loads(content)
-        return self._result_metadata_cache
+        """Deprecated alias of `result`."""
+        warnings.warn(
+            "`WorkflowResult.result_metadata` is deprecated, use `result`.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.result
 
     def set_pending_state(self, autosave=True):
-        """Reset the task state for a new run, and drop the previous run's copy
-        of the result file with it.
+        """Reset the task state for a new run, and drop the previous run's
+        result with it.
 
-        A run need not end in `save_result`, which replaces the copy: a
+        A run need not end in `save_result`, which replaces the result: a
         dispatcher other than Celery (`TOPOBANK_WORKFLOW_DISPATCHER`) or an
         implementation may write the result file itself. Its copy is then filled
         when it is first read, from the new file.
         """
         super().set_pending_state(autosave=False)
-        self.stored_result_metadata = None
+        self.result_data = None
+        self.result_size = None
         self._result_cache = None
-        self._result_metadata_cache = None
         if autosave:
             self.save(
-                update_fields=[*self.PENDING_STATE_FIELDS, "stored_result_metadata"]
+                update_fields=[*self.PENDING_STATE_FIELDS, "result_data", "result_size"]
             )
 
-    def store_result_metadata(self, content):
+    def store_result_data(self, content):
         """Keep the result file with `content` (bytes, as written to storage) in
-        `stored_result_metadata`, if it is small enough. Does not save. Returns
-        whether it is kept.
+        `result_data`, if it is small enough, and its size in `result_size`.
+        Does not save. Returns whether it is kept.
 
         The database stores standard JSON only, while a result file may hold
-        `NaN` or `Infinity`: those are kept as strings, which `result_metadata`
-        turns back into floats, as `load_split_dict` does for the whole result.
+        `NaN` or `Infinity`: those are kept as strings, which `result` turns
+        back into floats. A result file from before the key `file` has its
+        `__external__` keys renamed.
         """
-        if content is not None and len(content) <= STORED_RESULT_METADATA_MAX_SIZE:
-            self.stored_result_metadata = loads_with_constants_as_strings(content)
-            self._result_metadata_cache = json.loads(content)
+        if content is None:
+            self.result_data = None
+            self.result_size = None
+            self._result_cache = None
+            return False
+        self.result_size = len(content)
+        self._result_cache = rename_legacy_file_keys(json.loads(content))
+        if len(content) <= RESULT_DATA_MAX_BYTES:
+            self.result_data = rename_legacy_file_keys(
+                loads_with_constants_as_strings(content)
+            )
         else:
-            self.stored_result_metadata = None
-            self._result_metadata_cache = None
-        return self.stored_result_metadata is not None
+            _log.warning(
+                "The result file of workflow result %s (%s) is %d bytes, larger "
+                "than %d: it is not kept in the database, and cannot be "
+                "queried. Write large data into files of their own.",
+                self.pk,
+                self.workflow_name,
+                len(content),
+                RESULT_DATA_MAX_BYTES,
+            )
+            self.result_data = None
+        return self.result_data is not None
 
     @property
     def result_file_name(self):

@@ -15,5 +15,6 @@ from .legacy.workflows import (  # noqa: F401
     compute_subject_hash,
     make_alert_entry,
     reasonable_bins_argument,
+    series_entry,
     wrap_series,
 )

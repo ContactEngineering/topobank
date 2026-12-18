@@ -1,0 +1,1 @@
+The result of a workflow is kept in the database as `WorkflowResult.result_data` (formerly `stored_result_metadata`), can be queried, and names the files of its parts under `file` (formerly `__external__`)

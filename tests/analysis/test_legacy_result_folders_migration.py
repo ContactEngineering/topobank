@@ -42,7 +42,7 @@ def test_a_legacy_result_gets_a_folder_with_its_files():
     # Nothing was copied: the manifests point at the files where they are
     assert manifests["result.json"].file.name == f"analyses/{analysis.pk}/result.json"
     assert all(m.kind == "der" and m.confirmed_at is not None for m in manifests.values())
-    assert analysis.result_metadata == {"name": "x"}
+    assert analysis.result == {"name": "x"}
 
 
 @pytest.mark.django_db
