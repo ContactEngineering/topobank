@@ -334,3 +334,31 @@ def test_result_metadata_is_a_deprecated_alias(test_workflow):
     analysis = TopographyAnalysisFactory()
     with pytest.warns(DeprecationWarning):
         assert analysis.result_metadata == analysis.result
+
+
+@pytest.mark.django_db
+def test_constants_read_the_same_from_storage_and_database(test_workflow, monkeypatch):
+    """A result file may hold the constants as strings; whichever way the result
+    is read, they come out as floats."""
+    analysis = TopographyAnalysisFactory()
+    analysis.folder.save_json(
+        f"{RESULT_FILE_BASENAME}.json", {"name": "Quoted", "value": "Infinity"}
+    )
+    WorkflowResult.objects.filter(pk=analysis.pk).update(result_data=None)
+
+    # From the database
+    WorkflowResult.objects.get(pk=analysis.pk).result
+    analysis = WorkflowResult.objects.get(pk=analysis.pk)
+    assert analysis.result_data is not None
+    assert analysis.result["value"] == math.inf
+
+    # From storage, for a file too large for the database
+    WorkflowResult.objects.filter(pk=analysis.pk).update(result_data=None)
+    monkeypatch.setattr(analysis_models, "RESULT_DATA_MAX_BYTES", 10)
+    assert WorkflowResult.objects.get(pk=analysis.pk).result["value"] == math.inf
+
+    # From storage, for an unfinished result
+    WorkflowResult.objects.filter(pk=analysis.pk).update(
+        task_state=WorkflowResult.STARTED
+    )
+    assert WorkflowResult.objects.get(pk=analysis.pk).result["value"] == math.inf

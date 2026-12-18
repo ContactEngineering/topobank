@@ -24,14 +24,19 @@ def rename_legacy_file_keys(apps, schema_editor):
         if first is None:
             return
         for start in range(first, last + 1, BATCH_SIZE):
-            # The text of a jsonb value writes every key as `"key": `, and a
-            # string value cannot hold an unescaped `"`, so this only matches
-            # the key
+            # The text of a jsonb value writes a key as `"key": `, directly after
+            # the `{` of its object or after the `, ` that ends the previous
+            # member. Neither can occur inside a string, whose quotes are
+            # escaped, so this matches the key `__external__` and nothing else
+            # (not a value, nor a key ending in `"__external__`).
             cursor.execute(
                 f"""
                 UPDATE {table}
-                SET result_data = replace(
-                    result_data::text, '"__external__":', '"file":'
+                SET result_data = regexp_replace(
+                    result_data::text,
+                    '(\\{{|, )"__external__":',
+                    '\\1"file":',
+                    'g'
                 )::jsonb
                 WHERE id >= %s AND id < %s
                 AND result_data IS NOT NULL

@@ -23,6 +23,9 @@ def test_legacy_file_keys_are_renamed_in_the_database(test_workflow):
             "name": "Older",
             "label": '"__external__": is only a key',
             "series": [{"__external__": "series-0.json", "name": "A"}],
+            # Escaped as `prefix\\"__external__` in the text of the value
+            'prefix"__external__': "not the key",
+            "nested": {"__external__": "a.json"},
         }
     )
     untouched = TopographyAnalysisFactory()
@@ -37,6 +40,8 @@ def test_legacy_file_keys_are_renamed_in_the_database(test_workflow):
         "name": "Older",
         "label": '"__external__": is only a key',
         "series": [{"file": "series-0.json", "name": "A"}],
+        'prefix"__external__': "not the key",
+        "nested": {"file": "a.json"},
     }
     assert WorkflowResult.objects.get(pk=untouched.pk).result_data == {
         "name": "New",

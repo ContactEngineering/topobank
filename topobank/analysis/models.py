@@ -46,6 +46,14 @@ RESULT_FILE_BASENAME = "result"
 RESULT_DATA_MAX_BYTES = 64 * 1024
 
 
+def _parse_result_file(content):
+    """The result in the result file with `content`, as `WorkflowResult.result`
+    returns it whichever way it is read: with the keys `__external__` renamed to
+    `file`, and the strings "NaN", "Infinity" and "-Infinity" as floats, as they
+    come out of `result_data`."""
+    return decode_constants(rename_legacy_file_keys(json.loads(content)))
+
+
 def cascade_or_set_null(collector, field, sub_objs, using):
     """Cascade delete unless the WorkflowResult has a name, in which case set null."""
     from django.db.models import CASCADE, SET_NULL
@@ -428,7 +436,7 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
                             result_data=self.result_data, result_size=self.result_size
                         )
                 else:
-                    self._result_cache = rename_legacy_file_keys(json.loads(content))
+                    self._result_cache = _parse_result_file(content)
         return self._result_cache
 
     @property
@@ -475,7 +483,7 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
             self._result_cache = None
             return False
         self.result_size = len(content)
-        self._result_cache = rename_legacy_file_keys(json.loads(content))
+        self._result_cache = _parse_result_file(content)
         if len(content) <= RESULT_DATA_MAX_BYTES:
             self.result_data = rename_legacy_file_keys(
                 loads_with_constants_as_strings(content)
