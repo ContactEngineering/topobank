@@ -291,6 +291,13 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
             return None
         return Workflow(name=self.workflow_name)
 
+    # Fields `set_pending_state` resets besides `PENDING_STATE_FIELDS`
+    _PENDING_RESULT_FIELDS = (
+        "stored_result_metadata",
+        "subject_data_version",
+        "deprecation_time",
+    )
+
     def save(self, *args, **kwargs):
         """
         Save the WorkflowResult instance to the database.
@@ -373,7 +380,16 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
             # The versions of a surface set, read by `set_pending_state`, are
             # written with the save that persists the pending state, and only
             # with that one: another partial save leaves the stored result as
-            # it was, with the versions it was computed for
+            # it was, with the versions it was computed for. A partial save
+            # of the pending state also writes the rest of what
+            # `set_pending_state` reset, so that the row's own version goes
+            # with the versions of its surfaces
+            if update_fields is not None:
+                kwargs["update_fields"] = list(update_fields) + [
+                    name
+                    for name in self._PENDING_RESULT_FIELDS
+                    if name not in update_fields
+                ]
             with transaction.atomic():
                 super().save(*args, **kwargs)
                 self._record_surface_data_versions()
@@ -511,13 +527,17 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         self.deprecation_time = None
         if autosave:
             self.save(
-                update_fields=[
-                    *self.PENDING_STATE_FIELDS,
-                    "stored_result_metadata",
-                    "subject_data_version",
-                    "deprecation_time",
-                ]
+                update_fields=[*self.PENDING_STATE_FIELDS, *self._PENDING_RESULT_FIELDS]
             )
+
+    def refresh_from_db(self, *args, **kwargs):
+        """Reload fields from the database. Reloading the task state discards a
+        pending state that `set_pending_state(autosave=False)` left unsaved,
+        and with it the surface-set versions the next save would write."""
+        fields = kwargs.get("fields", args[1] if len(args) > 1 else None)
+        super().refresh_from_db(*args, **kwargs)
+        if fields is None or "task_state" in fields:
+            self._surface_versions_pending = False
 
     #
     # Data versions
