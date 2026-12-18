@@ -6,6 +6,7 @@ import json
 import pytest
 from django.apps import apps
 from django.core.files.base import ContentFile
+from django.core.files.storage import default_storage
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 
@@ -173,9 +174,10 @@ def test_a_failed_replacement_does_not_serve_the_old_copy(folder, mocker):
     """Outside a transaction, as in a worker: the old reference and its copy are
     gone before the new file is stored."""
     folder.save_json("a.json", {"v": 1}, cache_in_db=True)
-    mocker.patch(
-        "django.core.files.storage.FileSystemStorage._save",
-        side_effect=OSError("storage is down"),
+    # Whichever storage backend the tests run with (`__class__` of the lazy
+    # `default_storage` is that of the backend)
+    mocker.patch.object(
+        default_storage.__class__, "_save", side_effect=OSError("storage is down")
     )
     with pytest.raises(OSError):
         folder.save_json("a.json", {"v": 2}, cache_in_db=True)
