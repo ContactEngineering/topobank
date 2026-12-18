@@ -37,12 +37,11 @@ def _read(manifest):
     larger than a copy may be, or the exception reading it raised.
 
     The size is checked before the file is read: storage backends like S3
-    download the whole object when it is opened."""
+    download the whole object when it is opened. It is asked from storage, as
+    `size_bytes` may still be that of a file since replaced."""
     try:
         with missing_file_guard(manifest):
-            size = manifest.size_bytes
-            if size is None:
-                size = default_storage.size(manifest.file.name)
+            size = default_storage.size(manifest.file.name)
             if size > cached_content_max_bytes():
                 return TOO_LARGE
             with manifest.file.open(mode="rb") as f:

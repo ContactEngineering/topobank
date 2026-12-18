@@ -112,3 +112,17 @@ def test_a_file_replaced_while_read_gets_no_copy(mocker):
         .cached_content
         is None
     )
+
+
+@pytest.mark.django_db
+def test_the_size_is_that_of_the_file_in_storage(settings, mocker):
+    analysis = TopographyAnalysisFactory()
+    analysis.folder.save_json("series-0.json", {"x": list(range(100))})
+    # The size of a file since replaced, as `ManifestSet.save_file` leaves it
+    Manifest.objects.filter(folder=analysis.folder).update(size_bytes=1)
+    settings.TOPOBANK_MANIFEST_CACHED_CONTENT_MAX_BYTES = 10
+    storage_open = mocker.patch("django.db.models.fields.files.FieldFile.open")
+
+    call_command("cache_result_files")
+
+    storage_open.assert_not_called()
