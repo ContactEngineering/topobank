@@ -1,0 +1,312 @@
+"""The copy of a file's content in the database (`Manifest.cached_content`)."""
+
+import io
+import json
+from types import SimpleNamespace
+
+import pytest
+from django.apps import apps
+from django.contrib.admin.sites import site
+from django.core.files.base import ContentFile
+from django.core.files.storage import default_storage
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+
+from topobank.files.models import Manifest, ManifestSet, content_for_db
+
+PermissionSet = apps.get_model("authorization", "PermissionSet")
+
+
+@pytest.fixture
+def folder(db):
+    return ManifestSet.objects.create(permissions=PermissionSet.objects.create())
+
+
+def _storage_content(manifest):
+    with manifest.file.open(mode="rb") as f:
+        return f.read()
+
+
+@pytest.mark.django_db
+def test_no_copy_unless_asked(folder):
+    folder.save_json("a.json", {"x": [1, 2]})
+    manifest = Manifest.with_content.get(folder=folder, filename="a.json")
+    assert manifest.cached_content is None
+    assert json.loads(manifest.read()) == {"x": [1, 2]}
+
+
+@pytest.mark.django_db
+def test_copy_when_asked(folder):
+    folder.save_json("a.json", {"x": [1, 2]}, cache_in_db=True)
+    manifest = Manifest.with_content.get(folder=folder, filename="a.json")
+    # The copy is byte for byte the file in storage
+    assert manifest.cached_content.encode("utf-8") == _storage_content(manifest)
+
+
+@pytest.mark.django_db
+def test_read_uses_copy(folder, mocker):
+    folder.save_json("a.json", {"x": [1, 2]}, cache_in_db=True)
+    storage_open = mocker.patch("django.db.models.fields.files.FieldFile.open")
+    storage_read = mocker.patch("django.db.models.fields.files.FieldFile.read")
+    assert folder.read_json("a.json") == {"x": [1, 2]}
+    manifest = folder.find_file("a.json")
+    assert json.loads(manifest.read()) == {"x": [1, 2]}
+    with manifest.open("rb") as f:
+        assert json.loads(f.read()) == {"x": [1, 2]}
+    with manifest.open("r") as f:
+        assert json.load(f) == {"x": [1, 2]}
+    storage_open.assert_not_called()
+    storage_read.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_default_manager_defers_copy(folder):
+    folder.save_json("a.json", {"x": [1, 2]}, cache_in_db=True)
+    manifest = folder.find_file("a.json")
+    assert "cached_content" in manifest.get_deferred_fields()
+    assert "cached_content" in folder.files.get().get_deferred_fields()
+    assert "cached_content" in Manifest.objects.get().get_deferred_fields()
+    assert "cached_content" not in Manifest.with_content.get().get_deferred_fields()
+    # Loaded on first access
+    with CaptureQueriesContext(connection) as queries:
+        assert manifest.cached_content is not None
+    assert len(queries) == 1
+
+
+@pytest.mark.django_db
+def test_replacing_without_copy_clears_it(folder):
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    folder.save_json("a.json", {"v": 2})
+    manifest = Manifest.with_content.get(folder=folder, filename="a.json")
+    assert manifest.cached_content is None
+    assert json.loads(manifest.read()) == {"v": 2}
+
+
+@pytest.mark.django_db
+def test_replacing_with_copy_replaces_it(folder):
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    folder.save_json("a.json", {"v": 2}, cache_in_db=True)
+    manifest = Manifest.with_content.get(folder=folder, filename="a.json")
+    assert json.loads(manifest.cached_content) == {"v": 2}
+
+
+@pytest.mark.django_db
+def test_manifest_save_file(folder):
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    manifest = folder.find_file("a.json")
+    manifest.save_file(ContentFile(b'{"v": 3}'), cache_in_db=True)
+    manifest = Manifest.with_content.get(pk=manifest.pk)
+    assert manifest.cached_content == '{"v": 3}'
+    manifest.save_file(ContentFile(b'{"v": 4}'))
+    manifest = Manifest.with_content.get(pk=manifest.pk)
+    assert manifest.cached_content is None
+    assert manifest.read() == b'{"v": 4}'
+
+
+@pytest.mark.django_db
+def test_too_large_is_not_copied(folder, settings):
+    settings.TOPOBANK_MANIFEST_CACHED_CONTENT_MAX_BYTES = 10
+    folder.save_json("a.json", {"x": list(range(100))}, cache_in_db=True)
+    manifest = Manifest.with_content.get(folder=folder, filename="a.json")
+    assert manifest.cached_content is None
+    assert json.loads(manifest.read()) == {"x": list(range(100))}
+
+
+def test_content_for_db():
+    assert content_for_db(b"abc") == "abc"
+    assert content_for_db("äbc") == "äbc"
+    assert content_for_db(b"\xff\xfe") is None  # not UTF-8
+    assert content_for_db(b"a\x00b") is None  # PostgreSQL text has no NUL
+    f = ContentFile(b"abc")
+    f.read(1)
+    assert content_for_db(f) == "abc"
+    assert f.read() == b"abc"  # rewound for whoever stores it
+
+
+@pytest.mark.django_db
+def test_deepcopy_keeps_copy(folder):
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    folder.save_json("b.json", {"v": 2})
+    copy = folder.deepcopy()
+    a = Manifest.with_content.get(folder=copy, filename="a.json")
+    b = Manifest.with_content.get(folder=copy, filename="b.json")
+    assert json.loads(a.cached_content) == {"v": 1}
+    assert b.cached_content is None
+    assert json.loads(b.read()) == {"v": 2}
+
+
+class _Unseekable:
+    """A stream that cannot be rewound."""
+
+    def __init__(self, data):
+        self._data = data
+
+    def read(self, n=-1):
+        return self._data
+
+    def seekable(self):
+        return False
+
+    def seek(self, *args):
+        raise OSError("not seekable")
+
+
+def test_content_for_db_does_not_read_what_cannot_be_rewound():
+    assert content_for_db(_Unseekable(b"abc")) is None
+
+
+def test_content_for_db_reads_at_most_one_byte_beyond_the_limit(settings):
+    settings.TOPOBANK_MANIFEST_CACHED_CONTENT_MAX_BYTES = 4
+
+    class Unsized(io.BytesIO):
+        sizes = []
+
+        def read(self, n=-1):
+            self.sizes.append(n)
+            return super().read(n)
+
+    f = Unsized(b"0123456789")
+    assert content_for_db(f) is None
+    assert Unsized.sizes == [5]
+    assert f.read() == b"0123456789"  # rewound for whoever stores it
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_failed_replacement_does_not_serve_the_old_copy(folder, mocker):
+    """Outside a transaction, as in a worker: the old reference and its copy are
+    gone before the new file is stored."""
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    # Whichever storage backend the tests run with (`__class__` of the lazy
+    # `default_storage` is that of the backend)
+    mocker.patch.object(
+        default_storage.__class__, "_save", side_effect=OSError("storage is down")
+    )
+    with pytest.raises(OSError):
+        folder.save_json("a.json", {"v": 2}, cache_in_db=True)
+    manifest = Manifest.with_content.get(folder=folder, filename="a.json")
+    assert manifest.cached_content is None
+
+
+@pytest.mark.django_db
+def test_opening_for_writing_drops_the_copy(folder):
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    manifest = folder.find_file("a.json")
+    with manifest.open("wb") as f:
+        f.write(b'{"v": 2}')
+    assert Manifest.with_content.get(pk=manifest.pk).cached_content is None
+    assert json.loads(Manifest.objects.get(pk=manifest.pk).read()) == {"v": 2}
+
+
+@pytest.mark.django_db
+def test_reads_continue_where_the_last_stopped(folder):
+    folder.save_file("a.txt", "der", ContentFile(b"abc"), cache_in_db=True)
+    manifest = folder.find_file("a.txt")
+    assert manifest.read(1) == b"a"
+    assert manifest.read(1) == b"b"
+    assert manifest.read() == b"c"
+    assert manifest.read(1) == b""
+    # Opening starts from the beginning again
+    manifest.open("rb")
+    assert manifest.read() == b"abc"
+
+
+@pytest.mark.django_db
+def test_reading_from_a_folder_is_one_query(folder):
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    with CaptureQueriesContext(connection) as queries:
+        assert folder.read_json("a.json") == {"v": 1}
+    assert len(queries) == 1
+
+
+class _NoSeekable:
+    """A stream that does not say whether it can be rewound, and cannot."""
+
+    def __init__(self, data):
+        self._data = data
+        self.nb_reads = 0
+
+    def read(self, n=-1):
+        self.nb_reads += 1
+        return self._data
+
+    def seek(self, *args):
+        raise io.UnsupportedOperation("seek")
+
+
+def test_content_for_db_treats_a_failed_rewind_as_no_copy():
+    f = _NoSeekable(b"abc")
+    assert content_for_db(f) is None
+    assert f.nb_reads == 0  # nothing consumed for whoever stores it
+
+
+def test_content_for_db_reads_until_the_end(settings):
+    settings.TOPOBANK_MANIFEST_CACHED_CONTENT_MAX_BYTES = 4
+
+    class Short(io.BytesIO):
+        """Returns at most two bytes per read, as a socket may."""
+
+        def read(self, n=-1):
+            return super().read(2 if n < 0 else min(n, 2))
+
+    assert content_for_db(Short(b"abc")) == "abc"
+    # A file beyond the limit is still recognized as one
+    assert content_for_db(Short(b"0123456789")) is None
+
+
+@pytest.mark.django_db
+def test_text_mode_reads_as_storage_does(folder):
+    content = b"a\r\nb\rc\n"
+    folder.save_file("a.txt", "der", ContentFile(content), cache_in_db=True)
+    manifest = folder.find_file("a.txt")
+    with manifest.file.open("r") as f:
+        from_storage = f.read()
+    manifest = folder.find_file("a.txt")
+    with manifest.open("r") as f:
+        assert f.read() == from_storage == "a\nb\nc\n"
+
+
+@pytest.mark.django_db
+def test_reads_continue_on_a_text_stream(folder):
+    folder.save_file("a.txt", "der", ContentFile(b"abc"), cache_in_db=True)
+    manifest = folder.find_file("a.txt")
+    f = manifest.open("r")
+    assert f.read(1) == "a"
+    assert manifest.read() == "bc"
+
+
+@pytest.mark.django_db
+def test_refreshing_drops_the_stream_on_a_replaced_copy(folder):
+    folder.save_file("a.txt", "der", ContentFile(b"abc"), cache_in_db=True)
+    manifest = folder.find_file("a.txt")
+    assert manifest.read(1) == b"a"
+    folder.save_file("a.txt", "der", ContentFile(b"xyz"), cache_in_db=True)
+    manifest.refresh_from_db()
+    assert manifest.read() == b"xyz"
+
+
+@pytest.mark.django_db
+def test_admin_does_not_edit_the_copy(folder, rf, admin_user):
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    manifest = Manifest.with_content.get(folder=folder, filename="a.json")
+    model_admin = site._registry[Manifest]
+    request = rf.get("/")
+    request.user = admin_user
+    form_class = model_admin.get_form(request, manifest)
+    assert "cached_content" not in form_class.base_fields
+    # A file replaced in the admin has no copy
+    manifest.file = ContentFile(b'{"v": 2}', name="a.json")
+    model_admin.save_model(
+        request, manifest, SimpleNamespace(changed_data=["file"]), change=True
+    )
+    assert Manifest.with_content.get(pk=manifest.pk).cached_content is None
+
+
+@pytest.mark.django_db
+def test_deepcopy_takes_the_copy_from_the_file_it_stores(folder):
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    manifest = folder.find_file("a.json")
+    # A copy that is not (or no longer) that of the file in storage
+    Manifest.objects.filter(pk=manifest.pk).update(cached_content='{"v": 0}')
+    copy = manifest.deepcopy()
+    copy = Manifest.with_content.get(pk=copy.pk)
+    assert json.loads(copy.cached_content) == {"v": 1}
