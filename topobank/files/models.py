@@ -717,7 +717,8 @@ class Manifest(PermissionMixin, models.Model):
         # With all fields: an instance with deferred ones is saved as an update
         # of them, which it cannot be without a primary key
         copy = Manifest.with_content.get(pk=self.pk)
-        cached_content = copy.cached_content
+        # A file with a copy in the database gets one in the clone too
+        cache_in_db = copy.cached_content is not None
         copy.pk = None  # This will lead to the creation of a new instance on save
         copy.file = None
         copy.cached_content = None
@@ -733,14 +734,11 @@ class Manifest(PermissionMixin, models.Model):
         # Save to get a pk
         copy.save()
 
-        # Copy the actual data file; its size is known, storage need not be asked
+        # Copy the actual data file; its size is known, storage need not be
+        # asked. The copy of its content is made from the bytes stored, not
+        # taken from the original's, which may be that of a file since replaced
         with missing_file_guard(self), self.file.open(mode="rb") as file:
-            copy.save_file(file, size_bytes=self.size_bytes)
-
-        # ...and the copy of its content, which is the same
-        if cached_content is not None:
-            copy.cached_content = cached_content
-            copy.save(update_fields=["cached_content"])
+            copy.save_file(file, size_bytes=self.size_bytes, cache_in_db=cache_in_db)
 
         # Save again
         copy.save()

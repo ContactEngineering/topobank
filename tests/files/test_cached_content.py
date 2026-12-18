@@ -299,3 +299,14 @@ def test_admin_does_not_edit_the_copy(folder, rf, admin_user):
         request, manifest, SimpleNamespace(changed_data=["file"]), change=True
     )
     assert Manifest.with_content.get(pk=manifest.pk).cached_content is None
+
+
+@pytest.mark.django_db
+def test_deepcopy_takes_the_copy_from_the_file_it_stores(folder):
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    manifest = folder.find_file("a.json")
+    # A copy that is not (or no longer) that of the file in storage
+    Manifest.objects.filter(pk=manifest.pk).update(cached_content='{"v": 0}')
+    copy = manifest.deepcopy()
+    copy = Manifest.with_content.get(pk=copy.pk)
+    assert json.loads(copy.cached_content) == {"v": 1}
