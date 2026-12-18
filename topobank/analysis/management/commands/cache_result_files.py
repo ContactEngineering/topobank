@@ -16,23 +16,37 @@ copy. A file that is replaced while it is read keeps the new file's state.
 import logging
 from concurrent.futures import ThreadPoolExecutor
 
+from django.core.files.storage import default_storage
 from django.core.management.base import BaseCommand
 
 from topobank.analysis.models import WorkflowResult
 from topobank.files.missing import missing_file_guard
-from topobank.files.models import Manifest, content_for_db
+from topobank.files.models import Manifest, cached_content_max_bytes, content_for_db
 
 _log = logging.getLogger(__name__)
 
 DEFAULT_FILENAME_REGEX = r"^series-[0-9]+\.json$"
 
 
+#: Returned by `_read` for a file too large to be copied, which is not read
+TOO_LARGE = object()
+
+
 def _read(manifest):
-    """The content of `manifest`'s file in storage, or the exception reading
-    it raised."""
+    """The content of `manifest`'s file in storage, `TOO_LARGE` for a file
+    larger than a copy may be, or the exception reading it raised.
+
+    The size is checked before the file is read: storage backends like S3
+    download the whole object when it is opened."""
     try:
-        with missing_file_guard(manifest), manifest.file.open(mode="rb") as f:
-            return f.read()
+        with missing_file_guard(manifest):
+            size = manifest.size_bytes
+            if size is None:
+                size = default_storage.size(manifest.file.name)
+            if size > cached_content_max_bytes():
+                return TOO_LARGE
+            with manifest.file.open(mode="rb") as f:
+                return f.read(cached_content_max_bytes() + 1)
     except Exception as exc:  # noqa: BLE001 - reported per file, the rest goes on
         return exc
 
@@ -59,7 +73,8 @@ class Command(BaseCommand):
             "--limit",
             type=int,
             default=None,
-            help="Copy at most this many files.",
+            help="Copy at most this many files. Files that are skipped or cannot "
+            "be read do not count.",
         )
         parser.add_argument(
             "--batch-size",
@@ -105,15 +120,18 @@ class Command(BaseCommand):
         nb_copied = nb_skipped = nb_failed = 0
         last_pk = 0
         with ThreadPoolExecutor(max_workers=options["threads"]) as executor:
-            while limit is None or nb_copied + nb_skipped + nb_failed < limit:
+            while limit is None or nb_copied < limit:
                 size = batch_size
                 if limit is not None:
-                    size = min(size, limit - nb_copied - nb_skipped - nb_failed)
+                    size = min(size, limit - nb_copied)
                 batch = list(manifests.filter(pk__gt=last_pk)[:size])
                 if not batch:
                     break
                 last_pk = batch[-1].pk
                 for manifest, content in zip(batch, executor.map(_read, batch)):
+                    if content is TOO_LARGE:
+                        nb_skipped += 1
+                        continue
                     if isinstance(content, Exception):
                         _log.warning(
                             "Could not read manifest %s: %s", manifest.pk, content
@@ -125,9 +143,11 @@ class Command(BaseCommand):
                         nb_skipped += 1
                         continue
                     # Only if the file is still the one that was read: a file
-                    # stored meanwhile is confirmed anew (see `save_file`)
+                    # stored meanwhile is confirmed anew (see `save_file`), and
+                    # one being replaced has lost its reference first
                     nb_copied += Manifest.objects.filter(
                         pk=manifest.pk,
+                        file=manifest.file.name,
                         confirmed_at=manifest.confirmed_at,
                         cached_content__isnull=True,
                     ).update(cached_content=text)

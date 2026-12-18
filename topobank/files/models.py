@@ -52,22 +52,36 @@ def content_for_db(content, filename=None):
     gets none: if it is larger than `cached_content_max_bytes` or not UTF-8
     text.
 
-    `content` is bytes, a str, or a file object, which is read from its start
-    and rewound for whoever stores it.
+    `content` is bytes, a str, or a file object. A file object is read from its
+    start, at most one byte beyond the limit, and rewound for whoever stores
+    it; one that cannot be rewound gets no copy and is not read at all.
     """
+    max_bytes = cached_content_max_bytes()
     if hasattr(content, "read"):
-        size = getattr(content, "size", None)
-        if size is not None and size > cached_content_max_bytes():
+        try:
+            size = content.size
+        except (AttributeError, OSError, ValueError):
+            size = None
+        if size is not None and size > max_bytes:
             _log.warning(
                 "File '%s' (%d bytes) is larger than %d bytes; no copy of it is "
                 "kept in the database.",
                 filename,
                 size,
-                cached_content_max_bytes(),
+                max_bytes,
+            )
+            return None
+        seekable = getattr(content, "seekable", None)
+        if seekable is not None and not seekable():
+            _log.warning(
+                "File '%s' cannot be rewound; no copy of it is kept in the "
+                "database.",
+                filename,
             )
             return None
         content.seek(0)
-        data = content.read()
+        # A file larger than the limit is only read up to just beyond it
+        data = content.read(max_bytes + 1)
         content.seek(0)
     else:
         data = content
@@ -135,7 +149,8 @@ class ManifestSet(PermissionMixin, models.Model):
 
     def open_file(self, filename: str, mode: str = "r"):
         try:
-            manifest = self.files.get(filename=filename)
+            # With the copy of the content, which is read right away
+            manifest = self.files(manager="with_content").get(filename=filename)
         except Manifest.DoesNotExist:
             raise FileNotFoundError(
                 f"Manifest for file '{filename}' not found in folder"
@@ -172,12 +187,17 @@ class ManifestSet(PermissionMixin, models.Model):
         manifest.permissions = self.permissions
         manifest.folder = self
         manifest.kind = kind
-        if not created:
-            manifest.file.delete()
-        # Also clears the copy of a file this one replaces
-        manifest.cached_content = (
+        cached_content = (
             content_for_db(fobj, filename=filename) if cache_in_db else None
         )
+        if not created:
+            # The reference and the copy go with the file, in one update:
+            # should storing the new file fail, the manifest must neither point
+            # to the deleted file nor serve its content
+            manifest.file.delete(save=False)
+            manifest.cached_content = None
+            manifest.save(update_fields=["file", "cached_content"])
+        manifest.cached_content = cached_content
         manifest.file = fobj
         manifest.confirmed_at = timezone.now()
         manifest.save()
@@ -553,19 +573,35 @@ class Manifest(PermissionMixin, models.Model):
 
     def open(self, mode="rb"):
         """Open the file. A file with a copy in the database (`cached_content`)
-        is read from there, without a request to storage."""
-        if not any(c in mode for c in "wax+") and self.cached_content is not None:
+        is read from there, without a request to storage.
+
+        Opening it for writing drops the copy, which may then no longer be the
+        file's content; `save_file` replaces a file and its copy together.
+        """
+        self._cached_stream = None
+        if any(c in mode for c in "wax+"):
+            if self.pk is not None:
+                Manifest.objects.filter(pk=self.pk).update(cached_content=None)
+            self.cached_content = None
+        elif self.cached_content is not None:
             if "b" in mode:
-                return io.BytesIO(self.cached_content.encode("utf-8"))
+                self._cached_stream = io.BytesIO(self.cached_content.encode("utf-8"))
+                return self._cached_stream
             return io.StringIO(self.cached_content)
         file = self._file_or_raise()
         with missing_file_guard(self):
             return file.open(mode)
 
     def read(self, *args, **kwargs):
-        """The content of the file, as bytes (see `open`)."""
+        """Read from the file, as bytes, from where the last read stopped (see
+        `open`), as `FieldFile.read` does."""
         if self.cached_content is not None:
-            return io.BytesIO(self.cached_content.encode("utf-8")).read(*args, **kwargs)
+            stream = getattr(self, "_cached_stream", None)
+            if stream is None or stream.closed:
+                stream = self._cached_stream = io.BytesIO(
+                    self.cached_content.encode("utf-8")
+                )
+            return stream.read(*args, **kwargs)
         file = self._file_or_raise()
         with missing_file_guard(self):
             return file.read(*args, **kwargs)
@@ -628,6 +664,7 @@ class Manifest(PermissionMixin, models.Model):
         cached_content = (
             content_for_db(fobj, filename=self.filename) if cache_in_db else None
         )
+        self._cached_stream = None
         if self.file:
             # The reference goes with the file: should storing the new file
             # fail, the manifest must not keep pointing at a deleted one, nor

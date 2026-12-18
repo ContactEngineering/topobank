@@ -1,5 +1,6 @@
 """The copy of a file's content in the database (`Manifest.cached_content`)."""
 
+import io
 import json
 
 import pytest
@@ -129,3 +130,85 @@ def test_deepcopy_keeps_copy(folder):
     assert json.loads(a.cached_content) == {"v": 1}
     assert b.cached_content is None
     assert json.loads(b.read()) == {"v": 2}
+
+
+class _Unseekable:
+    """A stream that cannot be rewound."""
+
+    def __init__(self, data):
+        self._data = data
+
+    def read(self, n=-1):
+        return self._data
+
+    def seekable(self):
+        return False
+
+    def seek(self, *args):
+        raise OSError("not seekable")
+
+
+def test_content_for_db_does_not_read_what_cannot_be_rewound():
+    assert content_for_db(_Unseekable(b"abc")) is None
+
+
+def test_content_for_db_reads_at_most_one_byte_beyond_the_limit(settings):
+    settings.TOPOBANK_MANIFEST_CACHED_CONTENT_MAX_BYTES = 4
+
+    class Unsized(io.BytesIO):
+        sizes = []
+
+        def read(self, n=-1):
+            self.sizes.append(n)
+            return super().read(n)
+
+    f = Unsized(b"0123456789")
+    assert content_for_db(f) is None
+    assert Unsized.sizes == [5]
+    assert f.read() == b"0123456789"  # rewound for whoever stores it
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_failed_replacement_does_not_serve_the_old_copy(folder, mocker):
+    """Outside a transaction, as in a worker: the old reference and its copy are
+    gone before the new file is stored."""
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    mocker.patch(
+        "django.core.files.storage.FileSystemStorage._save",
+        side_effect=OSError("storage is down"),
+    )
+    with pytest.raises(OSError):
+        folder.save_json("a.json", {"v": 2}, cache_in_db=True)
+    manifest = Manifest.with_content.get(folder=folder, filename="a.json")
+    assert manifest.cached_content is None
+
+
+@pytest.mark.django_db
+def test_opening_for_writing_drops_the_copy(folder):
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    manifest = folder.find_file("a.json")
+    with manifest.open("wb") as f:
+        f.write(b'{"v": 2}')
+    assert Manifest.with_content.get(pk=manifest.pk).cached_content is None
+    assert json.loads(Manifest.objects.get(pk=manifest.pk).read()) == {"v": 2}
+
+
+@pytest.mark.django_db
+def test_reads_continue_where_the_last_stopped(folder):
+    folder.save_file("a.txt", "der", ContentFile(b"abc"), cache_in_db=True)
+    manifest = folder.find_file("a.txt")
+    assert manifest.read(1) == b"a"
+    assert manifest.read(1) == b"b"
+    assert manifest.read() == b"c"
+    assert manifest.read(1) == b""
+    # Opening starts from the beginning again
+    manifest.open("rb")
+    assert manifest.read() == b"abc"
+
+
+@pytest.mark.django_db
+def test_reading_from_a_folder_is_one_query(folder):
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    with CaptureQueriesContext(connection) as queries:
+        assert folder.read_json("a.json") == {"v": 1}
+    assert len(queries) == 1
