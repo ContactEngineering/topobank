@@ -206,9 +206,10 @@ class AnalysisController:
         """
         Get the latest analyses.
 
-        Deprecated results (computed from data that has changed since) are
-        left out unless `include_deprecated` is set: without them, their
-        subjects count as missing and are computed again.
+        Outdated results (computed from data that has changed since, see
+        `WorkflowResult.outdated_q`) are left out unless `include_deprecated`
+        is set: without them, their subjects count as missing and are computed
+        again.
 
         `latest_first` is the ordering that decides which analysis of a
         subject is the latest one; by default the one started last.
@@ -233,7 +234,7 @@ class AnalysisController:
             workflow_name=self._workflow.name
         )
         if not include_deprecated:
-            query &= Q(deprecation_time__isnull=True)
+            query &= WorkflowResult.current_q()
 
         # Query for subjects
         if self._subjects is not None and len(self._subjects):

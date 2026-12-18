@@ -11,7 +11,7 @@ from SurfaceTopography.IO.DZI import write_dzi
 
 from .files import PYRAMID_FILENAME
 from .kinds import UnsupportedChannelError, adapter_of_data
-from .schemas import DETREND_MODES
+from .schemas import GLOBAL_DETREND_MODES
 
 
 def visualization_topography(st_topo, detrend_mode, visualization_detrend_mode):
@@ -23,8 +23,9 @@ def visualization_topography(st_topo, detrend_mode, visualization_detrend_mode):
     gradient, so a deployment can remove tilt (or curvature) from the images
     through ``TOPOBANK_VISUALIZATION_DETREND_MODE`` even when the
     measurement's own ``detrend_mode`` keeps it. A measurement that is
-    already detrended at least that far is shown as it is. Analyses and the
-    squeezed datafile are unaffected.
+    already detrended at least that far is shown as it is, and so is one whose
+    scan lines are aligned, which leaves no tilt across the scan. Analyses and
+    the squeezed datafile are unaffected.
 
     Parameters
     ----------
@@ -43,12 +44,21 @@ def visualization_topography(st_topo, detrend_mode, visualization_detrend_mode):
     mode = visualization_detrend_mode
     if mode is None:
         return st_topo
-    if mode not in DETREND_MODES:
+    # The scan line modes are a correction of a measurement, not a
+    # visualization
+    if mode not in GLOBAL_DETREND_MODES:
         raise ValueError(
-            f"TOPOBANK_VISUALIZATION_DETREND_MODE must be one of {list(DETREND_MODES)} "
-            f"or None, not '{mode}'."
+            "TOPOBANK_VISUALIZATION_DETREND_MODE must be one of "
+            f"{list(GLOBAL_DETREND_MODES)} or None, not '{mode}'."
         )
-    if DETREND_MODES.index(mode) <= DETREND_MODES.index(detrend_mode):
+    if detrend_mode not in GLOBAL_DETREND_MODES:
+        if st_topo.dim == 2:
+            # An aligned map is shown as it is
+            return st_topo
+        # A line scan is read with tilt removed instead (see
+        # `readers.read_topography`), and treated like one set to that
+        detrend_mode = "height"
+    if GLOBAL_DETREND_MODES.index(mode) <= GLOBAL_DETREND_MODES.index(detrend_mode):
         return st_topo
     return st_topo.detrend(detrend_mode=mode)
 

@@ -14,9 +14,9 @@ import pytest
 from topobank.analysis import models as analysis_models
 from topobank.analysis.models import RESULT_FILE_BASENAME, Workflow, WorkflowResult
 from topobank.analysis.tasks import execute_workflow
-from topobank.supplib.dict import store_split_dict
 from topobank.files.models import ManifestSet
 from topobank.manager.models import Topography
+from topobank.supplib.dict import store_split_dict
 from topobank.testing.factories import TopographyAnalysisFactory
 
 
@@ -262,3 +262,35 @@ def test_non_finite_values_are_stored_when_first_read(test_workflow):
         metadata = analysis.result_metadata
     assert metadata["large"] == math.inf
     assert metadata["small"] == -math.inf
+
+
+@pytest.mark.django_db
+def test_a_run_submitted_again_meanwhile_records_nothing(
+    two_topos, test_workflow, monkeypatch
+):
+    """A resubmission while the run computes takes the row over: the old run,
+    computed for the data as it was, writes neither its result file nor the
+    row, which stays the new run's."""
+    analysis = _pending_analysis(Topography.objects.first(), "topobank.testing.test")
+    resubmission = str(uuid.uuid4())
+
+    def submitted_again_meanwhile(self, analysis, progress_recorder=None, timer=None):
+        row = WorkflowResult.objects.get(pk=analysis.pk)
+        row.set_pending_state()
+        WorkflowResult.objects.filter(pk=analysis.pk).update(task_id=resubmission)
+        return {"name": "Stale", "xunit": "m", "series": []}
+
+    monkeypatch.setattr(
+        test_workflow.implementation,
+        "topography_implementation",
+        submitted_again_meanwhile,
+    )
+
+    execute_workflow.apply(args=(analysis.id,))
+
+    analysis = WorkflowResult.objects.get(pk=analysis.pk)
+    assert analysis.task_state == WorkflowResult.PENDING
+    assert str(analysis.task_id) == resubmission
+    assert analysis.task_end_time is None
+    assert analysis.stored_result_metadata is None
+    assert not analysis.folder.exists(f"{RESULT_FILE_BASENAME}.json")

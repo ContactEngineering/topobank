@@ -27,6 +27,17 @@ def _remove_notifications(instance):
 
 @receiver(pre_delete, sender=Topography)
 def pre_delete_topography(sender, instance, using, **kwargs):
+    # Lock the dataset, then the measurement, before anything else touches
+    # the measurement's row: removing its files sets its file references to
+    # NULL, and the dataset's version is incremented afterwards (see
+    # `topobank.analysis.signals`). Taking the locks in the order every other
+    # writer takes them keeps a deletion from deadlocking with them. Django
+    # deletes in a transaction, also for querysets and cascades.
+    surface = instance._lock_with_dataset()
+    if surface is not None:
+        # The dataset the row is in, which may differ from the one cached on a
+        # stale instance: what the deletion does next refers to this one
+        instance.surface = surface
     _remove_notifications(instance)
     instance.remove_files()
 
@@ -64,21 +75,32 @@ def update_search_vector_on_topography_save(
     if created or _searchable_fields_changed(
         update_fields, _TOPOGRAPHY_SEARCH_FIELDS
     ):
-        _update_parent_search_vector(instance)
+        _update_parent_search_vector(instance, persisted=True)
 
 
 @receiver(post_delete, sender=Topography)
 def update_search_vector_on_topography_delete(sender, instance, using, **kwargs):
-    _update_parent_search_vector(instance)
+    # The row is gone; `pre_delete_topography` set the dataset it was in
+    _update_parent_search_vector(instance, persisted=False)
 
 
-def _update_parent_search_vector(topography):
-    try:
-        surface = topography.surface
-    except Surface.DoesNotExist:
-        # Parent is being deleted along with its topographies
-        return
+def _update_parent_search_vector(topography, persisted):
+    """Index the dataset of `topography` anew. With `persisted`, the dataset
+    the row is in, not the one cached on the instance, which may be stale: a
+    stale dataset is no dataset this change concerns, and updating it would
+    lock it out of order (see `Topography._lock_with_dataset`)."""
+    surface_id = None
+    if persisted:
+        surface_id = (
+            Topography.all_objects.filter(pk=topography.pk)
+            .values_list("surface_id", flat=True)
+            .first()
+        )
+    if surface_id is None:
+        surface_id = topography.surface_id
+    surface = Surface.all_objects.filter(pk=surface_id).first()
     if surface is not None:
+        # None where the dataset is deleted along with its measurements
         surface.update_search_vector()
 
 
@@ -95,7 +117,7 @@ def update_search_vector_on_topography_tags_change(
     sender, instance, action, reverse, **kwargs
 ):
     if action in ("post_add", "post_remove", "post_clear") and not reverse:
-        _update_parent_search_vector(instance)
+        _update_parent_search_vector(instance, persisted=True)
 
 
 @receiver(post_delete, sender=ZipContainer)

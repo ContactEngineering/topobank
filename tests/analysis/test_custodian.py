@@ -3,8 +3,9 @@ Functional tests for the analysis custodian (``topobank.analysis.custodian``).
 
 The ``periodic_cleanup`` task does three things:
 
-1. Hard-deletes deprecated, unnamed workflow results that have a subject and
-   whose ``deprecation_time`` is older than ``TOPOBANK_ANALYSIS_DELETE_DELAY``.
+1. Hard-deletes unnamed workflow results that have a subject and are out of
+   date, or whose ``deprecation_time`` is older than
+   ``TOPOBANK_ANALYSIS_DELETE_DELAY`` (with or without a subject left).
 2. Hard-deletes soft-deleted workflow results whose ``deleted_at`` is older
    than ``TOPOBANK_DELETE_DELAY`` — regardless of ``name`` or subject links.
 3. Marks workflow results that are stuck in the ``PENDING`` state (no Celery
@@ -103,6 +104,53 @@ def test_deletes_deprecated_result_linked_only_through_surfaces():
 
     assert not WorkflowResult.objects.filter(pk=analysis.pk).exists()
     assert WorkflowResult.objects.filter(pk=other.pk).exists()
+
+
+@pytest.mark.django_db
+def test_deletes_set_result_whose_last_dataset_was_deleted_for_good():
+    # Deleting the last dataset of a surface-set result marks it deprecated
+    # and removes its last link; it has no subject left, and is still reaped
+    analysis = TopographyAnalysisFactory()
+    surface = analysis.subject_topography.surface
+    analysis.surfaces.set([surface])
+    _set_unmanaged_fields(analysis, subject_topography=None)
+
+    surface.delete()
+    analysis.refresh_from_db()
+    assert analysis.deprecation_time is not None
+    assert not analysis.surfaces.exists()
+    _set_unmanaged_fields(
+        analysis,
+        deprecation_time=timezone.now()
+        - settings.TOPOBANK_ANALYSIS_DELETE_DELAY
+        - datetime.timedelta(days=1),
+    )
+
+    periodic_cleanup()
+
+    assert not WorkflowResult.objects.filter(pk=analysis.pk).exists()
+
+
+@pytest.mark.django_db
+def test_keeps_named_set_result_whose_last_dataset_was_deleted_for_good():
+    analysis = TopographyAnalysisFactory()
+    surface = analysis.subject_topography.surface
+    analysis.surfaces.set([surface])
+    _set_unmanaged_fields(
+        analysis, subject_topography=None, name="my-saved-analysis"
+    )
+
+    surface.delete()
+    _set_unmanaged_fields(
+        analysis,
+        deprecation_time=timezone.now()
+        - settings.TOPOBANK_ANALYSIS_DELETE_DELAY
+        - datetime.timedelta(days=1),
+    )
+
+    periodic_cleanup()
+
+    assert WorkflowResult.objects.filter(pk=analysis.pk).exists()
 
 
 @pytest.mark.django_db
@@ -376,3 +424,58 @@ def test_horizon_does_not_touch_started_or_undispatched_rows():
 def test_cleanup_on_empty_database_is_noop():
     periodic_cleanup()
     assert WorkflowResult.objects.count() == 0
+
+
+# ---------------------------------------------------------------------------
+# Cleanup of outdated results, by their data versions (#1469)
+# ---------------------------------------------------------------------------
+
+
+def _data_changed(topography, ago):
+    """A new version of the measurement's data, made `ago` ago."""
+    from django.db.models import F
+
+    from topobank.manager.models import Topography
+
+    Topography.objects.filter(pk=topography.pk).update(
+        data_version=F("data_version") + 1, data_changed_at=timezone.now() - ago
+    )
+
+
+@pytest.mark.django_db
+def test_deletes_result_outdated_long_ago():
+    analysis = TopographyAnalysisFactory()
+    _data_changed(
+        analysis.subject_topography,
+        settings.TOPOBANK_ANALYSIS_DELETE_DELAY + datetime.timedelta(days=1),
+    )
+    assert WorkflowResult.objects.get(pk=analysis.pk).is_outdated
+
+    periodic_cleanup()
+
+    assert not WorkflowResult.objects.filter(pk=analysis.pk).exists()
+
+
+@pytest.mark.django_db
+def test_keeps_recently_outdated_result():
+    analysis = TopographyAnalysisFactory()
+    _data_changed(analysis.subject_topography, datetime.timedelta(days=1))
+
+    periodic_cleanup()
+
+    assert WorkflowResult.objects.filter(pk=analysis.pk).exists()
+
+
+@pytest.mark.django_db
+def test_keeps_result_computed_after_the_data_changed_long_ago():
+    """A long-ago change outdates only what was computed before it."""
+    topography = TopographyAnalysisFactory().subject_topography
+    _data_changed(
+        topography, settings.TOPOBANK_ANALYSIS_DELETE_DELAY + datetime.timedelta(days=1)
+    )
+    current = TopographyAnalysisFactory(subject_topography=topography)
+    assert not current.is_outdated
+
+    periodic_cleanup()
+
+    assert WorkflowResult.objects.filter(pk=current.pk).exists()

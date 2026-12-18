@@ -7,7 +7,11 @@ from SurfaceTopography import read_topography as read_file
 from SurfaceTopography.IO import ReaderBase
 from SurfaceTopography.Metadata import InstrumentParametersModel
 
-from .schemas import FILL_UNDEFINED_DATA_MODE_NOFILLING, InspectionParameters
+from .schemas import (
+    FILL_UNDEFINED_DATA_MODE_NOFILLING,
+    SCAN_LINE_DETREND_MODES,
+    InspectionParameters,
+)
 
 #
 # Reading
@@ -68,8 +72,11 @@ def read_topography(
     what the file lacks.
 
     apply_filters: bool, optional
-        If True (default), the instance is detrended and corrected for
-        missing artifacts according to the saved parameters.
+        If True (default), undefined data is filled in and the instance is
+        detrended according to the saved parameters. A scan line detrend mode
+        (`SCAN_LINE_DETREND_MODES`) aligns the scan lines first, then fills in
+        undefined data and subtracts the mean height; a line scan, which has
+        no scan lines to align, is detrended for tilt ("height") instead.
         (Default: True)
     with_instrument_info: bool, optional
         If True (default), the measurement's instrument information replaces the
@@ -102,12 +109,31 @@ def read_topography(
         ),
     )
     if apply_filters:
+        detrend_mode = params.detrend_mode
+        if detrend_mode in SCAN_LINE_DETREND_MODES:
+            if topo.dim == 2:
+                # Alignment comes first: it levels each line on its defined
+                # points only, so that filling in undefined data interpolates
+                # from aligned neighbours rather than carrying the offsets
+                # between lines into the gaps. What is left of a trend after
+                # it is the mean height.
+                topo = topo.scan_line_align(
+                    direction=detrend_mode.removeprefix("scan-line-"),
+                    mode="median",
+                    degree=1,
+                )
+                detrend_mode = "center"
+            else:
+                # The API refuses these modes for line scans; one that has it
+                # nevertheless (e.g. not yet inspected when it was set, or
+                # imported) is detrended for the tilt of its single line
+                detrend_mode = "height"
         if (
             params.fill_undefined_data_mode != FILL_UNDEFINED_DATA_MODE_NOFILLING
             and topo.is_uniform
         ):
             topo = topo.interpolate_undefined_data(params.fill_undefined_data_mode)
-        topo = topo.detrend(detrend_mode=params.detrend_mode)
+        topo = topo.detrend(detrend_mode=detrend_mode)
     return topo
 
 

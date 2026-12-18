@@ -137,13 +137,39 @@ def test_deleting_or_restoring_a_measurement_outdates_dataset_analyses(test_work
     topo = Topography1DFactory(surface=surface)
     Topography1DFactory(surface=surface)
     average = SurfaceAnalysisFactory(subject_surface=surface)
+    assert not WorkflowResult.objects.get(pk=average.pk).is_outdated
 
     topo.lazy_delete(deleted_by=user)
-    assert WorkflowResult.objects.get(pk=average.pk).deprecation_time is not None
+    assert WorkflowResult.objects.get(pk=average.pk).is_outdated
 
-    WorkflowResult.objects.filter(pk=average.pk).update(deprecation_time=None)
+    # Computed again, without the measurement
+    average = WorkflowResult.objects.get(pk=average.pk)
+    average.record_data_versions()
+    average.save(update_fields=["subject_data_version"])
+    assert not WorkflowResult.objects.get(pk=average.pk).is_outdated
+
     _reload(topo).restore()
-    assert WorkflowResult.objects.get(pk=average.pk).deprecation_time is not None
+    assert WorkflowResult.objects.get(pk=average.pk).is_outdated
+
+
+@pytest.mark.django_db
+def test_restoring_a_dataset_leaves_the_analyses_restored_with_it_current(
+    test_workflow,
+):
+    """Its data cannot have changed while it was deleted."""
+    user = UserFactory()
+    surface = SurfaceFactory(created_by=user)
+    topo = Topography1DFactory(surface=surface)
+    average = SurfaceAnalysisFactory(subject_surface=surface)
+    analysis = TopographyAnalysisFactory(subject_topography=topo)
+
+    surface.lazy_delete(deleted_by=user)
+    _reload(surface).restore()
+
+    for result in (average, analysis):
+        result = WorkflowResult.objects.get(pk=result.pk)
+        assert result.deleted_at is None
+        assert not result.is_outdated
 
 
 @pytest.mark.django_db
