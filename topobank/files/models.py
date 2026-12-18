@@ -14,7 +14,7 @@ from django.core.exceptions import SuspiciousFileOperation
 from django.core.files.base import ContentFile, File
 from django.core.files.storage import default_storage
 from django.db import models, transaction
-from django.db.models import Q, Value
+from django.db.models import Case, F, Q, Value, When
 from django.db.models.functions import Coalesce
 from django.dispatch import Signal
 from django.utils import timezone
@@ -593,13 +593,25 @@ class Manifest(PermissionMixin, models.Model):
         is read from there, without a request to storage.
 
         Opening it for writing drops the copy, which may then no longer be the
-        file's content; `save_file` replaces a file and its copy together.
+        file's content, and confirms the file anew, so that a copy made of what
+        was read before (`cache_result_files`) is not stored. Writers should
+        use `save_file`, which replaces a file and its copy together.
         """
         self._cached_stream = None
         if any(c in mode for c in "wax+"):
+            now = timezone.now()
             if self.pk is not None:
-                Manifest.objects.filter(pk=self.pk).update(cached_content=None)
+                Manifest.objects.filter(pk=self.pk).update(
+                    cached_content=None,
+                    # A file that was not confirmed is not by being written
+                    confirmed_at=Case(
+                        When(confirmed_at__isnull=False, then=Value(now)),
+                        default=F("confirmed_at"),
+                    ),
+                )
             self.cached_content = None
+            if self.confirmed_at is not None:
+                self.confirmed_at = now
         elif self.cached_content is not None:
             stream = io.BytesIO(self.cached_content.encode("utf-8"))
             if "b" not in mode:

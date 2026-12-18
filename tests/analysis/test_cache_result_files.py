@@ -126,3 +126,29 @@ def test_the_size_is_that_of_the_file_in_storage(settings, mocker):
     call_command("cache_result_files")
 
     storage_open.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_a_file_opened_for_writing_while_read_gets_no_copy(mocker):
+    from topobank.analysis.management.commands import cache_result_files
+
+    analysis = TopographyAnalysisFactory()
+    analysis.folder.save_json("series-0.json", {"x": [1]})
+    content_for_db = cache_result_files.content_for_db
+
+    def write_then_copy(content, filename=None):
+        # A writer replaces the file in place after it was read
+        manifest = Manifest.objects.get(folder=analysis.folder, filename=filename)
+        with manifest.open("wb") as f:
+            f.write(b'{"x": [2]}')
+        return content_for_db(content, filename=filename)
+
+    mocker.patch.object(cache_result_files, "content_for_db", write_then_copy)
+
+    call_command("cache_result_files", "--threads", "1")
+
+    manifest = Manifest.with_content.get(
+        folder=analysis.folder, filename="series-0.json"
+    )
+    assert manifest.cached_content is None
+    assert json.loads(manifest.read()) == {"x": [2]}
