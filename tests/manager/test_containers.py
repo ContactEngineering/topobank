@@ -19,7 +19,7 @@ import topobank
 from topobank.files.models import Manifest
 from topobank.manager.export_zip import export_container_zip
 from topobank.manager.import_zip import import_container_zip, load_container_metadata
-from topobank.manager.models import Surface, Topography
+from topobank.manager.models import Surface, Tag, Topography
 from topobank.testing.factories import (
     PropertyFactory,
     SurfaceFactory,
@@ -787,3 +787,109 @@ def test_import_rejects_yaml_aliases():
     with zipfile.ZipFile(filename) as zf:
         assert zf.getinfo("meta.yml").file_size < 10_000
     _import_fails(filename, "aliases")
+
+
+#
+# Values the database bounds. The import builds its objects straight from the
+# metadata, without the serializers that check an upload, so a value too long
+# for its column used to fail in the database halfway through the import. The
+# limits come from the models, so the tests follow them if they change.
+#
+
+
+def _max_length(model, field):
+    return model._meta.get_field(field).max_length
+
+
+# Each `_set_*` puts `value` into one field of the first dataset or measurement
+
+
+def _set_surface_name(meta, value):
+    meta["surfaces"][0]["name"] = value
+
+
+def _set_category(meta, value):
+    meta["surfaces"][0]["category"] = value
+
+
+def _set_surface_tag(meta, value):
+    meta["surfaces"][0]["tags"] = [value]
+
+
+def _set_measurement_tag(meta, value):
+    meta["surfaces"][0]["topographies"][0]["tags"] = [value]
+
+
+def _set_instrument_name(meta, value):
+    meta["surfaces"][0]["topographies"][0]["instrument"] = {"name": value}
+
+
+def _set_measurement_name(meta, value):
+    meta["surfaces"][0]["topographies"][0]["name"] = value
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "change, value, match",
+    # One character over each limit, or a value the column does not allow
+    [
+        (
+            _set_surface_name,
+            lambda: "s" * (_max_length(Surface, "name") + 1),
+            "dataset name",
+        ),
+        # The column holds three characters: `exp`, `sim` or `dum`
+        (_set_category, lambda: "experimental", "category"),
+        (
+            _set_surface_tag,
+            lambda: "t" * (_max_length(Tag, "name") + 1),
+            "tag",
+        ),
+        (
+            _set_measurement_tag,
+            lambda: "t" * (_max_length(Tag, "name") + 1),
+            "tag",
+        ),
+        (
+            _set_instrument_name,
+            lambda: "i" * (_max_length(Topography, "instrument_name") + 1),
+            "instrument name",
+        ),
+        # The name of a measurement names its data file, in the database and
+        # in storage, so it is held to what an attachment's name is
+        (
+            _set_measurement_name,
+            lambda: "m" * (_max_length(Manifest, "filename") + 1),
+            "not a valid measurement name",
+        ),
+        # A path out of the measurement's folder in storage
+        (_set_measurement_name, lambda: "../m.txt", "not a valid measurement name"),
+    ],
+)
+def test_import_rejects_metadata_the_database_cannot_hold(change, value, match):
+    # Refused with a ValueError before anything is created (`_import_fails`
+    # checks both), not with a DataError from the database halfway through
+    filename = _rewrite_index(
+        _container_with_attachments([("a.txt", b"a")]),
+        lambda meta: change(meta, value()),
+    )
+    _import_fails(filename, match)
+
+
+@pytest.mark.django_db
+def test_import_accepts_metadata_at_the_database_limits():
+    # Exactly at each limit fits the column, so the checks must not be off by
+    # one; the import then succeeds
+    def at_the_limits(meta):
+        _set_surface_name(meta, "s" * _max_length(Surface, "name"))
+        _set_surface_tag(meta, "t" * _max_length(Tag, "name"))
+        _set_instrument_name(meta, "i" * _max_length(Topography, "instrument_name"))
+        _set_measurement_name(meta, "m" * _max_length(Manifest, "filename"))
+
+    filename = _rewrite_index(_container_with_attachments([]), at_the_limits)
+    try:
+        with zipfile.ZipFile(filename, mode="r") as zf:
+            (imported,) = import_container_zip(zf, UserFactory())
+    finally:
+        os.remove(filename)
+    assert imported.name == "s" * _max_length(Surface, "name")

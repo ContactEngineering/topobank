@@ -29,7 +29,7 @@ from .container_schema import (
     ContainerMeta,
     TopographyMeta,
 )
-from .models import Surface, Topography
+from .models import Surface, Tag, Topography
 
 #: Ceiling on the size of the metadata file of a container
 MAX_METADATA_BYTES = 10 * 1024**2
@@ -178,6 +178,54 @@ def check_references(meta, surface_zip):
             f"The files the archive names are larger than "
             f"{format_bytes_binary(max_bytes)} together."
         )
+
+
+def check_database_limits(surface_meta):
+    """
+    Check the values of a surface in a container that the database bounds,
+    before importing any: the import builds its objects from the metadata
+    directly, so nothing else checks them before the database refuses them.
+    The limits are read from the model fields.
+
+    Parameters
+    ----------
+    surface_meta : SurfaceMeta
+        Validated metadata of the surface.
+
+    Raises
+    ------
+    ValueError
+        If a value does not fit its database field.
+    """
+
+    def max_length(model, field):
+        return model._meta.get_field(field).max_length
+
+    def check_length(value, model, field, what):
+        if value is not None and len(value) > max_length(model, field):
+            raise ValueError(
+                f"A {what} is longer than {max_length(model, field)} characters."
+            )
+
+    check_length(surface_meta.name, Surface, "name", "dataset name")
+    categories = {value for value, _ in Surface._meta.get_field("category").choices}
+    if surface_meta.category is not None and surface_meta.category not in categories:
+        raise ValueError(
+            f"Dataset '{surface_meta.name}' has the unknown category "
+            f"'{surface_meta.category}'."
+        )
+    tags = list(surface_meta.tags)
+    for topo_meta in surface_meta.topographies:
+        tags += topo_meta.tags
+        # The name of a measurement names its data file in storage
+        if not is_folder_filename(topo_meta.name):
+            raise ValueError(f"'{topo_meta.name[:80]}' is not a valid measurement name.")
+        if topo_meta.instrument is not None:
+            check_length(
+                topo_meta.instrument.name, Topography, "instrument_name", "instrument name"
+            )
+    for tag in tags:
+        check_length(tag, Tag, "name", "tag")
 
 
 def check_measurements(surface_meta, surface_zip):
@@ -416,6 +464,7 @@ def import_container_zip(
 
     # Nothing is created for a container with a file that is not acceptable
     for surface_meta in meta.surfaces:
+        check_database_limits(surface_meta)
         check_measurements(surface_meta, surface_zip)
         check_attachments(surface_meta, surface_zip)
     check_references(meta, surface_zip)
