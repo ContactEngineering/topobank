@@ -560,6 +560,49 @@ def _declare_size(filename, name, size):
     open(filename, "wb").write(bytes(data))
 
 
+def _referenced_files(filename):
+    """Names of the files the metadata of the container refers to, once for
+    each reference."""
+    with zipfile.ZipFile(filename) as zf:
+        meta = json.loads(zf.read("index.json"))
+    names = []
+    for surface in meta["surfaces"]:
+        names += [a["file"] for a in surface.get("attachments") or []]
+        for topography in surface["topographies"]:
+            names.append(topography["datafile"]["original"])
+            names += [a["file"] for a in topography.get("attachments") or []]
+    return names
+
+
+def _read_total(filename):
+    """Size of the files the import reads: the metadata and every file it
+    refers to."""
+    with zipfile.ZipFile(filename) as zf:
+        return zf.getinfo("index.json").file_size + sum(
+            zf.getinfo(name).file_size for name in _referenced_files(filename)
+        )
+
+
+def _rewrite_index(filename, change):
+    """Copy of the container with `change` applied to its parsed index.json."""
+    with zipfile.ZipFile(filename) as zf:
+        meta = json.loads(zf.read("index.json"))
+    change(meta)
+    return _replace_members(filename, {"index.json": json.dumps(meta).encode()})
+
+
+def _container_with_measurements(nb_measurements, nb_surfaces=1):
+    """Exported container of datasets with this many measurements each."""
+    user = UserFactory()
+    surfaces = []
+    for _ in range(nb_surfaces):
+        surface = SurfaceFactory(created_by=user)
+        for _ in range(nb_measurements):
+            Topography1DFactory(surface=surface)
+        surfaces.append(surface)
+    return _export_to_tempfile(surfaces)
+
+
 @pytest.mark.django_db
 def test_import_rejects_a_high_ratio_measurement(settings):
     settings.TOPOBANK_MAX_MEASUREMENT_UPLOAD_BYTES = 1024**2
@@ -604,9 +647,7 @@ def test_import_rejects_metadata_too_large():
 @pytest.mark.django_db
 def test_import_rejects_an_archive_too_large(settings):
     filename = _container_with_attachments([("a.txt", b"a" * 100)])
-    with zipfile.ZipFile(filename) as zf:
-        total = sum(info.file_size for info in zf.infolist())
-    settings.TOPOBANK_MAX_CONTAINER_IMPORT_BYTES = total - 1
+    settings.TOPOBANK_MAX_CONTAINER_IMPORT_BYTES = _read_total(filename) - 1
     _import_fails(filename, "larger than")
 
 
@@ -614,9 +655,9 @@ def test_import_rejects_an_archive_too_large(settings):
 def test_import_accepts_an_archive_at_the_limits(settings):
     filename = _container_with_attachments([("a.txt", b"a" * 100)])
     with zipfile.ZipFile(filename) as zf:
-        total = sum(info.file_size for info in zf.infolist())
         measurement = zf.getinfo(_measurement_name(filename)).file_size
-    settings.TOPOBANK_MAX_CONTAINER_IMPORT_BYTES = total
+    settings.TOPOBANK_MAX_CONTAINER_IMPORT_BYTES = _read_total(filename)
+    settings.TOPOBANK_MAX_MEASUREMENTS_PER_IMPORT = 1
     settings.TOPOBANK_MAX_MEASUREMENT_UPLOAD_BYTES = measurement
     try:
         with zipfile.ZipFile(filename, mode="r") as zf:
@@ -652,3 +693,53 @@ def test_import_of_a_damaged_archive_leaves_no_files_in_storage():
         _import_fails(filename, "damaged")
     assert stored
     assert not [name for name in stored if storage.exists(name)]
+
+
+@pytest.mark.django_db
+def test_import_rejects_a_measurement_file_named_twice():
+    # Stored once for each time it is named, but in the archive only once
+    filename = _container_with_measurements(2)
+
+    def name_the_first_file_twice(meta):
+        first, second = meta["surfaces"][0]["topographies"]
+        second["datafile"]["original"] = first["datafile"]["original"]
+
+    _import_fails(_rewrite_index(filename, name_the_first_file_twice),
+                  "more than once")
+
+
+@pytest.mark.django_db
+def test_import_rejects_an_attachment_naming_a_measurement_file():
+    filename = _container_with_attachments([("a.txt", b"a")])
+
+    def point_attachment_at_measurement(meta):
+        surface = meta["surfaces"][0]
+        surface["attachments"][0]["file"] = (
+            surface["topographies"][0]["datafile"]["original"]
+        )
+
+    _import_fails(_rewrite_index(filename, point_attachment_at_measurement),
+                  "more than once")
+
+
+@pytest.mark.django_db
+def test_import_rejects_too_many_measurements(settings):
+    settings.TOPOBANK_MAX_MEASUREMENTS_PER_IMPORT = 3
+    # Counted over all datasets of the archive
+    filename = _container_with_measurements(2, nb_surfaces=2)
+    _import_fails(filename, "at most 3")
+
+
+@pytest.mark.django_db
+def test_import_counts_only_the_files_it_reads(settings):
+    # Files the metadata does not refer to are never read
+    filename = _container_with_attachments([])
+    with zipfile.ZipFile(filename, "a", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("unread.bin", bytes(1024**2))
+    settings.TOPOBANK_MAX_CONTAINER_IMPORT_BYTES = _read_total(filename)
+    try:
+        with zipfile.ZipFile(filename, mode="r") as zf:
+            (imported,) = import_container_zip(zf, UserFactory())
+    finally:
+        os.remove(filename)
+    assert imported.topography_set.count() == 1

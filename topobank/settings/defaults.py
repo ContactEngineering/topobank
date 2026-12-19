@@ -16,9 +16,14 @@ TOPOBANK_MAX_ATTACHMENT_UPLOAD_BYTES = 100 * 1024**2
 #: Ceiling on attachments per dataset; bounds the unpaginated listing.
 TOPOBANK_MAX_ATTACHMENTS_PER_SURFACE = 200
 
-#: Ceiling on the uncompressed size of all files in a container archive that
-#: is imported (each file is also held to its own upload ceiling).
+#: Ceiling on the uncompressed size of the files an import of a container
+#: archive reads: its metadata and the files it names (each file is also held
+#: to its own upload ceiling).
 TOPOBANK_MAX_CONTAINER_IMPORT_BYTES = 20 * 1024**3
+
+#: Ceiling on the number of measurements an import of a container archive
+#: creates, over all of its datasets.
+TOPOBANK_MAX_MEASUREMENTS_PER_IMPORT = 1000
 
 #: Stored type for an attachment that is not previewable. Opaque on purpose: a
 #: bare presigned GET serves from the bucket origin, where an inline ``.html``

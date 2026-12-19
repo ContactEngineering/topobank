@@ -17,6 +17,7 @@ from ..files.upload import (
     format_bytes_binary,
     max_attachments_per_surface,
     max_container_import_bytes,
+    max_measurements_per_import,
     max_upload_bytes,
     storage_content_type,
 )
@@ -57,19 +58,25 @@ def load_container_metadata(surface_zip, unsafe_yaml_loader=False) -> ContainerM
     ContainerMeta
         The validated container metadata.
     """
+    name = _metadata_filename(surface_zip)
+    if surface_zip.getinfo(name).file_size > MAX_METADATA_BYTES:
+        raise ValueError(
+            f"{name} is larger than {format_bytes_binary(MAX_METADATA_BYTES)}."
+        )
+    with surface_zip.open(name, mode="r") as f:
+        if name == CONTAINER_METADATA_FILENAME:
+            return ContainerMeta.model_validate_json(f.read())
+        yaml_loader = yaml.full_load if unsafe_yaml_loader else yaml.safe_load
+        return ContainerMeta.model_validate(yaml_loader(f))
+
+
+def _metadata_filename(surface_zip):
+    """Name of the metadata file of a container archive: ``index.json``, or
+    the legacy ``meta.yml`` of older archives."""
     names = set(surface_zip.namelist())
     for name in (CONTAINER_METADATA_FILENAME, LEGACY_METADATA_FILENAME):
-        if name in names and surface_zip.getinfo(name).file_size > MAX_METADATA_BYTES:
-            raise ValueError(
-                f"{name} is larger than {format_bytes_binary(MAX_METADATA_BYTES)}."
-            )
-    if CONTAINER_METADATA_FILENAME in names:
-        with surface_zip.open(CONTAINER_METADATA_FILENAME, mode="r") as f:
-            return ContainerMeta.model_validate_json(f.read())
-    if LEGACY_METADATA_FILENAME in names:
-        with surface_zip.open(LEGACY_METADATA_FILENAME, mode="r") as f:
-            yaml_loader = yaml.full_load if unsafe_yaml_loader else yaml.safe_load
-            return ContainerMeta.model_validate(yaml_loader(f))
+        if name in names:
+            return name
     raise RuntimeError(
         f"Container archive contains neither '{CONTAINER_METADATA_FILENAME}' nor "
         f"'{LEGACY_METADATA_FILENAME}'; cannot determine its contents."
@@ -97,29 +104,60 @@ def container_processing(topo_meta: TopographyMeta):
     }
 
 
-def check_archive_size(surface_zip):
+def check_references(meta, surface_zip):
     """
-    Check that the files of a container archive are not larger, together, than
-    an import may be.
+    Check what an import of a container archive would create and read, over
+    all of its datasets: how many measurements, and how large the files it
+    reads are together.
 
-    The sizes are those the archive declares; `zipfile` never decompresses a
-    file past its declared size, so they bound what an import reads.
+    Every file the metadata names is stored once for each time it is named, so
+    a file may be named only once; the total counts the metadata file and the
+    files it names, as the sizes the archive declares. `zipfile` never
+    decompresses a file past its declared size, so they bound what an import
+    reads. Files the metadata does not name are never read and not counted.
 
     Parameters
     ----------
+    meta : ContainerMeta
+        Validated metadata of the container.
     surface_zip : zipfile.ZipFile
-        The container archive.
+        The container archive; every file the metadata names must be in it.
 
     Raises
     ------
     ValueError
-        If the archive is too large.
+        If a file is named more than once, or there are too many measurements,
+        or the files are too large together.
     """
+    names = []
+    nb_measurements = 0
+    for surface_meta in meta.surfaces:
+        names += [a.file for a in surface_meta.attachments or []]
+        for topo_meta in surface_meta.topographies:
+            nb_measurements += 1
+            names.append(topo_meta.datafile.original)
+            names += [a.file for a in topo_meta.attachments or []]
+
+    seen = set()
+    for name in names:
+        if name in seen:
+            raise ValueError(f"'{name}' is named more than once in the archive.")
+        seen.add(name)
+
+    max_count = max_measurements_per_import()
+    if nb_measurements > max_count:
+        raise ValueError(
+            f"The archive has {nb_measurements} measurements; at most "
+            f"{max_count} are allowed."
+        )
+
     max_bytes = max_container_import_bytes()
-    total = sum(info.file_size for info in surface_zip.infolist())
+    total = surface_zip.getinfo(_metadata_filename(surface_zip)).file_size + sum(
+        surface_zip.getinfo(name).file_size for name in names
+    )
     if total > max_bytes:
         raise ValueError(
-            f"The files in the archive are larger than "
+            f"The files the archive names are larger than "
             f"{format_bytes_binary(max_bytes)} together."
         )
 
@@ -356,13 +394,13 @@ def import_container_zip(
     The function assumes the ZIP archive's structure is correct and does not perform extensive validation of the
     archive's contents beyond the metadata schema.
     """
-    check_archive_size(surface_zip)
     meta = load_container_metadata(surface_zip, unsafe_yaml_loader=unsafe_yaml_loader)
 
     # Nothing is created for a container with a file that is not acceptable
     for surface_meta in meta.surfaces:
         check_measurements(surface_meta, surface_zip)
         check_attachments(surface_meta, surface_zip)
+    check_references(meta, surface_zip)
 
     # A file whose data does not match what the archive declares is only
     # noticed while it is read; nothing of the import is kept then
