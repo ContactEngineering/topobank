@@ -16,6 +16,10 @@ TOPOBANK_MAX_ATTACHMENT_UPLOAD_BYTES = 100 * 1024**2
 #: Ceiling on attachments per dataset; bounds the unpaginated listing.
 TOPOBANK_MAX_ATTACHMENTS_PER_SURFACE = 200
 
+#: Ceiling on the uncompressed size of all files in a container archive that
+#: is imported (each file is also held to its own upload ceiling).
+TOPOBANK_MAX_CONTAINER_IMPORT_BYTES = 20 * 1024**3
+
 #: Stored type for an attachment that is not previewable. Opaque on purpose: a
 #: bare presigned GET serves from the bucket origin, where an inline ``.html``
 #: or ``.svg`` would be stored XSS.

@@ -1,7 +1,10 @@
+import zipfile
+import zlib
 from typing import Optional
 
 import yaml
 from django.core.files import File
+from django.db import transaction
 from django.utils.timezone import now
 from topobank_file_processing.data_history import (
     normalize_data_history,
@@ -13,6 +16,7 @@ from ..files.models import Manifest
 from ..files.upload import (
     format_bytes_binary,
     max_attachments_per_surface,
+    max_container_import_bytes,
     max_upload_bytes,
     storage_content_type,
 )
@@ -25,6 +29,9 @@ from .container_schema import (
     TopographyMeta,
 )
 from .models import Surface, Topography
+
+#: Ceiling on the size of the metadata file of a container
+MAX_METADATA_BYTES = 10 * 1024**2
 
 
 def load_container_metadata(surface_zip, unsafe_yaml_loader=False) -> ContainerMeta:
@@ -51,6 +58,11 @@ def load_container_metadata(surface_zip, unsafe_yaml_loader=False) -> ContainerM
         The validated container metadata.
     """
     names = set(surface_zip.namelist())
+    for name in (CONTAINER_METADATA_FILENAME, LEGACY_METADATA_FILENAME):
+        if name in names and surface_zip.getinfo(name).file_size > MAX_METADATA_BYTES:
+            raise ValueError(
+                f"{name} is larger than {format_bytes_binary(MAX_METADATA_BYTES)}."
+            )
     if CONTAINER_METADATA_FILENAME in names:
         with surface_zip.open(CONTAINER_METADATA_FILENAME, mode="r") as f:
             return ContainerMeta.model_validate_json(f.read())
@@ -83,6 +95,67 @@ def container_processing(topo_meta: TopographyMeta):
             topo_meta.data_processing_steps
         ),
     }
+
+
+def check_archive_size(surface_zip):
+    """
+    Check that the files of a container archive are not larger, together, than
+    an import may be.
+
+    The sizes are those the archive declares; `zipfile` never decompresses a
+    file past its declared size, so they bound what an import reads.
+
+    Parameters
+    ----------
+    surface_zip : zipfile.ZipFile
+        The container archive.
+
+    Raises
+    ------
+    ValueError
+        If the archive is too large.
+    """
+    max_bytes = max_container_import_bytes()
+    total = sum(info.file_size for info in surface_zip.infolist())
+    if total > max_bytes:
+        raise ValueError(
+            f"The files in the archive are larger than "
+            f"{format_bytes_binary(max_bytes)} together."
+        )
+
+
+def check_measurements(surface_meta, surface_zip):
+    """
+    Check the measurement files of a surface in a container before importing
+    any: each must be in the archive and fit the size limit of an upload.
+
+    Parameters
+    ----------
+    surface_meta : SurfaceMeta
+        Validated metadata of the surface.
+    surface_zip : zipfile.ZipFile
+        The container archive holding the files.
+
+    Raises
+    ------
+    ValueError
+        If a measurement file is not acceptable.
+    """
+    max_bytes = max_upload_bytes("raw")
+    for topo_meta in surface_meta.topographies:
+        name = topo_meta.datafile.original
+        try:
+            info = surface_zip.getinfo(name)
+        except KeyError:
+            raise ValueError(
+                f"Measurement '{topo_meta.name}' is listed, but '{name}' is not "
+                f"in the archive."
+            )
+        if info.file_size > max_bytes:
+            raise ValueError(
+                f"Measurement '{topo_meta.name}' is larger than "
+                f"{format_bytes_binary(max_bytes)}."
+            )
 
 
 def check_attachments(surface_meta, surface_zip):
@@ -283,13 +356,25 @@ def import_container_zip(
     The function assumes the ZIP archive's structure is correct and does not perform extensive validation of the
     archive's contents beyond the metadata schema.
     """
+    check_archive_size(surface_zip)
     meta = load_container_metadata(surface_zip, unsafe_yaml_loader=unsafe_yaml_loader)
 
-    # Nothing is created for a container with an attachment that is not
-    # acceptable
+    # Nothing is created for a container with a file that is not acceptable
     for surface_meta in meta.surfaces:
+        check_measurements(surface_meta, surface_zip)
         check_attachments(surface_meta, surface_zip)
 
+    # A file whose data does not match what the archive declares is only
+    # noticed while it is read; nothing of the import is kept then
+    try:
+        with transaction.atomic():
+            return _import_surfaces(meta, surface_zip, user, tag)
+    except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+        raise ValueError(f"The archive is damaged: {exc}") from exc
+
+
+def _import_surfaces(meta, surface_zip, user, tag):
+    """Create the surfaces of a checked container (see `import_container_zip`)."""
     surfaces = []
     import_time = str(now())
 

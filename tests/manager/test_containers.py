@@ -4,6 +4,7 @@ Tests for writing surface containers
 
 import json
 import os
+import struct
 import tempfile
 import zipfile
 from unittest import mock
@@ -518,3 +519,108 @@ def test_import_rejects_an_attachment_missing_from_the_archive():
                 dst.writestr(item, src.read(item.filename))
     os.remove(filename)
     _import_fails(rewritten, "not in the archive")
+
+
+def _measurement_name(filename):
+    """Name in the archive of the first measurement of the first dataset."""
+    with zipfile.ZipFile(filename) as zf:
+        meta = json.loads(zf.read("index.json"))
+    return meta["surfaces"][0]["topographies"][0]["datafile"]["original"]
+
+
+def _replace_members(filename, replacements):
+    """Copy of the container with members replaced by `replacements`, a
+    mapping from name to content (`None` drops the member)."""
+    rewritten = filename + ".rewritten.zip"
+    with zipfile.ZipFile(filename) as src, zipfile.ZipFile(
+        rewritten, "w", zipfile.ZIP_DEFLATED
+    ) as dst:
+        for item in src.infolist():
+            if item.filename not in replacements:
+                dst.writestr(item.filename, src.read(item.filename))
+            elif replacements[item.filename] is not None:
+                dst.writestr(item.filename, replacements[item.filename])
+    os.remove(filename)
+    return rewritten
+
+
+def _declare_size(filename, name, size):
+    """Make the archive declare `size` bytes for member `name`, in its local
+    header and in the central directory, without changing its data."""
+    with zipfile.ZipFile(filename) as zf:
+        header_offset = zf.getinfo(name).header_offset
+    data = bytearray(open(filename, "rb").read())
+    struct.pack_into("<I", data, header_offset + 22, size)
+    position = data.find(b"PK\x01\x02")
+    while position >= 0:
+        name_length = struct.unpack_from("<H", data, position + 28)[0]
+        if data[position + 46:position + 46 + name_length] == name.encode():
+            struct.pack_into("<I", data, position + 24, size)
+        position = data.find(b"PK\x01\x02", position + 1)
+    open(filename, "wb").write(bytes(data))
+
+
+@pytest.mark.django_db
+def test_import_rejects_a_high_ratio_measurement(settings):
+    settings.TOPOBANK_MAX_MEASUREMENT_UPLOAD_BYTES = 1024**2
+    filename = _container_with_attachments([])
+    name = _measurement_name(filename)
+    # 16 MiB of zeros, deflated to about 16 kB
+    filename = _replace_members(filename, {name: bytes(16 * 1024**2)})
+    with zipfile.ZipFile(filename) as zf:
+        info = zf.getinfo(name)
+    assert info.file_size > 1000 * info.compress_size
+    _import_fails(filename, "larger than 1 MiB")
+
+
+@pytest.mark.django_db
+def test_import_rejects_a_measurement_missing_from_the_archive():
+    filename = _container_with_attachments([])
+    filename = _replace_members(filename, {_measurement_name(filename): None})
+    _import_fails(filename, "not in the archive")
+
+
+@pytest.mark.django_db
+def test_import_rejects_a_measurement_lying_about_its_size():
+    # Declared smaller than it is: zipfile stops at the declared size and
+    # finds the checksum wrong, after the import has begun
+    filename = _container_with_attachments([])
+    name = _measurement_name(filename)
+    _declare_size(filename, name, 1)
+    _import_fails(filename, "damaged")
+
+
+@pytest.mark.django_db
+def test_import_rejects_metadata_too_large():
+    filename = _container_with_attachments([])
+    with zipfile.ZipFile(filename) as zf:
+        index = zf.read("index.json")
+    # Trailing whitespace keeps the JSON valid
+    padded = index + b" " * (10 * 1024**2)
+    _import_fails(_replace_members(filename, {"index.json": padded}),
+                  "index.json is larger than")
+
+
+@pytest.mark.django_db
+def test_import_rejects_an_archive_too_large(settings):
+    filename = _container_with_attachments([("a.txt", b"a" * 100)])
+    with zipfile.ZipFile(filename) as zf:
+        total = sum(info.file_size for info in zf.infolist())
+    settings.TOPOBANK_MAX_CONTAINER_IMPORT_BYTES = total - 1
+    _import_fails(filename, "larger than")
+
+
+@pytest.mark.django_db
+def test_import_accepts_an_archive_at_the_limits(settings):
+    filename = _container_with_attachments([("a.txt", b"a" * 100)])
+    with zipfile.ZipFile(filename) as zf:
+        total = sum(info.file_size for info in zf.infolist())
+        measurement = zf.getinfo(_measurement_name(filename)).file_size
+    settings.TOPOBANK_MAX_CONTAINER_IMPORT_BYTES = total
+    settings.TOPOBANK_MAX_MEASUREMENT_UPLOAD_BYTES = measurement
+    try:
+        with zipfile.ZipFile(filename, mode="r") as zf:
+            (imported,) = import_container_zip(zf, UserFactory())
+    finally:
+        os.remove(filename)
+    assert imported.topography_set.count() == 1
