@@ -405,11 +405,14 @@ def import_attachments(
             # `storage_content_type`)
             content_type=storage_content_type(attachment_meta.filename),
         )
-        with surface_zip.open(attachment_meta.file, mode="r") as f:
-            manifest.save_file(File(f))
+        # The size the archive declares, which reading it confirmed: Django
+        # would ask the server for the size of a file of the member's name
+        info = surface_zip.getinfo(attachment_meta.file)
+        with surface_zip.open(info, mode="r") as f:
+            manifest.save_file(File(f), size_bytes=info.file_size)
 
 
-def import_measurement(topo_meta: TopographyMeta, topo_file, surface):
+def import_measurement(topo_meta: TopographyMeta, topo_file, surface, size_bytes):
     """
     Create a single topography from a surface container.
 
@@ -421,6 +424,9 @@ def import_measurement(topo_meta: TopographyMeta, topo_file, surface):
         File object with the topography data.
     surface : Surface
         Surface instance to which the topography belongs.
+    size_bytes : int
+        Size of the data. Django would ask the server for the size of a file
+        named like `topo_file`, and an archive names its members as it likes.
 
     Returns
     -------
@@ -469,7 +475,7 @@ def import_measurement(topo_meta: TopographyMeta, topo_file, surface):
         kind="raw",
         created_by=user,
     )
-    topography.datafile.save_file(File(topo_file))
+    topography.datafile.save_file(File(topo_file), size_bytes=size_bytes)
     # We need to save again to store the new file name
     topography.save()
     return topography
@@ -598,8 +604,11 @@ def _import_surfaces(meta, surface_zip, user, tag, surfaces):
 
         for topo_meta in surface_meta.topographies:
             # We just import the original data file.
-            topo_file = surface_zip.open(topo_meta.datafile.original, mode="r")
-            topography = import_measurement(topo_meta, topo_file, surface)
+            info = surface_zip.getinfo(topo_meta.datafile.original)
+            topo_file = surface_zip.open(info, mode="r")
+            topography = import_measurement(
+                topo_meta, topo_file, surface, info.file_size
+            )
             import_attachments(
                 topo_meta.attachments, surface_zip, topography.attachments, user
             )

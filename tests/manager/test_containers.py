@@ -1054,3 +1054,42 @@ def test_import_rejects_an_invalid_name_in_a_local_header(which):
 def test_import_rejects_an_archive_without_metadata():
     filename = _container_with_attachments([])
     _import_fails(_replace_members(filename, {"index.json": None}), "neither")
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("which", ["measurement", "attachment"])
+def test_import_records_the_size_of_the_file_in_the_archive(tmp_path, which):
+    # Django takes the size of a file it is given from the file of that name
+    # on the server, if there is one; a member of an archive is named as the
+    # archive says, so a member named like a server file was recorded with
+    # that file's size
+    host_file = tmp_path / "host-file"
+    host_file.write_bytes(b"h" * 12345)
+    filename = _container_with_attachments([("a.txt", b"a" * 100)])
+    with zipfile.ZipFile(filename) as zf:
+        meta = json.loads(zf.read("index.json"))
+    surface = meta["surfaces"][0]
+    if which == "measurement":
+        reference = surface["topographies"][0]["datafile"]
+        key = "original"
+    else:
+        reference = surface["attachments"][0]
+        key = "file"
+    with zipfile.ZipFile(filename) as zf:
+        content = zf.read(reference[key])
+    old_name, reference[key] = reference[key], str(host_file)
+    filename = _replace_members(filename, {
+        old_name: None,
+        str(host_file): content,
+        "index.json": json.dumps(meta).encode(),
+    })
+    try:
+        with zipfile.ZipFile(filename, mode="r") as zf:
+            (imported,) = import_container_zip(zf, UserFactory())
+    finally:
+        os.remove(filename)
+    if which == "measurement":
+        manifest = imported.topography_set.get().datafile
+    else:
+        manifest = imported.attachments.files.get()
+    assert manifest.size_bytes == len(content) != 12345
