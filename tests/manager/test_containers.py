@@ -522,6 +522,14 @@ def test_import_rejects_an_attachment_missing_from_the_archive():
     _import_fails(rewritten, "not in the archive")
 
 
+#
+# Limits on what an import reads and stores. Every check runs on the sizes and
+# metadata the archive declares, before anything is created; `zipfile` never
+# decompresses a file past its declared size, so declared sizes bound what is
+# read. `_import_fails` checks that a refused import created nothing.
+#
+
+
 def _measurement_name(filename):
     """Name in the archive of the first measurement of the first dataset."""
     with zipfile.ZipFile(filename) as zf:
@@ -552,6 +560,8 @@ def _replace_members(filename, replacements):
 def _declare_size(filename, name, size):
     """Make the archive declare `size` bytes for member `name`, in its local
     header and in the central directory, without changing its data."""
+    # The uncompressed size is at byte 22 of a local header and at byte 24 of
+    # a central directory entry (`PK\x01\x02`), whose name starts at byte 46
     with zipfile.ZipFile(filename) as zf:
         header_offset = zf.getinfo(name).header_offset
     data = bytearray(open(filename, "rb").read())
@@ -610,6 +620,8 @@ def _container_with_measurements(nb_measurements, nb_surfaces=1):
 
 @pytest.mark.django_db
 def test_import_rejects_a_high_ratio_measurement(settings):
+    # A small archive that decompresses to much more than the limit: the
+    # limit applies to the decompressed size, so it is refused
     settings.TOPOBANK_MAX_MEASUREMENT_UPLOAD_BYTES = 1024**2
     filename = _container_with_attachments([])
     name = _measurement_name(filename)
@@ -623,6 +635,7 @@ def test_import_rejects_a_high_ratio_measurement(settings):
 
 @pytest.mark.django_db
 def test_import_rejects_a_measurement_missing_from_the_archive():
+    # Refused up front, not when the import reaches it
     filename = _container_with_attachments([])
     filename = _replace_members(filename, {_measurement_name(filename): None})
     _import_fails(filename, "not in the archive")
@@ -640,6 +653,7 @@ def test_import_rejects_a_measurement_lying_about_its_size():
 
 @pytest.mark.django_db
 def test_import_rejects_metadata_too_large():
+    # The metadata is read whole into memory, so it has a limit of its own
     filename = _container_with_attachments([])
     with zipfile.ZipFile(filename) as zf:
         index = zf.read("index.json")
@@ -651,6 +665,7 @@ def test_import_rejects_metadata_too_large():
 
 @pytest.mark.django_db
 def test_import_rejects_an_archive_too_large(settings):
+    # One byte over the total of the files the import reads
     filename = _container_with_attachments([("a.txt", b"a" * 100)])
     settings.TOPOBANK_MAX_CONTAINER_IMPORT_BYTES = _read_total(filename) - 1
     _import_fails(filename, "larger than")
@@ -658,6 +673,7 @@ def test_import_rejects_an_archive_too_large(settings):
 
 @pytest.mark.django_db
 def test_import_accepts_an_archive_at_the_limits(settings):
+    # Exactly at every limit at once, so no check is off by one
     filename = _container_with_attachments([("a.txt", b"a" * 100)])
     with zipfile.ZipFile(filename) as zf:
         measurement = zf.getinfo(_measurement_name(filename)).file_size
@@ -715,6 +731,8 @@ def test_import_rejects_a_measurement_file_named_twice():
 
 @pytest.mark.django_db
 def test_import_rejects_an_attachment_naming_a_measurement_file():
+    # As above, with the file named once as a measurement, once as an
+    # attachment
     filename = _container_with_attachments([("a.txt", b"a")])
 
     def point_attachment_at_measurement(meta):
@@ -729,15 +747,19 @@ def test_import_rejects_an_attachment_naming_a_measurement_file():
 
 @pytest.mark.django_db
 def test_import_rejects_too_many_measurements(settings):
+    # Each measurement is rows in the database and a file in storage; tiny
+    # files fit many into an archive within the limits on bytes
     settings.TOPOBANK_MAX_MEASUREMENTS_PER_IMPORT = 3
-    # Counted over all datasets of the archive
+    # Counted over all datasets of the archive: 2 x 2 is one too many
     filename = _container_with_measurements(2, nb_surfaces=2)
     _import_fails(filename, "at most 3")
 
 
 @pytest.mark.django_db
 def test_import_counts_only_the_files_it_reads(settings):
-    # Files the metadata does not refer to are never read
+    # Files the metadata does not refer to (squeezed copies, README, licences)
+    # are never read, so they do not count towards the total: a 1 MiB file
+    # over the limit is accepted
     filename = _container_with_attachments([])
     with zipfile.ZipFile(filename, "a", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("unread.bin", bytes(1024**2))
@@ -765,6 +787,8 @@ def _as_legacy(filename, change=lambda meta: None):
 
 @pytest.mark.django_db
 def test_import_of_a_legacy_container():
+    # Containers exported before index.json existed carry only meta.yml; they
+    # must still import with the stricter YAML loader
     filename = _as_legacy(_container_with_measurements(2))
     try:
         with zipfile.ZipFile(filename, mode="r") as zf:
@@ -777,7 +801,9 @@ def test_import_of_a_legacy_container():
 @pytest.mark.django_db
 def test_import_rejects_yaml_aliases():
     # Aliases make a small file describe a large one: here 100 datasets of
-    # 100 measurements each, which no export ever wrote
+    # 100 measurements each, which no export ever wrote. Kept small: without
+    # the refusal, a later check fails on the expanded metadata instead of
+    # the test expanding it to gigabytes
     def repeat(meta):
         surface = meta["surfaces"][0]
         surface["topographies"] = [surface["topographies"][0]] * 100
