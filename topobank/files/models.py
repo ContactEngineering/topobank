@@ -508,7 +508,15 @@ class Manifest(PermissionMixin, models.Model):
             # fail, the manifest must not keep pointing at a deleted one
             self.file.delete(save=False)
             self.save(update_fields=["file"])
-        self.file.save(self.filename, fobj, save=False)
+        name = self.file.field.generate_filename(self, self.filename)
+        try:
+            self.file.save(self.filename, fobj, save=False)
+        except Exception:
+            # Local storage creates the file before it writes it; what was
+            # written of it has no manifest to remove it with. The name is
+            # free: only this manifest stores files in its folder
+            self.file.storage.delete(name)
+            raise
         self.confirmed_at = timezone.now()
         # The size of an in-memory or local file comes from the content; only
         # for a file that lives in storage would `fobj.size` ask storage
