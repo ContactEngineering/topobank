@@ -59,16 +59,21 @@ def load_container_metadata(surface_zip, unsafe_yaml_loader=False) -> ContainerM
         The validated container metadata.
     """
     name = _metadata_filename(surface_zip)
-    size = surface_zip.getinfo(name).file_size
+    info = surface_zip.getinfo(name)
+    check_readable(info)
+    size = info.file_size
     if size > MAX_METADATA_BYTES:
         raise ValueError(
             f"{name} is larger than {format_bytes_binary(MAX_METADATA_BYTES)}."
         )
-    with surface_zip.open(name, mode="r") as f:
-        # A read without a size decompresses up to 1 GiB at once before it
-        # stops at the declared size; one of the declared size decompresses
-        # no more than that
-        data = f.read(size)
+    try:
+        with surface_zip.open(name, mode="r") as f:
+            # A read without a size decompresses up to 1 GiB at once before it
+            # stops at the declared size; one of the declared size decompresses
+            # no more than that
+            data = f.read(size)
+    except DAMAGED_ARCHIVE_ERRORS as exc:
+        raise ValueError(f"The archive is damaged: {exc}") from exc
     if name == CONTAINER_METADATA_FILENAME:
         return ContainerMeta.model_validate_json(data)
     if unsafe_yaml_loader:
@@ -100,7 +105,7 @@ def _metadata_filename(surface_zip):
     for name in (CONTAINER_METADATA_FILENAME, LEGACY_METADATA_FILENAME):
         if name in names:
             return name
-    raise RuntimeError(
+    raise ValueError(
         f"Container archive contains neither '{CONTAINER_METADATA_FILENAME}' nor "
         f"'{LEGACY_METADATA_FILENAME}'; cannot determine its contents."
     )
@@ -125,6 +130,45 @@ def container_processing(topo_meta: TopographyMeta):
             topo_meta.data_processing_steps
         ),
     }
+
+
+#: What `zipfile` raises for a member whose data or local header does not match
+#: the archive's central directory, found only while the member is read.
+#: (`UnicodeDecodeError`: a local header whose name is marked UTF-8 and is not)
+DAMAGED_ARCHIVE_ERRORS = (zipfile.BadZipFile, zlib.error, EOFError, UnicodeDecodeError)
+
+#: Compression methods an import reads: those the writers of containers use
+#: (TopoBank's export deflates, SurfaceTopography's stores)
+READABLE_COMPRESSION_METHODS = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+
+
+def check_readable(info):
+    """
+    Check that a member of a container archive is one the import reads: not
+    encrypted, and compressed in a way the writers of containers use.
+
+    Parameters
+    ----------
+    info : zipfile.ZipInfo
+        The member, as the archive's central directory describes it.
+
+    Raises
+    ------
+    ValueError
+        If the member is not one the import reads.
+    """
+    # Bit 0: encrypted; bit 6: strong encryption; bit 5: compressed patched data
+    if info.flag_bits & 0x41:
+        raise ValueError(f"'{info.filename}' is encrypted, which is not supported.")
+    if info.flag_bits & 0x20:
+        raise ValueError(
+            f"'{info.filename}' holds compressed patched data, which is not "
+            f"supported."
+        )
+    if info.compress_type not in READABLE_COMPRESSION_METHODS:
+        raise ValueError(
+            f"'{info.filename}' uses a compression method that is not supported."
+        )
 
 
 def check_references(meta, surface_zip):
@@ -166,6 +210,7 @@ def check_references(meta, surface_zip):
         if name in seen:
             raise ValueError(f"'{name}' is named more than once in the archive.")
         seen.add(name)
+        check_readable(surface_zip.getinfo(name))
 
     max_count = max_measurements_per_import()
     if nb_measurements > max_count:
@@ -484,7 +529,7 @@ def import_container_zip(
             except Exception:
                 _delete_surfaces(surfaces)
                 raise
-    except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+    except DAMAGED_ARCHIVE_ERRORS as exc:
         raise ValueError(f"The archive is damaged: {exc}") from exc
     return surfaces
 

@@ -558,22 +558,38 @@ def _replace_members(filename, replacements):
     return rewritten
 
 
-def _declare_size(filename, name, size):
-    """Make the archive declare `size` bytes for member `name`, in its local
-    header and in the central directory, without changing its data."""
-    # The uncompressed size is at byte 22 of a local header and at byte 24 of
-    # a central directory entry (`PK\x01\x02`), whose name starts at byte 46
+def _patch_entry(filename, name, local=(), central=()):
+    """Patch fields of the headers of member `name` in place: `local` and
+    `central` are `(offset, struct format, function of the old value)` for
+    its local header and its central directory entry."""
+    # A local header starts at the member's header offset; a central directory
+    # entry starts with `PK\x01\x02`, with the member's name at byte 46
     with zipfile.ZipFile(filename) as zf:
         header_offset = zf.getinfo(name).header_offset
     data = bytearray(open(filename, "rb").read())
-    struct.pack_into("<I", data, header_offset + 22, size)
+
+    def patch(start, fields):
+        for offset, fmt, change in fields:
+            (value,) = struct.unpack_from(fmt, data, start + offset)
+            struct.pack_into(fmt, data, start + offset, change(value))
+
+    patch(header_offset, local)
     position = data.find(b"PK\x01\x02")
     while position >= 0:
         name_length = struct.unpack_from("<H", data, position + 28)[0]
         if data[position + 46:position + 46 + name_length] == name.encode():
-            struct.pack_into("<I", data, position + 24, size)
+            patch(position, central)
         position = data.find(b"PK\x01\x02", position + 1)
     open(filename, "wb").write(bytes(data))
+
+
+def _declare_size(filename, name, size):
+    """Make the archive declare `size` bytes for member `name`, in its local
+    header and in the central directory, without changing its data."""
+    # The uncompressed size is at byte 22 of a local header, 24 of a central
+    # directory entry
+    _patch_entry(filename, name, local=[(22, "<I", lambda _: size)],
+                 central=[(24, "<I", lambda _: size)])
 
 
 def _referenced_files(filename):
@@ -675,7 +691,7 @@ def test_reading_metadata_lying_about_its_size_stays_small():
         with zipfile.ZipFile(filename) as zf:
             tracemalloc.start()
             try:
-                with pytest.raises(zipfile.BadZipFile):
+                with pytest.raises(ValueError, match="damaged"):
                     load_container_metadata(zf)
                 peak = tracemalloc.get_traced_memory()[1]
             finally:
@@ -961,3 +977,69 @@ def test_import_accepts_metadata_at_the_database_limits():
     finally:
         os.remove(filename)
     assert imported.name == "s" * _max_length(Surface, "name")
+
+
+#
+# Archives zipfile cannot read as they are. Each must be refused with a
+# ValueError that says what is wrong, like the other checks, not with whatever
+# zipfile raises; the metadata file and the files it names are read alike.
+#
+
+
+def _member(filename, which):
+    return "index.json" if which == "metadata" else _measurement_name(filename)
+
+
+# Flag bits and the compression method are at bytes 8 and 10 of a central
+# directory entry, the ones zipfile goes by
+
+
+def _set_flag(bit):
+    return [(8, "<H", lambda flags: flags | bit)]
+
+
+def _set_method(method):
+    return [(10, "<H", lambda _: method)]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("which", ["metadata", "measurement"])
+@pytest.mark.parametrize(
+    "central, match",
+    [
+        (_set_flag(0x1), "encrypted"),
+        # Compressed patched data, and strong encryption
+        (_set_flag(0x20), "not supported"),
+        (_set_flag(0x40), "encrypted"),
+        # bzip2, which zipfile reads but no writer of containers uses, and a
+        # method zipfile does not know
+        (_set_method(zipfile.ZIP_BZIP2), "compression"),
+        (_set_method(99), "compression"),
+    ],
+)
+def test_import_rejects_members_zipfile_cannot_read(which, central, match):
+    filename = _container_with_attachments([])
+    _patch_entry(filename, _member(filename, which), central=central)
+    _import_fails(filename, match)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("which", ["metadata", "measurement"])
+def test_import_rejects_an_invalid_name_in_a_local_header(which):
+    # The local header says its name is UTF-8, and it is not: zipfile fails to
+    # decode it when it opens the member, which only reading notices
+    filename = _container_with_attachments([])
+    with zipfile.ZipFile(filename) as zf:
+        offset = zf.getinfo(_member(filename, which)).header_offset
+    data = bytearray(open(filename, "rb").read())
+    struct.pack_into("<H", data, offset + 6,
+                     struct.unpack_from("<H", data, offset + 6)[0] | 0x800)
+    data[offset + 30] = 0xFF
+    open(filename, "wb").write(bytes(data))
+    _import_fails(filename, "damaged")
+
+
+@pytest.mark.django_db
+def test_import_rejects_an_archive_without_metadata():
+    filename = _container_with_attachments([])
+    _import_fails(_replace_members(filename, {"index.json": None}), "neither")
