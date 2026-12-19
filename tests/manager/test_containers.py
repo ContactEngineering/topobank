@@ -718,6 +718,7 @@ def test_import_accepts_an_archive_at_the_limits(settings):
         measurement = zf.getinfo(_measurement_name(filename)).file_size
     settings.TOPOBANK_MAX_CONTAINER_IMPORT_BYTES = _read_total(filename)
     settings.TOPOBANK_MAX_MEASUREMENTS_PER_IMPORT = 1
+    settings.TOPOBANK_MAX_SURFACES_PER_IMPORT = 1
     settings.TOPOBANK_MAX_MEASUREMENT_UPLOAD_BYTES = measurement
     try:
         with zipfile.ZipFile(filename, mode="r") as zf:
@@ -811,6 +812,16 @@ def test_import_rejects_too_many_measurements(settings):
     # Counted over all datasets of the archive: 2 x 2 is one too many
     filename = _container_with_measurements(2, nb_surfaces=2)
     _import_fails(filename, "at most 3")
+
+
+@pytest.mark.django_db
+def test_import_rejects_too_many_datasets(settings):
+    # Each dataset is rows in the database, even one without measurements, so
+    # the cap on measurements does not bound them: ten MiB of metadata hold
+    # hundreds of thousands of empty datasets
+    settings.TOPOBANK_MAX_SURFACES_PER_IMPORT = 2
+    filename = _container_with_measurements(1, nb_surfaces=3)
+    _import_fails(filename, "at most 2")
 
 
 @pytest.mark.django_db

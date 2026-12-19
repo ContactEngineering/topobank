@@ -18,6 +18,7 @@ from ..files.upload import (
     max_attachments_per_surface,
     max_container_import_bytes,
     max_measurements_per_import,
+    max_surfaces_per_import,
     max_upload_bytes,
     storage_content_type,
 )
@@ -174,8 +175,8 @@ def check_readable(info):
 def check_references(meta, surface_zip):
     """
     Check what an import of a container archive would create and read, over
-    all of its datasets: how many measurements, and how large the files it
-    reads are together.
+    all of its datasets: how many datasets and measurements, and how large the
+    files it reads are together.
 
     Every file the metadata names is stored once for each time it is named, so
     a file may be named only once; the total counts the metadata file and the
@@ -193,9 +194,16 @@ def check_references(meta, surface_zip):
     Raises
     ------
     ValueError
-        If a file is named more than once, or there are too many measurements,
-        or the files are too large together.
+        If a file is named more than once, or there are too many datasets or
+        measurements, or the files are too large together.
     """
+    max_datasets = max_surfaces_per_import()
+    if len(meta.surfaces) > max_datasets:
+        raise ValueError(
+            f"The archive has {len(meta.surfaces)} datasets; at most "
+            f"{max_datasets} are allowed."
+        )
+
     names = []
     nb_measurements = 0
     for surface_meta in meta.surfaces:

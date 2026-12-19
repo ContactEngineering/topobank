@@ -53,6 +53,15 @@ def max_measurements_per_import():
     )
 
 
+def max_surfaces_per_import():
+    """Ceiling on the datasets an imported container archive may hold."""
+    return getattr(
+        settings,
+        "TOPOBANK_MAX_SURFACES_PER_IMPORT",
+        defaults.TOPOBANK_MAX_SURFACES_PER_IMPORT,
+    )
+
+
 def max_attachments_per_surface():
     """Ceiling on attachments a single dataset may hold."""
     return getattr(

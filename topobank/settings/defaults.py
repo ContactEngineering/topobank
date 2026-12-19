@@ -25,6 +25,9 @@ TOPOBANK_MAX_CONTAINER_IMPORT_BYTES = 20 * 1024**3
 #: creates, over all of its datasets.
 TOPOBANK_MAX_MEASUREMENTS_PER_IMPORT = 1000
 
+#: Ceiling on the number of datasets an import of a container archive creates.
+TOPOBANK_MAX_SURFACES_PER_IMPORT = 1000
+
 #: Stored type for an attachment that is not previewable. Opaque on purpose: a
 #: bare presigned GET serves from the bucket origin, where an inline ``.html``
 #: or ``.svg`` would be stored XSS.
