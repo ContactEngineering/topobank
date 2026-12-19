@@ -624,3 +624,31 @@ def test_import_accepts_an_archive_at_the_limits(settings):
     finally:
         os.remove(filename)
     assert imported.topography_set.count() == 1
+
+
+def _stored_names():
+    """Records the name of each file handed to storage."""
+    stored = []
+    storage = Manifest._meta.get_field("file").storage
+    backend = storage.__class__
+    real_save = backend._save
+
+    def _save(storage, name, content):
+        stored_name = real_save(storage, name, content)
+        stored.append(stored_name)
+        return stored_name
+
+    return stored, storage, mock.patch.object(backend, "_save", _save)
+
+
+@pytest.mark.django_db
+def test_import_of_a_damaged_archive_leaves_no_files_in_storage():
+    # The dataset's attachment is stored before the damaged measurement is
+    # read; a rolled back import must not leave it behind
+    filename = _container_with_attachments([("a.txt", b"a" * 100)])
+    _declare_size(filename, _measurement_name(filename), 1)
+    stored, storage, patch = _stored_names()
+    with patch:
+        _import_fails(filename, "damaged")
+    assert stored
+    assert not [name for name in stored if storage.exists(name)]

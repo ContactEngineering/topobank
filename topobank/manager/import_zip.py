@@ -4,7 +4,7 @@ from typing import Optional
 
 import yaml
 from django.core.files import File
-from django.db import transaction
+from django.db import DatabaseError, transaction
 from django.utils.timezone import now
 from topobank_file_processing.data_history import (
     normalize_data_history,
@@ -366,16 +366,37 @@ def import_container_zip(
 
     # A file whose data does not match what the archive declares is only
     # noticed while it is read; nothing of the import is kept then
+    surfaces = []
     try:
         with transaction.atomic():
-            return _import_surfaces(meta, surface_zip, user, tag)
+            try:
+                _import_surfaces(meta, surface_zip, user, tag, surfaces)
+            except Exception:
+                _delete_surfaces(surfaces)
+                raise
     except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
         raise ValueError(f"The archive is damaged: {exc}") from exc
+    return surfaces
 
 
-def _import_surfaces(meta, surface_zip, user, tag):
-    """Create the surfaces of a checked container (see `import_container_zip`)."""
-    surfaces = []
+def _delete_surfaces(surfaces):
+    """
+    Delete the surfaces of a failed import, with their files in storage.
+
+    A rollback removes the rows but not the files already stored; deleting the
+    surfaces lets the signals remove the files too.
+    """
+    for surface in surfaces:
+        try:
+            surface.delete()
+        except DatabaseError:
+            # The transaction is broken; the rollback reports the error
+            break
+
+
+def _import_surfaces(meta, surface_zip, user, tag, surfaces):
+    """Create the surfaces of a checked container (see `import_container_zip`),
+    appending each to `surfaces` as soon as it exists."""
     import_time = str(now())
 
     for surface_meta in meta.surfaces:
@@ -395,6 +416,7 @@ def _import_surfaces(meta, surface_zip, user, tag):
             permissions=get_permission_model().objects.create(),
         )
         surface.save()
+        surfaces.append(surface)
         surface.permissions.grant_for_user(user, "full")
 
         if surface_meta.properties:
@@ -411,8 +433,6 @@ def _import_surfaces(meta, surface_zip, user, tag):
 
         import_attachments(surface_meta.attachments, surface_zip, surface.attachments, user)
 
-        surfaces.append(surface)
-
         for topo_meta in surface_meta.topographies:
             # We just import the original data file.
             topo_file = surface_zip.open(topo_meta.datafile.original, mode="r")
@@ -420,5 +440,3 @@ def _import_surfaces(meta, surface_zip, user, tag):
             import_attachments(
                 topo_meta.attachments, surface_zip, topography.attachments, user
             )
-
-    return surfaces
