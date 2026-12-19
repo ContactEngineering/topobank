@@ -10,6 +10,7 @@ import zipfile
 from unittest import mock
 
 import pytest
+import yaml
 from django.core.files.base import ContentFile
 from notifications.models import Notification
 from topobank_file_processing.files import SQUEEZED_FILENAME
@@ -530,7 +531,8 @@ def _measurement_name(filename):
 
 def _replace_members(filename, replacements):
     """Copy of the container with members replaced by `replacements`, a
-    mapping from name to content (`None` drops the member)."""
+    mapping from name to content (`None` drops the member); names not in the
+    archive are added."""
     rewritten = filename + ".rewritten.zip"
     with zipfile.ZipFile(filename) as src, zipfile.ZipFile(
         rewritten, "w", zipfile.ZIP_DEFLATED
@@ -540,6 +542,9 @@ def _replace_members(filename, replacements):
                 dst.writestr(item.filename, src.read(item.filename))
             elif replacements[item.filename] is not None:
                 dst.writestr(item.filename, replacements[item.filename])
+        for name, content in replacements.items():
+            if content is not None and name not in src.namelist():
+                dst.writestr(name, content)
     os.remove(filename)
     return rewritten
 
@@ -743,3 +748,42 @@ def test_import_counts_only_the_files_it_reads(settings):
     finally:
         os.remove(filename)
     assert imported.topography_set.count() == 1
+
+
+def _as_legacy(filename, change=lambda meta: None):
+    """Copy of the container with its metadata in a legacy meta.yml instead of
+    index.json, `change` applied to it first. PyYAML writes an object that
+    appears more than once as an anchor and aliases."""
+    with zipfile.ZipFile(filename) as zf:
+        meta = json.loads(zf.read("index.json"))
+    change(meta)
+    return _replace_members(
+        filename,
+        {"index.json": None, "meta.yml": yaml.safe_dump(meta).encode()},
+    )
+
+
+@pytest.mark.django_db
+def test_import_of_a_legacy_container():
+    filename = _as_legacy(_container_with_measurements(2))
+    try:
+        with zipfile.ZipFile(filename, mode="r") as zf:
+            (imported,) = import_container_zip(zf, UserFactory())
+    finally:
+        os.remove(filename)
+    assert imported.topography_set.count() == 2
+
+
+@pytest.mark.django_db
+def test_import_rejects_yaml_aliases():
+    # Aliases make a small file describe a large one: here 100 datasets of
+    # 100 measurements each, which no export ever wrote
+    def repeat(meta):
+        surface = meta["surfaces"][0]
+        surface["topographies"] = [surface["topographies"][0]] * 100
+        meta["surfaces"] = [surface] * 100
+
+    filename = _as_legacy(_container_with_measurements(1), repeat)
+    with zipfile.ZipFile(filename) as zf:
+        assert zf.getinfo("meta.yml").file_size < 10_000
+    _import_fails(filename, "aliases")

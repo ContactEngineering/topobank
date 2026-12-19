@@ -66,8 +66,26 @@ def load_container_metadata(surface_zip, unsafe_yaml_loader=False) -> ContainerM
     with surface_zip.open(name, mode="r") as f:
         if name == CONTAINER_METADATA_FILENAME:
             return ContainerMeta.model_validate_json(f.read())
-        yaml_loader = yaml.full_load if unsafe_yaml_loader else yaml.safe_load
-        return ContainerMeta.model_validate(yaml_loader(f))
+        if unsafe_yaml_loader:
+            return ContainerMeta.model_validate(yaml.full_load(f))
+        return ContainerMeta.model_validate(yaml.load(f, Loader=_LoaderWithoutAliases))
+
+
+class _LoaderWithoutAliases(yaml.SafeLoader):
+    """`yaml.SafeLoader` that refuses aliases.
+
+    An alias repeats what an anchor names without copying it, so a small file
+    can describe metadata of any size; validating it builds every copy. No
+    version of TopoBank wrote an alias into ``meta.yml``.
+    """
+
+    def compose_node(self, parent, index):
+        if self.check_event(yaml.AliasEvent):
+            raise ValueError(
+                f"{LEGACY_METADATA_FILENAME} uses YAML aliases, which are not "
+                f"supported."
+            )
+        return super().compose_node(parent, index)
 
 
 def _metadata_filename(surface_zip):
