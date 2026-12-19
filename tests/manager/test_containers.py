@@ -6,6 +6,7 @@ import json
 import os
 import struct
 import tempfile
+import tracemalloc
 import zipfile
 from unittest import mock
 
@@ -661,6 +662,28 @@ def test_import_rejects_metadata_too_large():
     padded = index + b" " * (10 * 1024**2)
     _import_fails(_replace_members(filename, {"index.json": padded}),
                   "index.json is larger than")
+
+
+@pytest.mark.django_db
+def test_reading_metadata_lying_about_its_size_stays_small():
+    # Declared small, but holds 64 MiB of spaces (deflated to a few kB): a
+    # read of everything would decompress it all before finding it damaged
+    filename = _container_with_attachments([])
+    filename = _replace_members(filename, {"index.json": b" " * (64 * 1024**2)})
+    _declare_size(filename, "index.json", 100)
+    try:
+        with zipfile.ZipFile(filename) as zf:
+            tracemalloc.start()
+            try:
+                with pytest.raises(zipfile.BadZipFile):
+                    load_container_metadata(zf)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+    finally:
+        os.remove(filename)
+    # The declared 100 bytes and the decompressor's buffers, not 64 MiB
+    assert peak < 1024**2
 
 
 @pytest.mark.django_db

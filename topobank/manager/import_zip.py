@@ -59,16 +59,21 @@ def load_container_metadata(surface_zip, unsafe_yaml_loader=False) -> ContainerM
         The validated container metadata.
     """
     name = _metadata_filename(surface_zip)
-    if surface_zip.getinfo(name).file_size > MAX_METADATA_BYTES:
+    size = surface_zip.getinfo(name).file_size
+    if size > MAX_METADATA_BYTES:
         raise ValueError(
             f"{name} is larger than {format_bytes_binary(MAX_METADATA_BYTES)}."
         )
     with surface_zip.open(name, mode="r") as f:
-        if name == CONTAINER_METADATA_FILENAME:
-            return ContainerMeta.model_validate_json(f.read())
-        if unsafe_yaml_loader:
-            return ContainerMeta.model_validate(yaml.full_load(f))
-        return ContainerMeta.model_validate(yaml.load(f, Loader=_LoaderWithoutAliases))
+        # A read without a size decompresses up to 1 GiB at once before it
+        # stops at the declared size; one of the declared size decompresses
+        # no more than that
+        data = f.read(size)
+    if name == CONTAINER_METADATA_FILENAME:
+        return ContainerMeta.model_validate_json(data)
+    if unsafe_yaml_loader:
+        return ContainerMeta.model_validate(yaml.full_load(data))
+    return ContainerMeta.model_validate(yaml.load(data, Loader=_LoaderWithoutAliases))
 
 
 class _LoaderWithoutAliases(yaml.SafeLoader):
