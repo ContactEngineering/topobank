@@ -30,7 +30,7 @@ from django.core.files import File
 from django.core.files.storage import default_storage
 from django.core.validators import MinValueValidator
 from django.db import models, transaction
-from django.db.models import F, Q, Value
+from django.db.models import Case, F, Q, Value, When
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from SurfaceTopography.Container.SurfaceContainer import SurfaceContainer
@@ -791,6 +791,68 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
     def num_topographies(self):
         return self.topography_set.count()
 
+    def next_measurement_position(self):
+        """The position of a measurement appended to this dataset."""
+        last = Topography.all_objects.filter(surface=self).aggregate(
+            last=models.Max("position")
+        )["last"]
+        return 0 if last is None else last + 1
+
+    def set_measurement_order(self, measurements):
+        """Store the order of the measurements of this dataset.
+
+        The order decides how the measurements are listed, exported and plotted.
+        Callers are responsible for checking that the user may edit the
+        dataset.
+
+        Parameters
+        ----------
+        measurements : list of Topography or int
+            Every measurement of this dataset that is not deleted (instances
+            or ids), each exactly once, in the new order.
+
+        Raises
+        ------
+        ValueError
+            If `measurements` are not exactly the measurements of this dataset.
+        """
+        ids = [getattr(m, "pk", m) for m in measurements]
+        with transaction.atomic():
+            # Reorders of the same dataset happen one after the other
+            Surface.all_objects.select_for_update().filter(pk=self.pk).first()
+            # Every measurement of the dataset in its current order, those
+            # marked for deletion included
+            places = list(
+                Topography.all_objects.filter(surface=self)
+                .order_by("position", "pk")
+                .values_list("pk", "deleted_at")
+            )
+            current = [pk for pk, deleted_at in places if deleted_at is None]
+            # Compared as sets, so that an unsaved measurement (no id) is
+            # refused like any other wrong entry
+            if len(ids) != len(set(ids)) or set(ids) != set(current):
+                raise ValueError(
+                    "The new order must list every measurement of the dataset "
+                    "exactly once."
+                )
+            if ids:
+                # The measurements marked for deletion keep their places among
+                # the others, so that a restored one returns to where it was:
+                # the new order fills the places of those not deleted, and
+                # every measurement is numbered anew in that sequence (which
+                # also separates ties)
+                reordered = iter(ids)
+                sequence = [
+                    pk if deleted_at is not None else next(reordered)
+                    for pk, deleted_at in places
+                ]
+                Topography.all_objects.filter(pk__in=sequence).update(
+                    position=Case(
+                        *[When(pk=pk, then=Value(i)) for i, pk in enumerate(sequence)],
+                        output_field=models.PositiveIntegerField(),
+                    )
+                )
+
     def save(self, *args, **kwargs):
         created = self.pk is None
         if created:
@@ -1131,7 +1193,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     ]
 
     class Meta(TaskStateModel.Meta):
-        ordering = ["measurement_date", "pk"]
+        # The measurements of a dataset in the order its users gave them
+        # (`position`), which is how they are listed, exported and plotted
+        ordering = ["surface_id", "position", "pk"]
         unique_together = (("surface", "name"),)
         verbose_name = "measurement"
         verbose_name_plural = "measurements"
@@ -1139,6 +1203,10 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             # Index on surface foreign key for JOIN optimization
             # Used in: surface.topography_set.all() and filtering by surface__deleted_at
             models.Index(fields=['surface'], name='topography_surface_idx'),
+            # Listing the measurements of a dataset in their order
+            models.Index(
+                fields=['surface', 'position'], name='topography_position_idx'
+            ),
             # Composite index for filtering and ordering
             # Used in: list queries with deleted_at filter
             models.Index(fields=['deleted_at', 'name'], name='topography_list_idx'),
@@ -1172,6 +1240,12 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         on_delete=models.CASCADE, null=True
     )
     surface = models.ForeignKey(Surface, on_delete=models.CASCADE)
+    #
+    # Position of this measurement in its dataset, which users can change
+    # (`Surface.set_measurement_order`). A new measurement goes to the end.
+    # Ties (e.g. of concurrent uploads) are broken by the primary key.
+    #
+    position = models.PositiveIntegerField(editable=False)
 
     #
     # Descriptive fields
@@ -1424,13 +1498,14 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     # with explicit `update_fields` by their owners, so an instance loaded
     # before a dispatch or a refresh cannot write a stale claim or a reference
     # to a deleted file back over them. So are `data_changed` and
-    # `data_version`, which `save` writes only to set and increment them, and
-    # `derived_version`, which only processing writes. The other cache columns are not
+    # `data_version`, which `save` writes only to set and increment them,
+    # `derived_version`, which only processing writes, and `position`, which
+    # only `Surface.set_measurement_order` and `save` change. The other cache columns are not
     # protected: a stale full save may still revert what a refresh computed.
     _OWNED_ELSEWHERE = (
         _TASK_FIELDS
         | frozenset(_DERIVED_FIELDS)
-        | {"data_changed", "data_version", "derived_version"}
+        | {"data_changed", "data_version", "derived_version", "position"}
     )
 
     # The columns `_attach_derived` sets: the derived-file references, and the
@@ -1481,10 +1556,15 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         to write one on purpose, name it in `update_fields`. Deferred fields are
         not written either, as Django does not write them.
         """
-        update_fields: list = kwargs.get("update_fields", None)
-        created = self.pk is None
+        update_fields = kwargs.get("update_fields", None)
+        if update_fields is not None:
+            # Django accepts any iterable; this method appends to a list
+            kwargs["update_fields"] = update_fields = list(update_fields)
+        # A new row has no primary key yet, or is inserted with one chosen by
+        # the caller (`objects.create(pk=...)` forces the insert)
+        created = self.pk is None or bool(kwargs.get("force_insert"))
         deferred = self.get_deferred_fields()
-        if update_fields is None and not created and not kwargs.get("force_insert"):
+        if update_fields is None and not created:
             # A full save of an existing row writes every column but those of
             # `_OWNED_ELSEWHERE`; an insert still writes everything
             kwargs["update_fields"] = update_fields = [
@@ -1529,6 +1609,8 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
 
         # Reset to no refresh
         refresh_dependent_data = False
+        # Whether this save moves the measurement to another dataset
+        moved = False
 
         # Strategies to detect changes in significant fields:
         # https://stackoverflow.com/questions/1355150/when-saving-how-can-you-check-if-a-field-has-changed
@@ -1554,6 +1636,12 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                         f"Saving topography {self.id} leaves {', '.join(dropped)} "
                         "as the row has them; the instance's values are not written."
                     )
+
+            # Django accepts the foreign key under its field or column name
+            moved = (
+                update_fields is None
+                or not {"surface", "surface_id"}.isdisjoint(update_fields)
+            ) and self.surface_id != old_obj.surface_id
 
             # Check which fields actually changed
             changed_fields = [
@@ -1597,7 +1685,25 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             if update_fields is not None and "data_version" not in update_fields:
                 update_fields.append("data_version")
 
-        super().save(*args, **kwargs)
+        with transaction.atomic():
+            if created and self.position is None:
+                # A new measurement goes to the end of its dataset: the place is
+                # taken under the dataset's lock, which reorders and other
+                # inserts hold too, and kept through the insert
+                Surface.all_objects.select_for_update().filter(
+                    pk=self.surface_id
+                ).first()
+                self.position = Surface.next_measurement_position(self.surface)
+            elif moved:
+                # Moved to another dataset: it goes to the end of that one, a
+                # place taken under its lock
+                Surface.all_objects.select_for_update().filter(
+                    pk=self.surface_id
+                ).first()
+                self.position = Surface.next_measurement_position(self.surface)
+                if "position" not in update_fields:
+                    update_fields.append("position")
+            super().save(*args, **kwargs)
         if refresh_dependent_data:
             self.refresh_from_db(fields=["data_version"])
 
@@ -2047,6 +2153,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         # ...and must not inherit an in-flight state, which would block the claim
         copy.task_state = Topography.NOTRUN
         copy.surface = to_surface
+        # Appended to the dataset it is copied to (see `save`); copying a whole
+        # dataset copies its measurements in order, which keeps their order
+        copy.position = None
 
         # Set permissions
         copy.permissions = to_surface.permissions
