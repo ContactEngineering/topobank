@@ -4,6 +4,8 @@ and its entry in the folder published together."""
 
 import io
 import json
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +13,7 @@ from django.apps import apps
 from django.contrib.admin.sites import site
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
-from django.db import transaction
+from django.db import DatabaseError, connection, transaction
 
 from topobank.files.models import Manifest, ManifestSet
 
@@ -326,3 +328,186 @@ def test_the_application_leaves_the_plain_key_to_uploads(folder):
     assert manifest.file.name != manifest.generate_storage_path()
     assert manifest.file.name.endswith("/a.json")
     assert manifest.filename == "a.json"
+
+
+def test_the_admin_does_not_edit_what_is_written_with_the_file(rf, admin_user):
+    """A form compares these with the row as it is on submit: editable, an edit
+    of the note would write back those of a file replaced after it was shown."""
+    request = rf.get("/")
+    request.user = admin_user
+    readonly = site._registry[Manifest].get_readonly_fields(request)
+    assert {"confirmed_at", "size_bytes"} <= set(readonly)
+
+
+@pytest.mark.django_db
+def test_a_manifest_created_with_a_file_stores_it_under_a_key_of_its_own(folder):
+    manifest = Manifest.objects.create(
+        filename="a.txt",
+        folder=folder,
+        permissions=folder.permissions,
+        kind="raw",
+        file=ContentFile(b"abc", name="a.txt"),
+    )
+    manifest = Manifest.objects.get(pk=manifest.pk)
+    assert manifest.file.name != manifest.generate_storage_path()
+    assert manifest.file.name.endswith("/a.txt")
+    assert manifest.read() == b"abc"
+    assert manifest.size_bytes == 3
+    # Confirmed as the caller set it, not by storing the file
+    assert manifest.confirmed_at is None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_manifest_created_with_a_file_is_published_with_it(folder, mocker):
+    mocker.patch.object(
+        default_storage.__class__, "_save", side_effect=OSError("storage is down")
+    )
+    with pytest.raises(OSError):
+        Manifest.objects.create(
+            filename="a.txt",
+            folder=folder,
+            permissions=folder.permissions,
+            kind="raw",
+            file=ContentFile(b"abc", name="a.txt"),
+        )
+    assert not Manifest.objects.filter(filename="a.txt").exists()
+
+
+@pytest.mark.django_db
+def test_a_cleared_file_is_not_valid(folder):
+    folder.save_json("a.json", {"v": 1})
+    folder.save_json("b.json", {"v": 2})
+    Manifest.objects.filter(folder=folder, filename="b.json").update(file="")
+    Manifest.objects.create(
+        filename="c.json", folder=folder, permissions=folder.permissions,
+        confirmed_at=Manifest.objects.get(filename="a.json").confirmed_at,
+    )
+    assert [m.filename for m in folder.get_valid_files()] == ["a.json"]
+
+
+def _slow_storage(mocker, started, release):
+    """Storage whose writes signal `started` and wait for `release`."""
+    save = default_storage.__class__._save
+
+    def slow(storage, name, content):
+        started.set()
+        assert release.wait(timeout=30)
+        return save(storage, name, content)
+
+    mocker.patch.object(default_storage.__class__, "_save", slow)
+
+
+def _in_thread(target):
+    errors = []
+
+    def run():
+        try:
+            target()
+        except Exception as exc:  # pragma: no cover - surfaced by the tests
+            errors.append(exc)
+        finally:
+            connection.close()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread, errors
+
+
+def _wait_for_a_lock_wait(thread, timeout=10):
+    """Wait until another connection waits for a lock."""
+    deadline = time.monotonic() + timeout
+    with connection.cursor() as cursor:
+        while time.monotonic() < deadline:
+            # The activity is read once per transaction unless cleared
+            cursor.execute("SELECT pg_stat_clear_snapshot()")
+            cursor.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                "AND datname = current_database() AND pid <> pg_backend_pid()"
+            )
+            if cursor.fetchone()[0]:
+                return
+            assert thread.is_alive(), "the thread ended without waiting"
+            time.sleep(0.05)
+    raise AssertionError("no connection waits for a lock")
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_first_writes_of_a_file_both_succeed(folder, mocker):
+    """The second insert of the entry waits for the first write and then
+    replaces its file, rather than failing on the unique folder and name."""
+    started, release = threading.Event(), threading.Event()
+    _slow_storage(mocker, started, release)
+    first, first_errors = _in_thread(lambda: folder.save_json("a.json", {"v": 1}))
+    assert started.wait(timeout=30)
+    second, second_errors = _in_thread(lambda: folder.save_json("a.json", {"v": 2}))
+    # The second waits for the first's entry, which its insert collides with
+    _wait_for_a_lock_wait(second)
+    release.set()
+    first.join(timeout=30)
+    second.join(timeout=30)
+    assert not first_errors and not second_errors, first_errors + second_errors
+    (manifest,) = Manifest.objects.filter(folder=folder, filename="a.json")
+    assert json.loads(manifest.read()) in ({"v": 1}, {"v": 2})
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_replacement_holds_no_lock_while_it_uploads(folder, mocker):
+    folder.save_json("a.json", {"v": 1})
+    manifest = Manifest.objects.get(folder=folder, filename="a.json")
+    started, release = threading.Event(), threading.Event()
+    _slow_storage(mocker, started, release)
+    thread, errors = _in_thread(lambda: folder.save_json("a.json", {"v": 2}))
+    try:
+        assert started.wait(timeout=30)
+        with transaction.atomic():
+            try:
+                Manifest.objects.select_for_update(nowait=True).get(pk=manifest.pk)
+            except DatabaseError:
+                pytest.fail("the manifest is locked while its file is uploaded")
+    finally:
+        release.set()
+        thread.join(timeout=30)
+    assert not errors, errors
+    assert json.loads(Manifest.objects.get(pk=manifest.pk).read()) == {"v": 2}
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_failed_size_lookup_removes_what_was_stored(folder, mocker):
+    """The size of a stream that cannot tell is asked from storage once the
+    file is stored: should that fail, the object is removed again, and the
+    instance keeps the file it had."""
+    folder.save_json("a.json", {"v": 1})
+    manifest = Manifest.objects.get(folder=folder, filename="a.json")
+    old_name = manifest.file.name
+    stored = []
+    save = default_storage.__class__._save
+
+    def recording(storage, name, content):
+        stored.append(save(storage, name, content))
+        return stored[-1]
+
+    mocker.patch.object(default_storage.__class__, "_save", recording)
+    mocker.patch.object(
+        default_storage.__class__, "size", side_effect=OSError("HEAD timed out")
+    )
+
+    class Unsized(io.RawIOBase):
+        def __init__(self, data):
+            self._data = io.BytesIO(data)
+
+        def readable(self):
+            return True
+
+        def readinto(self, buffer):
+            chunk = self._data.read(len(buffer))
+            buffer[: len(chunk)] = chunk
+            return len(chunk)
+
+    from django.core.files.base import File
+
+    with pytest.raises(OSError):
+        manifest.save_file(File(Unsized(b"new")))
+    mocker.stopall()
+    assert stored and not default_storage.exists(stored[0])
+    assert manifest.file.name == old_name
+    assert Manifest.objects.get(pk=manifest.pk).file.name == old_name
