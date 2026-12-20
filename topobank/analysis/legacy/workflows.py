@@ -115,11 +115,65 @@ def _finite_range(values):
     return [float(finite.min()), float(finite.max())]
 
 
+def series_entry(series, file, primary_key="x"):
+    """
+    The entry for a data series in a result: the name of the file the series is
+    written to, and what a plot needs to know about it without reading that
+    file.
+
+    A workflow writes each series into a file of its own, and puts the entries
+    into its result, e.g.
+
+    ```
+    entries = []
+    for i, s in enumerate(series):
+        filename = f"series-{i}.json"
+        analysis.folder.save_json(filename, s, cache_in_db=True)
+        entries.append(series_entry(s, filename))
+    return {..., "series": entries}
+    ```
+
+    Parameters
+    ----------
+    series : dict
+        The data series, with the name of the series (`name`), the data
+        (`primary_key` and `y`) and optionally whether it is shown at first
+        (`visible`).
+    file : str
+        Name of the file the series is written to.
+    primary_key : str, optional
+        The key of the abscissa of the series. Default is 'x'.
+
+    Returns
+    -------
+    dict
+        The entry: `file`, `name`, `nbDataPoints`, `visible` (if given), and
+        `xRange` and `yRange` (the extent of the finite data, if there is any).
+    """
+    entry = {"file": file, "name": series["name"], "nbDataPoints": len(series[primary_key])}
+    if "visible" in series:
+        entry["visible"] = series["visible"]
+    # The extent of the data, recorded here because this is where the series is
+    # still in memory. A plot that combines several results needs it to choose a
+    # display unit that suits the data, and reading the series back out of the
+    # object store to find out would defeat the purpose of writing them into
+    # files of their own (ContactEngineering/ce-ui#39).
+    for axis, key in (("x", primary_key), ("y", "y")):
+        if key in series:
+            data_range = _finite_range(series[key])
+            if data_range is not None:
+                entry[f"{axis}Range"] = data_range
+    return entry
+
+
 def wrap_series(series, primary_key="x"):
     """
     Wrap each data series into a `SplitDictionaryHere` with a consecutive name
     'series-0', 'series-1'. Each `SplitDictionaryHere` is written into a separate
     file by `store_split_dict`.
+
+    Deprecated: write the series with `ManifestSet.save_json` and put their
+    `series_entry` into the result.
 
     Parameters
     ----------
@@ -133,24 +187,21 @@ def wrap_series(series, primary_key="x"):
     wrapped_series : list
         The list of wrapped data series.
     """
+    warnings.warn(
+        "`wrap_series` is deprecated: write each series with "
+        "`ManifestSet.save_json` and put its `series_entry` into the result.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     wrapped_series = []
-    for i, s in enumerate(series):
-        supplementary = {"name": s["name"], "nbDataPoints": len(s[primary_key])}
-        if "visible" in s:
-            supplementary["visible"] = s["visible"]
-        # The extent of the data, recorded here because this is where the series
-        # is still in memory. A plot that combines several results needs it to
-        # choose a display unit that suits the data, and reading the series back
-        # out of the object store to find out would defeat the purpose of
-        # splitting them off (ContactEngineering/ce-ui#39).
-        for axis, key in (("x", primary_key), ("y", "y")):
-            if key in s:
-                data_range = _finite_range(s[key])
-                if data_range is not None:
-                    supplementary[f"{axis}Range"] = data_range
-        wrapped_series.append(
-            SplitDictionaryHere(f"series-{i}", s, supplementary=supplementary)
-        )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        for i, s in enumerate(series):
+            supplementary = series_entry(s, None, primary_key=primary_key)
+            del supplementary["file"]
+            wrapped_series.append(
+                SplitDictionaryHere(f"series-{i}", s, supplementary=supplementary)
+            )
     return wrapped_series
 
 

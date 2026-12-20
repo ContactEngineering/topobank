@@ -253,3 +253,74 @@ def test_filter_and_order_analyses_drops_surface_analysis_for_single_topography(
     # With only one topography the surface-level (averaged) analysis is dropped.
     assert ta in ordered
     assert sa not in ordered
+
+
+@pytest.mark.django_db
+def test_filter_and_order_analyses_follows_measurement_order(test_workflow):
+    import topobank.testing.workflows  # noqa: F401
+
+    from topobank.testing.factories import (
+        SurfaceAnalysisFactory,
+        SurfaceFactory,
+        Topography2DFactory,
+    )
+
+    user = UserFactory()
+    surface = SurfaceFactory(created_by=user)
+    topos = [Topography2DFactory(surface=surface) for _ in range(3)]
+    analyses = {
+        t.pk: TopographyAnalysisFactory(
+            subject_topography=t, workflow_name=test_workflow.name, result=None
+        )
+        for t in topos
+    }
+    sa = SurfaceAnalysisFactory(
+        subject_surface=surface, workflow_name=test_workflow.name, result=None
+    )
+
+    # Uploaded as 0, 1, 2; the user wants 2, 0, 1
+    surface.set_measurement_order([topos[2], topos[0], topos[1]])
+    for a in analyses.values():
+        a.subject_topography.refresh_from_db()
+
+    ordered = filter_and_order_analyses([*analyses.values(), sa])
+
+    assert ordered == [
+        sa,
+        analyses[topos[2].pk],
+        analyses[topos[0].pk],
+        analyses[topos[1].pk],
+    ]
+
+
+@pytest.mark.django_db
+def test_reordering_one_dataset_keeps_the_order_of_the_datasets(test_workflow):
+    import topobank.testing.workflows  # noqa: F401
+
+    from topobank.testing.factories import SurfaceFactory, Topography2DFactory
+
+    user = UserFactory()
+    surface_a = SurfaceFactory(created_by=user)
+    surface_b = SurfaceFactory(created_by=user)
+    # Measurement ids: A = (1, 4), B = (2, 3)
+    a1 = Topography2DFactory(surface=surface_a)
+    b1 = Topography2DFactory(surface=surface_b)
+    b2 = Topography2DFactory(surface=surface_b)
+    a2 = Topography2DFactory(surface=surface_a)
+    analyses = {
+        t.pk: TopographyAnalysisFactory(
+            subject_topography=t, workflow_name=test_workflow.name, result=None
+        )
+        for t in (a1, b1, b2, a2)
+    }
+
+    def ordered():
+        for a in analyses.values():
+            a.subject_topography.refresh_from_db()
+        return [
+            a.subject_topography for a in filter_and_order_analyses(analyses.values())
+        ]
+
+    assert ordered() == [a1, a2, b1, b2]
+    surface_a.set_measurement_order([a2, a1])
+    assert ordered() == [a2, a1, b1, b2]

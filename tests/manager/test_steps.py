@@ -80,6 +80,22 @@ def test_a_configured_step_writes_into_the_derived_folder(marker):
 
 
 @pytest.mark.django_db
+def test_the_metadata_step_keeps_the_header_of_the_file(settings):
+    settings.TOPOBANK_PROCESSING_STEPS = ["squeezed", "metadata"]
+    topo = Topography2DFactory(filename="example3.di")
+
+    assert "metadata.json" in _names(topo)
+    metadata = topo.derived.read_json("metadata.json")
+    assert isinstance(metadata, dict) and len(metadata) > 0
+    assert topo.processing_steps.get(name="metadata").succeeded
+
+    # A file without a header gets none, and lacks nothing
+    plain = Topography2DFactory(size_x=1, size_y=1)
+    assert "metadata.json" not in _names(plain)
+    assert plain.processing_steps.get(name="metadata").succeeded
+
+
+@pytest.mark.django_db
 def test_a_step_that_does_not_apply_to_the_kind_does_not_run(marker):
     topo = Topography1DFactory()
 

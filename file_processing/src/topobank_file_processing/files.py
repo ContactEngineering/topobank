@@ -21,6 +21,10 @@ DEEPZOOM_FILENAME = "dzi.json"
 #: HTTP range requests
 PYRAMID_FILENAME = "pyramid.ozx"
 
+#: Name of the metadata the reader found in the header of the data file
+#: (`raw_metadata`), as JSON
+METADATA_FILENAME = "metadata.json"
+
 #: Name of the index of a derived folder (`schemas.DerivedIndex`): its files, the
 #: step that wrote each, the steps' versions, and the digest of the parameters
 INDEX_FILENAME = "index.json"
