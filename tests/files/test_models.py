@@ -48,13 +48,17 @@ def test_file_delete_via_folder(user_alice, mocker):
 def test_deepcopy():
     manifest = ManifestFactory(permissions=PermissionSet.objects.create())
     assert manifest.exists()
-    assert manifest.file.name == file_storage_path(manifest, manifest.filename)
     assert PermissionSet.objects.count() == 1
 
     manifest2 = manifest.deepcopy()
     assert PermissionSet.objects.count() == 1
     assert manifest2.exists()
-    assert manifest2.file.name == file_storage_path(manifest2, manifest2.filename)
+    # Stored by the application, under a key of its own in the copy's
+    # directory: the plain key is left to a direct upload
+    plain = file_storage_path(manifest2, manifest2.filename)
+    assert manifest2.file.name != plain
+    assert manifest2.file.name.startswith(plain.rsplit("/", 1)[0] + "/")
+    assert manifest2.file.name.endswith(f"/{manifest2.filename}")
 
     manifest.delete()
     assert PermissionSet.objects.count() == 1

@@ -329,7 +329,10 @@ def test_a_confirmed_manifest_that_lost_its_file_is_confirmed_again(broker):
     topo = Topography1DFactory()
     manifest = Manifest.objects.get(pk=topo.datafile_id)
     confirmed_at = manifest.confirmed_at
-    path = manifest.file.name
+    # Where a direct upload is, and `confirm_upload` looks for it (the
+    # factory stores the file as the application does, under a key of its own)
+    path = manifest.generate_storage_path()
+    default_storage.save(path, ContentFile(manifest.read()))
     Manifest.objects.filter(pk=manifest.pk).update(file=None)
     manifest.refresh_from_db()
 

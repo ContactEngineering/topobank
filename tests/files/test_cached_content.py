@@ -585,3 +585,30 @@ def test_save_json_knows_the_size_without_asking_storage(folder, mocker):
     folder.save_json("a.json", {"unit": "µm"})
     manifest = Manifest.objects.get(folder=folder, filename="a.json")
     assert manifest.size_bytes == len('{"unit": "\\u00b5m"}'.encode())
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_rolled_back_first_write_is_not_confirmed_as_an_upload(folder):
+    """A manifest created ahead of an upload, whose first file the application
+    stores and then rolls back: what it stored is not where `confirm_upload`
+    looks for the upload, so the next read does not take it for one."""
+    manifest = Manifest.objects.create(
+        filename="a.json", folder=folder, permissions=folder.permissions, kind="der"
+    )
+    with pytest.raises(RuntimeError):
+        with transaction.atomic():
+            manifest.save_file(ContentFile(b'{"v": 1}'), cache_in_db=True)
+            assert manifest.file.name != manifest.generate_storage_path()
+            raise RuntimeError("rolled back")
+    manifest = Manifest.objects.get(pk=manifest.pk)
+    assert not manifest.confirm_upload()
+    assert not manifest.file
+
+
+@pytest.mark.django_db
+def test_the_application_leaves_the_plain_key_to_uploads(folder):
+    folder.save_json("a.json", {"v": 1})
+    manifest = Manifest.objects.get(folder=folder, filename="a.json")
+    assert manifest.file.name != manifest.generate_storage_path()
+    assert manifest.file.name.endswith("/a.json")
+    assert manifest.filename == "a.json"

@@ -731,45 +731,24 @@ class Manifest(PermissionMixin, models.Model):
         """Store `fobj` as the file, with `cached_content` as its copy, and
         delete the file it replaces.
 
-        A replacement is written first, under a key no other write uses: the
-        name of the file in a directory of its own (`_replacement_name`), so
-        that two writers replacing the file at once, or storage that
-        overwrites, cannot put different bytes under one key. The first file
-        of a manifest keeps the plain key, as an upload does, and is stored while
-        the row is locked, so that only one first write takes it. The reference
-        and the copy then change together, in one update of the locked row,
-        and the file that update displaces is deleted only once it is
-        committed. So storage and the copy do not disagree: not when storing
+        The file is written first, under a key no other write uses: the name
+        of the file in a directory of its own (`_replacement_name`), so that
+        two writers storing the file at once, or storage that overwrites,
+        cannot put different bytes under one key. Also the first file of a
+        manifest: the plain key is left to a direct upload, which
+        `confirm_upload` looks for there. The reference and the copy then
+        change together, in one update of the locked row, and the file that
+        update displaces is deleted only once it is committed. So storage and the copy do not disagree: not when storing
         fails (the old file and its copy stay), not when the transaction is
         rolled back (the old file is still there for the reference that comes
         back), and not when two writers replace the file at once (each stores
         its own object, and the last update wins with its own copy). A
         rollback leaves the new object behind in storage, unreferenced.
         """
-        if not self.file:
-            with transaction.atomic():
-                # Another writer may have stored the first file since this
-                # instance was loaded: the row decides, and stays locked until
-                # this first file is published, so that two first writes do
-                # not both take the plain key
-                current = (
-                    Manifest.objects.select_for_update()
-                    .values_list("file", flat=True)
-                    .get(pk=self.pk)
-                )
-                if not current:
-                    self._store_and_publish(
-                        fobj, self.filename, cached_content, size_bytes
-                    )
-                    return
-        self._store_and_publish(
-            fobj, self._replacement_name(), cached_content, size_bytes
-        )
-
-    def _store_and_publish(self, fobj, name, cached_content, size_bytes):
-        """Store `fobj` under `name`, then reference it, with `cached_content`,
-        in the locked row, and delete the file it displaces once committed."""
-        self.file.save(name, fobj, save=False)
+        # Never under the plain key (`generate_storage_path`), which is the
+        # direct upload's: `confirm_upload` would take an object a rolled-back
+        # write left there for the upload, and serve its bytes
+        self.file.save(self._replacement_name(), fobj, save=False)
         name = self.file.name
         confirmed_at = timezone.now()
         if size_bytes is None:
@@ -804,8 +783,8 @@ class Manifest(PermissionMixin, models.Model):
         self.cached_content = cached_content
 
     def _replacement_name(self):
-        """The name under which a file replacing this manifest's is stored:
-        its filename in a directory no other write uses. Only the storage key
+        """The name under which a file the application stores for this manifest
+        is stored: its filename in a directory no other write uses. Only the storage key
         changes; the filename of the manifest, and the name a download gets,
         stay."""
         return f"{secrets.token_hex(8)}/{self.filename}"
