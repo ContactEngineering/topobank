@@ -175,3 +175,51 @@ def test_steps_are_bounded_in_size_with_their_separators():
     normalized = data_history.normalize_processing_steps([step] * count)
     assert normalized == [step] * (count - 1)
     assert len(json.dumps(normalized)) <= data_history.MAX_STEPS_SIZE
+
+
+class _ArrayLike:
+    """An array-like as a reader might hand it over: converted by `tolist`."""
+
+    def __init__(self, items):
+        self.items = items
+
+    def tolist(self):
+        return list(self.items)
+
+
+class _Unconvertible:
+    def tolist(self):
+        raise RuntimeError("cannot be converted")
+
+
+@pytest.mark.parametrize(
+    "values", [list, tuple, _ArrayLike], ids=["list", "tuple", "array-like"]
+)
+def test_an_item_beyond_the_bound_is_never_converted(values):
+    """Only the items kept are converted: one beyond `MAX_PARAMETERS` that
+    cannot be does not drop those before it."""
+    items = [1] * data_history.MAX_PARAMETERS + [_Unconvertible()]
+    steps = [{"name": "filter", "parameters": {"values": values(items)}}]
+    assert data_history.normalize_processing_steps(steps) == [
+        {"name": "filter",
+         "parameters": {"values": [1] * data_history.MAX_PARAMETERS}}
+    ]
+
+
+def test_an_item_that_cannot_be_converted_is_dropped_alone():
+    steps = [{"name": "filter", "parameters": {
+        "values": _ArrayLike([1, _Unconvertible(), 2]),
+        "set": {_Unconvertible()},
+    }}]
+    assert data_history.normalize_processing_steps(steps) == [
+        {"name": "filter", "parameters": {"values": [1, 2], "set": []}}
+    ]
+
+
+def test_a_large_array_is_cut_before_it_is_converted():
+    array = np.arange(10**6, dtype=np.longdouble).reshape(1000, 1000)
+    steps = [{"name": "filter", "parameters": {"array": array}}]
+    normalized = data_history.normalize_processing_steps(steps)
+    values = normalized[0]["parameters"]["array"]
+    assert len(values) == data_history.MAX_PARAMETERS
+    assert values[1] == [float(i) for i in range(1000, 1000 + data_history.MAX_PARAMETERS)]
