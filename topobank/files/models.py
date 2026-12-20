@@ -100,8 +100,15 @@ class ManifestSet(PermissionMixin, models.Model):
         return manifest.open(mode)
 
     def read_json(self, filename: str) -> dict:
-        with self.open_file(filename) as f:
-            return json.load(f)
+        """The JSON file `filename`, read through the file cache (see
+        `Manifest.read_content`)."""
+        try:
+            manifest = self.files.get(filename=filename)
+        except Manifest.DoesNotExist:
+            raise FileNotFoundError(
+                f"Manifest for file '{filename}' not found in folder"
+            )
+        return json.loads(manifest.read_content())
 
     def read_xarray(self, filename: str) -> xarray.Dataset:
         with self.open_file(filename, mode="rb") as f:
@@ -481,6 +488,14 @@ class Manifest(PermissionMixin, models.Model):
         file = self._file_or_raise()
         with missing_file_guard(self):
             return file.read(*args, **kwargs)
+
+    def read_content(self) -> bytes:
+        """The whole content of the file, as bytes. A small file the system
+        wrote is read from the file cache, and kept there once read from
+        storage (see `topobank.files.cache`)."""
+        from .cache import read_content
+
+        return read_content(self)
 
     def save(self, *args, **kwargs):
         created = self.pk is not None  # True on creation of the manifest

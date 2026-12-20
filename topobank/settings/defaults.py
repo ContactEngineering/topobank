@@ -113,3 +113,20 @@ TOPOBANK_PROCESSING_STEP_OPTIONS = {}
 #: The dependencies of a workflow are scheduled by the Celery task itself and do
 #: not pass through the dispatcher.
 TOPOBANK_WORKFLOW_DISPATCHER = None
+
+#: The cache (an alias in `CACHES`) that keeps the content of small files the
+#: system writes, so that reading them needs no request to storage
+#: (`topobank.files.cache`). Its entries expire; with Redis shared with the
+#: Celery broker, use an eviction policy that evicts only keys that expire
+#: (`volatile-lru`).
+TOPOBANK_FILE_CACHE = "default"
+
+#: Largest file, in bytes, whose content is kept in the file cache; 0 caches none
+TOPOBANK_FILE_CACHE_MAX_BYTES = 256 * 1024
+
+#: Seconds an entry of the file cache lives
+TOPOBANK_FILE_CACHE_TIMEOUT = 24 * 60 * 60
+
+#: Threads that read files missing in the cache from storage at once, when many
+#: are read together (`topobank.files.cache.read_contents`)
+TOPOBANK_FILE_CACHE_READ_WORKERS = 16
