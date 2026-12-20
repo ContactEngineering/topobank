@@ -142,12 +142,15 @@ class Command(BaseCommand):
                         nb_skipped += 1
                         continue
                     # Only if the file is still the one that was read: a file
-                    # stored meanwhile is confirmed anew (see `save_file`), and
-                    # one being replaced has lost its reference first
+                    # stored meanwhile has a key of its own and is confirmed
+                    # anew (see `Manifest.save_file`), and any other save of
+                    # the manifest, such as a replacement in the admin that
+                    # may reuse the key, changes `updated_at`
                     nb_copied += Manifest.objects.filter(
                         pk=manifest.pk,
                         file=manifest.file.name,
                         confirmed_at=manifest.confirmed_at,
+                        updated_at=manifest.updated_at,
                         cached_content__isnull=True,
                     ).update(cached_content=text)
                 self.stdout.write(

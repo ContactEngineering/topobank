@@ -29,6 +29,17 @@ from .utils import confined_key, file_storage_path, is_folder_filename, is_stora
 
 _log = logging.getLogger(__name__)
 
+
+def _delete_from_storage(names):
+    """Delete the replaced files `names` from storage; one that cannot be
+    deleted is left behind, unreferenced."""
+    for name in names:
+        try:
+            default_storage.delete(name)
+        except Exception as exc:
+            _log.warning("Could not delete replaced file %s: %s", name, exc)
+
+
 #: Sent by `Manifest.confirm_upload` when it confirms an upload that had not
 #: been confirmed (``sender=Manifest, manifest=...``), inside the transaction
 #: that records the confirmation: what a receiver writes commits with it, or
@@ -193,31 +204,17 @@ class ManifestSet(PermissionMixin, models.Model):
         reading it needs no request to storage. The writer decides: nothing is
         copied unless asked for.
         """
-        # Check whether file exists in this folder, and delete if it does
         fobj.name = filename  # Make sure the filenames are the same
         try:
             manifest = self.files.get(filename=filename)
-            created = False
         except Manifest.DoesNotExist:
             manifest = Manifest.objects.create(filename=filename)
-            created = True
         manifest.permissions = self.permissions
         manifest.folder = self
         manifest.kind = kind
-        cached_content = (
-            content_for_db(fobj, filename=filename) if cache_in_db else None
-        )
-        if not created:
-            # The reference and the copy go with the file, in one update:
-            # should storing the new file fail, the manifest must neither point
-            # to the deleted file nor serve its content
-            manifest.file.delete(save=False)
-            manifest.cached_content = None
-            manifest.save(update_fields=["file", "cached_content"])
-        manifest.cached_content = cached_content
-        manifest.file = fobj
-        manifest.confirmed_at = timezone.now()
-        manifest.save()
+        manifest.save(update_fields=["permissions", "folder", "kind"])
+        # Replaces the file it has, together with the copy of its content
+        manifest.save_file(fobj, cache_in_db=cache_in_db)
 
     def save_json(self, filename: str, data, cache_in_db: bool = False):
         """Store `data` as the JSON file `filename` (see `save_file`)."""
@@ -706,24 +703,61 @@ class Manifest(PermissionMixin, models.Model):
             content_for_db(fobj, filename=self.filename) if cache_in_db else None
         )
         self._cached_stream = None
-        if self.file:
-            # The reference goes with the file: should storing the new file
-            # fail, the manifest must not keep pointing at a deleted one, nor
-            # keep the copy of its content
-            self.file.delete(save=False)
-            self.cached_content = None
-            self.save(update_fields=["file", "cached_content"])
-        self.file.save(self.filename, fobj, save=False)
-        self.confirmed_at = timezone.now()
-        self.cached_content = cached_content
-        # The size of an in-memory or local file comes from the content; only
-        # for a file that lives in storage would `fobj.size` ask storage
         if size_bytes is None:
+            # The size of an in-memory or local file comes from the content;
+            # only for a file that lives in storage would this ask storage
             size_bytes = getattr(fobj, "size", None)
-        self.size_bytes = size_bytes if size_bytes is not None else self.file.size
-        self.save(
-            update_fields=["file", "confirmed_at", "size_bytes", "cached_content"]
-        )
+        self._store_replacing(fobj, cached_content, size_bytes)
+
+    def _store_replacing(self, fobj, cached_content, size_bytes):
+        """Store `fobj` as the file, with `cached_content` as its copy, and
+        delete the file it replaces.
+
+        The new file is written first, under a key of its own: storage that
+        does not overwrite (`AWS_S3_FILE_OVERWRITE = False`, as deployed, or a
+        filesystem) names it anew while the old file is still there. The
+        reference and the copy then change together, in one update, and the
+        old file is deleted only once that update is committed. So storage and
+        the copy do not disagree: not when storing fails (the old file and its
+        copy stay), not when the transaction is rolled back (the old file is
+        still there for the reference that comes back), and not when two
+        writers replace the file at once (each stores its own object, and the
+        last update wins with its own copy). A rollback leaves the new object
+        behind in storage, unreferenced.
+
+        Storage that overwrites stores the new file under the old key; then
+        none of this holds, and the old file is not deleted, since it is the
+        new one.
+        """
+        previous = self.file.name if self.file else None
+        self.file.save(self.filename, fobj, save=False)
+        name = self.file.name
+        confirmed_at = timezone.now()
+        if size_bytes is None:
+            size_bytes = self.file.size
+        with transaction.atomic():
+            # The file to delete is the one referenced when the new one takes
+            # its place, which a concurrent writer may have replaced meanwhile
+            current = (
+                Manifest.objects.select_for_update()
+                .filter(pk=self.pk)
+                .values_list("file", flat=True)
+                .first()
+            )
+            Manifest.objects.filter(pk=self.pk).update(
+                file=name,
+                cached_content=cached_content,
+                confirmed_at=confirmed_at,
+                size_bytes=size_bytes,
+                updated_at=confirmed_at,
+            )
+            stale = {previous, current} - {name, None, ""}
+            if stale:
+                transaction.on_commit(lambda: _delete_from_storage(stale))
+        self.confirmed_at = confirmed_at
+        self.updated_at = confirmed_at
+        self.size_bytes = size_bytes
+        self.cached_content = cached_content
 
     def deepcopy(self, permissions=None):
         # With all fields: an instance with deferred ones is saved as an update

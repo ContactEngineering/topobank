@@ -9,7 +9,7 @@ from django.apps import apps
 from django.contrib.admin.sites import site
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
-from django.db import connection
+from django.db import connection, transaction
 from django.test.utils import CaptureQueriesContext
 
 from topobank.files.models import Manifest, ManifestSet, content_for_db
@@ -172,10 +172,12 @@ def test_content_for_db_reads_at_most_one_byte_beyond_the_limit(settings):
 
 
 @pytest.mark.django_db(transaction=True)
-def test_a_failed_replacement_does_not_serve_the_old_copy(folder, mocker):
-    """Outside a transaction, as in a worker: the old reference and its copy are
-    gone before the new file is stored."""
+def test_a_failed_replacement_keeps_the_old_file_and_its_copy(folder, mocker):
+    """Outside a transaction, as in a worker: the new file is stored before the
+    old one is touched, so when storing fails the old file and its copy stay,
+    and they agree."""
     folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    old_name = Manifest.objects.get(folder=folder, filename="a.json").file.name
     # Whichever storage backend the tests run with (`__class__` of the lazy
     # `default_storage` is that of the backend)
     mocker.patch.object(
@@ -183,8 +185,47 @@ def test_a_failed_replacement_does_not_serve_the_old_copy(folder, mocker):
     )
     with pytest.raises(OSError):
         folder.save_json("a.json", {"v": 2}, cache_in_db=True)
+    mocker.stopall()
     manifest = Manifest.with_content.get(folder=folder, filename="a.json")
-    assert manifest.cached_content is None
+    assert manifest.file.name == old_name
+    assert default_storage.exists(old_name)
+    assert manifest.cached_content == '{"v": 1}'
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_replacement_gets_a_key_of_its_own_and_deletes_the_old_file(folder):
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    old_name = Manifest.objects.get(folder=folder, filename="a.json").file.name
+    folder.save_json("a.json", {"v": 2}, cache_in_db=True)
+    manifest = Manifest.with_content.get(folder=folder, filename="a.json")
+    assert manifest.file.name != old_name
+    assert not default_storage.exists(old_name)
+    assert manifest.cached_content == '{"v": 2}'
+    with default_storage.open(manifest.file.name) as fobj:
+        assert json.load(fobj) == {"v": 2}
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_rolled_back_replacement_leaves_the_old_file_and_its_copy(folder):
+    """Storage is not transactional: the old file is deleted only after the
+    replacement is committed, so the reference a rollback restores still has
+    its file, and the copy matches it."""
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    old_name = Manifest.objects.get(folder=folder, filename="a.json").file.name
+
+    class Rollback(Exception):
+        pass
+
+    with pytest.raises(Rollback):
+        with transaction.atomic():
+            folder.save_json("a.json", {"v": 2}, cache_in_db=True)
+            raise Rollback
+    manifest = Manifest.with_content.get(folder=folder, filename="a.json")
+    assert manifest.file.name == old_name
+    assert default_storage.exists(old_name)
+    assert manifest.cached_content == '{"v": 1}'
+    with default_storage.open(old_name) as fobj:
+        assert json.load(fobj) == {"v": 1}
 
 
 @pytest.mark.django_db
