@@ -124,15 +124,23 @@ class ManifestSet(PermissionMixin, models.Model):
         # fails leaves no manifest without a file in the folder (nor the
         # metadata of a write that did not happen on one that has a file)
         with transaction.atomic():
-            try:
-                manifest = self.files.get(filename=filename)
-            except Manifest.DoesNotExist:
-                manifest = Manifest.objects.create(filename=filename)
+            # Of two first writes of a file, the one whose insert loses waits
+            # for the other and then replaces its file (`get_or_create` takes
+            # the entry that exists by then)
+            manifest, _ = Manifest.objects.get_or_create(
+                folder=self,
+                filename=filename,
+                defaults={"permissions": self.permissions, "kind": kind},
+            )
+            # Written with the file, in the update of the locked row once the
+            # file is stored, so that no lock is held during the upload
             manifest.permissions = self.permissions
-            manifest.folder = self
             manifest.kind = kind
-            manifest.save(update_fields=["permissions", "folder", "kind"])
-            manifest.save_file(fobj)
+            manifest._store_replacing(
+                fobj,
+                _size_in_bytes(fobj),
+                also={"permissions": self.permissions, "kind": kind},
+            )
 
     def save_json(self, filename: str, data):
         """Store `data` as the JSON file `filename` (see `save_file`)."""
@@ -217,7 +225,14 @@ class ManifestSet(PermissionMixin, models.Model):
 
     def get_valid_files(self) -> models.QuerySet["Manifest"]:
         # NOTE: "files" is the reverse `related_name` for the relation to `FileManifest`
-        return self.get_files().filter(confirmed_at__isnull=False)
+        # Confirmed and with a file: a file that was cleared keeps the time it
+        # was confirmed
+        return (
+            self.get_files()
+            .filter(confirmed_at__isnull=False)
+            .exclude(file__isnull=True)
+            .exclude(file="")
+        )
 
     def find_file(self, filename: str) -> "Manifest":
         return self.files.get(filename=filename)
@@ -500,16 +515,23 @@ class Manifest(PermissionMixin, models.Model):
     def save(self, *args, **kwargs):
         created = self.pk is not None  # True on creation of the manifest
         file = None
-        if not created and self.file:
-            # We have a file but no id yet hence cannot create a storage path
+        if not created and self.file and not self.file._committed:
+            # A new manifest with a file to store: the storage path needs the
+            # id, so the row is inserted first, and the file stored under a key
+            # of its own (`_store_replacing`) in the same transaction, so that
+            # the manifest is published with its file. It is confirmed as the
+            # caller set it.
             file = self.file
             self.file = None
+            with transaction.atomic():
+                super().save(*args, **kwargs)
+                self._store_replacing(
+                    file.file if hasattr(file, "file") else file,
+                    _size_in_bytes(file),
+                    confirm=False,
+                )
+            return
         super().save(*args, **kwargs)
-        if file:
-            # Now set the file name; we have an id and can create a storage path and
-            # upload the file
-            self.file = file
-            super().save(update_fields=["file"])
         # We have no file but a file name; make sure no file with the same name already
         # exists at the targeted storage location
         if not created and not self.file and self.filename:
@@ -540,22 +562,28 @@ class Manifest(PermissionMixin, models.Model):
         itself is as confirmed as an upload that was found in storage. Pass
         `size_bytes` where the caller knows it, so that storage need not be asked.
         """
-        if self.kind == "att":
-            # A storage backend that is not told the type guesses it from the
-            # name, and would serve an `.html` or `.svg` attachment inline
-            from .upload import storage_content_type
-
-            if not isinstance(fobj, File):
-                fobj = File(fobj)
-            fobj.content_type = self.content_type or storage_content_type(
-                self.filename
-            )
         if size_bytes is None:
             size_bytes = _size_in_bytes(fobj)
         self._store_replacing(fobj, size_bytes)
 
-    def _store_replacing(self, fobj, size_bytes):
+    def _with_content_type(self, fobj):
+        """`fobj`, told its content type if it is an attachment: a storage
+        backend that is not told the type guesses it from the name, and would
+        serve an `.html` or `.svg` attachment inline."""
+        if self.kind != "att":
+            return fobj
+        from .upload import storage_content_type
+
+        if not isinstance(fobj, File):
+            fobj = File(fobj)
+        fobj.content_type = self.content_type or storage_content_type(self.filename)
+        return fobj
+
+    def _store_replacing(self, fobj, size_bytes, confirm=True, also=None):
         """Store `fobj` as the file, and delete the file it replaces.
+
+        `confirm` confirms the manifest with the file; `also` are further
+        columns written with it, in the same update.
 
         The file is written first, under a key no other write uses: the name
         of the file in a directory of its own (`_replacement_name`), so that
@@ -569,18 +597,23 @@ class Manifest(PermissionMixin, models.Model):
         also when the transaction is rolled back (the old file is still there
         for the reference that comes back), and when two writers replace the
         file at once (each stores its own object, and the last update wins). A
-        rollback leaves the new object behind in storage, unreferenced.
+        rollback leaves the new object behind in storage, unreferenced. A write
+        that fails once the object is stored removes it again, and leaves the
+        instance with the file it had.
         """
+        fobj = self._with_content_type(fobj)
+        previous = self.file.name if self.file else None
         # Never under the plain key (`generate_storage_path`), which is the
         # direct upload's: `confirm_upload` would take an object a rolled-back
         # write left there for the upload, and serve its bytes
         self.file.save(self._replacement_name(), fobj, save=False)
         name = self.file.name
-        confirmed_at = timezone.now()
-        if size_bytes is None:
-            # What storage holds, for a size the content did not tell
-            size_bytes = self.file.size
+        now = timezone.now()
+        confirmed_at = now if confirm else self.confirmed_at
         try:
+            if size_bytes is None:
+                # What storage holds, for a size the content did not tell
+                size_bytes = self.file.size
             with transaction.atomic():
                 # The file to delete is the one the row references when the new
                 # one takes its place: a concurrent writer may have replaced the
@@ -594,16 +627,20 @@ class Manifest(PermissionMixin, models.Model):
                     file=name,
                     confirmed_at=confirmed_at,
                     size_bytes=size_bytes,
-                    updated_at=confirmed_at,
+                    updated_at=now,
+                    **(also or {}),
                 )
                 if current and current != name:
                     transaction.on_commit(lambda: _delete_from_storage({current}))
-        except Manifest.DoesNotExist:
-            # Deleted while the file was stored: nothing references it
+        except BaseException:
+            # Not published (also when the manifest was deleted while the file
+            # was stored): nothing references the object, and the instance
+            # keeps the file it had
             _delete_from_storage({name})
+            self.file.name = previous
             raise
         self.confirmed_at = confirmed_at
-        self.updated_at = confirmed_at
+        self.updated_at = now
         self.size_bytes = size_bytes
 
     def _replacement_name(self):

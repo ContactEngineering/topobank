@@ -10,6 +10,10 @@ class FileManifestAdmin(admin.ModelAdmin):
     list_display = ("id", "file", "kind", "is_valid", "created_at", "updated_at")
     list_filter = ("kind",)
     ordering = ["-created_at"]
+    # Written with the file, by `Manifest.save_file` and `confirm_upload`: the
+    # form compares them with the row as it is on submit, so an edit of the
+    # note would write back those of a file replaced after the form was shown
+    readonly_fields = ("confirmed_at", "size_bytes")
 
     def save_model(self, request, obj, form, change):
         if not change:

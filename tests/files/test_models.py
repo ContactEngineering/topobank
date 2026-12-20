@@ -1,5 +1,6 @@
 import pytest
 from django.apps import apps
+from django.core.files.storage import default_storage
 
 from topobank.files.models import Manifest, ManifestSet
 from topobank.files.utils import file_storage_path
@@ -9,39 +10,51 @@ PermissionSet = apps.get_model('authorization', 'PermissionSet')
 
 
 @pytest.mark.django_db
-def test_direct_file_delete(user_alice, mocker):
-    m = mocker.patch("django.db.models.fields.files.FieldFile.delete")
-    permissions = PermissionSet.objects.create()
-    folder = ManifestSet.objects.create(permissions=permissions)
-    file = Manifest.objects.create(
-        permissions=permissions, created_by=user_alice, folder=folder
-    )
-    file.delete()
-    assert m.call_count == 1
+def test_direct_file_delete(django_capture_on_commit_callbacks):
+    folder = ManifestSet.objects.create(permissions=PermissionSet.objects.create())
+    folder.save_json("a.json", {"v": 1})
+    manifest = folder.find_file("a.json")
+    name = manifest.file.name
+    assert default_storage.exists(name)
+    # The file is deleted once the deletion is committed
+    with django_capture_on_commit_callbacks(execute=True):
+        manifest.delete()
+    assert not default_storage.exists(name)
 
 
 @pytest.mark.django_db
-def test_file_delete_via_folder(user_alice, mocker):
-    m = mocker.patch("django.db.models.fields.files.FieldFile.delete")
-    permissions = PermissionSet.objects.create()
-    folder = ManifestSet.objects.create(permissions=permissions)
-    Manifest.objects.create(
-        permissions=permissions,
-        created_by=user_alice,
-        filename="file1.txt",
-        folder=folder,
-    )
-    Manifest.objects.create(
-        permissions=permissions,
-        created_by=user_alice,
-        filename="file2.txt",
-        folder=folder,
-    )
-    assert Manifest.objects.count() == 2
-    folder.remove_files()
-    folder.delete()
+def test_file_delete_via_folder(django_capture_on_commit_callbacks):
+    folder = ManifestSet.objects.create(permissions=PermissionSet.objects.create())
+    folder.save_json("a.json", {"v": 1})
+    folder.save_json("b.json", {"v": 2})
+    names = [m.file.name for m in folder.files.all()]
+    # A manifest without a file has nothing to delete
+    Manifest.objects.create(permissions=folder.permissions, filename="c.txt", folder=folder)
+    with django_capture_on_commit_callbacks(execute=True):
+        folder.remove_files()
+        folder.delete()
     assert Manifest.objects.count() == 0
-    assert m.call_count == 2
+    assert not any(default_storage.exists(name) for name in names)
+
+
+@pytest.mark.django_db
+def test_deleting_a_stale_instance_deletes_the_file_the_row_has(
+    django_capture_on_commit_callbacks,
+):
+    """An instance loaded before its file was replaced deletes the file the
+    row references when it is deleted, not the one it was loaded with, which
+    the replacement deleted already: the replacement is not left behind."""
+    folder = ManifestSet.objects.create(permissions=PermissionSet.objects.create())
+    folder.save_json("a.json", {"v": 1})
+    stale = folder.find_file("a.json")
+    with django_capture_on_commit_callbacks(execute=True):
+        folder.save_json("a.json", {"v": 2})
+    replacement = folder.find_file("a.json").file.name
+    assert replacement != stale.file.name
+    with django_capture_on_commit_callbacks(execute=True):
+        stale.delete()
+    assert not default_storage.exists(replacement)
+    assert not default_storage.exists(stale.file.name)
 
 
 @pytest.mark.django_db

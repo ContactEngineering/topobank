@@ -179,7 +179,7 @@ def test_export_zip_spills_large_archives_to_disk(settings):
 
 
 @pytest.mark.django_db
-def test_deleting_a_container_also_removes_the_archive():
+def test_deleting_a_container_also_removes_the_archive(django_capture_on_commit_callbacks):
     """Deleting a container must not leave its archive behind.
 
     The `manifest` foreign key is SET_NULL, so nothing would ever collect the
@@ -201,14 +201,17 @@ def test_deleting_a_container_also_removes_the_archive():
     storage_path = container.manifest.file.name
     assert default_storage.exists(storage_path)
 
-    container.delete()
+    with django_capture_on_commit_callbacks(execute=True):
+        container.delete()
 
     assert not Manifest.objects.filter(pk=manifest_id).exists()
     assert not default_storage.exists(storage_path)
 
 
 @pytest.mark.django_db
-def test_bulk_deleting_containers_also_removes_their_archives():
+def test_bulk_deleting_containers_also_removes_their_archives(
+    django_capture_on_commit_callbacks,
+):
     """The custodian deletes containers via a queryset, which skips `delete()`."""
     from django.core.files.base import ContentFile
     from django.core.files.storage import default_storage
@@ -225,7 +228,8 @@ def test_bulk_deleting_containers_also_removes_their_archives():
         manifest_ids.append(container.manifest.id)
         storage_paths.append(container.manifest.file.name)
 
-    ZipContainer.objects.all().delete()
+    with django_capture_on_commit_callbacks(execute=True):
+        ZipContainer.objects.all().delete()
 
     assert not Manifest.objects.filter(pk__in=manifest_ids).exists()
     for storage_path in storage_paths:
