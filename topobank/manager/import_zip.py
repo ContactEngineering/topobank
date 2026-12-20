@@ -486,7 +486,9 @@ def import_attachments(
             manifest.save_file(File(f), size_bytes=info.file_size)
 
 
-def import_measurement(topo_meta: TopographyMeta, topo_file, surface, size_bytes):
+def import_measurement(
+    topo_meta: TopographyMeta, topo_file, surface, size_bytes=None
+):
     """
     Create a single topography from a surface container.
 
@@ -498,9 +500,10 @@ def import_measurement(topo_meta: TopographyMeta, topo_file, surface, size_bytes
         File object with the topography data.
     surface : Surface
         Surface instance to which the topography belongs.
-    size_bytes : int
+    size_bytes : int, optional
         Size of the data. Django would ask the server for the size of a file
         named like `topo_file`, and an archive names its members as it likes.
+        If None, Django works it out from `topo_file`.
 
     Returns
     -------
