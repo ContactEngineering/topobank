@@ -4,7 +4,7 @@ from typing import Optional
 
 import yaml
 from django.core.files import File
-from django.db import DatabaseError, transaction
+from django.db import transaction
 from django.utils.timezone import now
 from topobank_file_processing.data_history import (
     normalize_data_history,
@@ -31,6 +31,7 @@ from .container_schema import (
     TopographyMeta,
 )
 from .models import Surface, Tag, Topography
+from .storage import delete_keys
 
 #: Ceiling on the size of the metadata file of a container
 MAX_METADATA_BYTES = 10 * 1024**2
@@ -450,7 +451,11 @@ def check_attachments(surface_meta, surface_zip):
 
 
 def import_attachments(
-    attachments_meta: Optional[list[AttachmentMeta]], surface_zip, folder, user
+    attachments_meta: Optional[list[AttachmentMeta]],
+    surface_zip,
+    folder,
+    user,
+    stored_keys=None,
 ):
     """
     Restore attached files from a surface container into a folder.
@@ -465,6 +470,8 @@ def import_attachments(
         Attachments folder of the newly created surface or topography.
     user : topobank.users.models.User
         The user who is recorded as having attached the files.
+    stored_keys : list of str, optional
+        The storage key of each file is appended once it is stored.
     """
     for attachment_meta in attachments_meta or []:
         # Names, sizes and count were checked by `check_attachments`
@@ -484,10 +491,16 @@ def import_attachments(
         info = surface_zip.getinfo(attachment_meta.file)
         with surface_zip.open(info, mode="r") as f:
             manifest.save_file(File(f), size_bytes=info.file_size)
+        if stored_keys is not None:
+            stored_keys.append(manifest.file.name)
 
 
 def import_measurement(
-    topo_meta: TopographyMeta, topo_file, surface, size_bytes=None
+    topo_meta: TopographyMeta,
+    topo_file,
+    surface,
+    size_bytes=None,
+    stored_keys=None,
 ):
     """
     Create a single topography from a surface container.
@@ -504,6 +517,8 @@ def import_measurement(
         Size of the data. Django would ask the server for the size of a file
         named like `topo_file`, and an archive names its members as it likes.
         If None, Django works it out from `topo_file`.
+    stored_keys : list of str, optional
+        The storage key of the data file is appended once it is stored.
 
     Returns
     -------
@@ -553,6 +568,8 @@ def import_measurement(
         created_by=user,
     )
     topography.datafile.save_file(File(topo_file), size_bytes=size_bytes)
+    if stored_keys is not None:
+        stored_keys.append(topography.datafile.file.name)
     # We need to save again to store the new file name
     topography.save()
     return topography
@@ -611,39 +628,46 @@ def import_container_zip(
     check_references(meta, surface_zip)
     check_contents(meta, surface_zip)
 
-    # Storing can still fail, from storage itself; nothing of the import is
-    # kept then
+    # Storing can still fail, and so can the database; nothing of the import is
+    # kept then. A rollback removes the rows but not the files stored, and once
+    # the database has failed it cannot be asked which files belong to the
+    # rows, so the import records each file it stores and removes them itself
     surfaces = []
-    try:
-        with transaction.atomic():
-            try:
-                _import_surfaces(meta, surface_zip, user, tag, surfaces)
-            except Exception:
-                _delete_surfaces(surfaces)
-                raise
-    except DAMAGED_ARCHIVE_ERRORS as exc:
-        raise ValueError(f"The archive is damaged: {exc}") from exc
+    stored_keys = []
+    error = _run_import(meta, surface_zip, user, tag, surfaces, stored_keys)
+    if error is not None:
+        # Rolled back: none of the rows exist, so their files can go
+        delete_keys(Manifest._meta.get_field("file").storage, stored_keys)
+        if isinstance(error, DAMAGED_ARCHIVE_ERRORS):
+            raise ValueError(f"The archive is damaged: {error}") from error
+        raise error
     return surfaces
 
 
-def _delete_surfaces(surfaces):
+def _run_import(meta, surface_zip, user, tag, surfaces, stored_keys):
     """
-    Delete the surfaces of a failed import, with their files in storage.
+    Run `_import_surfaces` in a transaction.
 
-    A rollback removes the rows but not the files already stored; deleting the
-    surfaces lets the signals remove the files too.
+    Returns the exception the import raised, once the transaction is rolled
+    back, or None once it is committed. An error from committing is raised
+    instead: the database may have committed before the connection failed,
+    so whether the rows exist is unknown.
     """
-    for surface in surfaces:
+    with transaction.atomic():
         try:
-            surface.delete()
-        except DatabaseError:
-            # The transaction is broken; the rollback reports the error
-            break
+            _import_surfaces(meta, surface_zip, user, tag, surfaces, stored_keys)
+        except Exception as exc:
+            # Leaving the block rolls the transaction back instead of
+            # committing it
+            transaction.set_rollback(True)
+            return exc
+    return None
 
 
-def _import_surfaces(meta, surface_zip, user, tag, surfaces):
+def _import_surfaces(meta, surface_zip, user, tag, surfaces, stored_keys):
     """Create the surfaces of a checked container (see `import_container_zip`),
-    appending each to `surfaces` as soon as it exists."""
+    appending each to `surfaces` as soon as it exists, and the storage key of
+    each file to `stored_keys` as soon as it is stored."""
     import_time = str(now())
 
     for surface_meta in meta.surfaces:
@@ -678,15 +702,21 @@ def _import_surfaces(meta, surface_zip, user, tag, surfaces):
                 )
             surface.save()
 
-        import_attachments(surface_meta.attachments, surface_zip, surface.attachments, user)
+        import_attachments(
+            surface_meta.attachments, surface_zip, surface.attachments, user, stored_keys
+        )
 
         for topo_meta in surface_meta.topographies:
             # We just import the original data file.
             info = surface_zip.getinfo(topo_meta.datafile.original)
             topo_file = surface_zip.open(info, mode="r")
             topography = import_measurement(
-                topo_meta, topo_file, surface, info.file_size
+                topo_meta, topo_file, surface, info.file_size, stored_keys
             )
             import_attachments(
-                topo_meta.attachments, surface_zip, topography.attachments, user
+                topo_meta.attachments,
+                surface_zip,
+                topography.attachments,
+                user,
+                stored_keys,
             )

@@ -13,12 +13,14 @@ from unittest import mock
 import pytest
 import yaml
 from django.core.files.base import ContentFile
+from django.db import DatabaseError, OperationalError, connection, connections
 from notifications.models import Notification
 from topobank_file_processing.files import SQUEEZED_FILENAME
 
 import topobank
 from topobank.files.models import Manifest
 from topobank.manager.export_zip import export_container_zip
+from topobank.manager import import_zip
 from topobank.manager.import_zip import import_container_zip, load_container_metadata
 from topobank.manager.models import Surface, Tag, Topography
 from topobank.testing.factories import (
@@ -795,6 +797,83 @@ def _listing(storage, folder="uploads"):
     for name in folders:
         names |= _listing(storage, f"{folder}/{name}")
     return names
+
+
+@pytest.mark.django_db
+def test_a_database_error_leaves_no_files_in_storage():
+    # A database error breaks the transaction: the rows are rolled back, and
+    # the database can no longer be asked which files belong to them. The files
+    # already stored (the first dataset's attachment and measurement, the second
+    # measurement) must still be removed. The error is an SQL error, as a
+    # constraint the checks do not know of would raise
+    filename = _rewrite_index(
+        _container_with_measurements(1, nb_surfaces=2),
+        lambda meta: meta["surfaces"][0].update(
+            attachments=[{"filename": "a.txt", "file": "a.txt"}]
+        ),
+    )
+    filename = _replace_members(filename, {"a.txt": b"a" * 100})
+    real_import_measurement = import_zip.import_measurement
+    calls = []
+
+    def import_measurement_then_break_the_transaction(*args, **kwargs):
+        topography = real_import_measurement(*args, **kwargs)
+        calls.append(topography)
+        if len(calls) == 2:
+            # PostgreSQL refuses this, and then every query until the rollback,
+            # as after a violated constraint. An exception raised in Python
+            # would leave the transaction usable
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1/0")
+        return topography
+
+    stored, storage, patch = _stored_names()
+    before = _listing(storage)
+    try:
+        with patch, mock.patch(
+            "topobank.manager.import_zip.import_measurement",
+            import_measurement_then_break_the_transaction,
+        ), zipfile.ZipFile(filename, mode="r") as zf:
+            with pytest.raises(DatabaseError):
+                import_container_zip(zf, UserFactory())
+    finally:
+        os.remove(filename)
+    assert not Surface.objects.filter(description__contains="Imported").exists()
+    # Three files were stored, so the test checks what it means to
+    assert len(stored) == 3
+    assert _listing(storage) - before == set()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_failed_commit_keeps_the_files():
+    # The commit reached the database, but the connection dropped before the
+    # answer came back: the rows exist, so their files must stay. (A real
+    # transaction: in other tests the import's is a savepoint, never committed)
+    filename = _container_with_attachments([("a.txt", b"a" * 100)])
+    db = connections["default"]
+    real_commit = db.commit
+
+    def commit_then_lose_the_connection():
+        real_commit()
+        raise OperationalError("server closed the connection unexpectedly")
+
+    # Created first: creating a user commits too
+    user = UserFactory()
+    stored, storage, patch = _stored_names()
+    try:
+        with patch, mock.patch.object(
+            db, "commit", commit_then_lose_the_connection
+        ), zipfile.ZipFile(filename, mode="r") as zf:
+            with pytest.raises(OperationalError):
+                import_container_zip(zf, user)
+        assert Surface.objects.filter(description__contains="Imported").exists()
+        # Two files were stored, so the test checks what it means to
+        assert len(stored) == 2
+        assert set(stored) <= _listing(storage)
+    finally:
+        os.remove(filename)
+        for name in stored:
+            storage.delete(name)
 
 
 @pytest.mark.django_db
