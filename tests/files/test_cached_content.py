@@ -335,9 +335,12 @@ def test_admin_does_not_edit_the_copy(folder, rf, admin_user):
     form_class = model_admin.get_form(request, manifest)
     assert "cached_content" not in form_class.base_fields
     # A file replaced in the admin has no copy
-    manifest.file = ContentFile(b'{"v": 2}', name="a.json")
+    uploaded = ContentFile(b'{"v": 2}', name="a.json")
+    manifest.file = uploaded
     model_admin.save_model(
-        request, manifest, SimpleNamespace(changed_data=["file"]), change=True
+        request, manifest,
+        SimpleNamespace(changed_data=["file"], cleaned_data={"file": uploaded}),
+        change=True,
     )
     assert Manifest.with_content.get(pk=manifest.pk).cached_content is None
 
@@ -492,3 +495,93 @@ def test_a_manifest_deleted_while_its_file_is_stored_fails_the_write(folder, moc
     mocker.stopall()
     # The object stored for it is not left behind
     assert stored and not default_storage.exists(stored[0])
+
+
+def _admin_save(manifest, rf, admin_user, uploaded):
+    request = rf.get("/")
+    request.user = admin_user
+    manifest.file = uploaded or None
+    site._registry[Manifest].save_model(
+        request, manifest,
+        SimpleNamespace(changed_data=["file"], cleaned_data={"file": uploaded}),
+        change=True,
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_rolled_back_admin_replacement_leaves_the_old_file(
+    folder, rf, admin_user, overwriting_storage
+):
+    """A replacement in the admin is stored under a key of its own, so that a
+    rollback finds the old file under the old key, with its copy."""
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    manifest = Manifest.objects.get(folder=folder, filename="a.json")
+    old_name = manifest.file.name
+    with pytest.raises(RuntimeError):
+        with transaction.atomic():
+            _admin_save(manifest, rf, admin_user, ContentFile(b'{"v": 2}', name="a.json"))
+            raise RuntimeError("rolled back")
+    manifest = Manifest.with_content.get(pk=manifest.pk)
+    assert manifest.file.name == old_name
+    assert json.loads(manifest.file.open("rb").read()) == {"v": 1}
+    assert json.loads(manifest.cached_content) == {"v": 1}
+
+
+@pytest.mark.django_db(transaction=True)
+def test_an_admin_replacement_deletes_the_file_it_displaces(folder, rf, admin_user):
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    manifest = Manifest.objects.get(folder=folder, filename="a.json")
+    old_name = manifest.file.name
+    _admin_save(manifest, rf, admin_user, ContentFile(b'{"v": 2}', name="a.json"))
+    manifest = Manifest.with_content.get(pk=manifest.pk)
+    assert manifest.file.name != old_name
+    assert json.loads(manifest.file.open("rb").read()) == {"v": 2}
+    assert manifest.cached_content is None
+    assert manifest.size_bytes == len(b'{"v": 2}')
+    assert not default_storage.exists(old_name)
+
+
+@pytest.mark.django_db
+def test_clearing_the_file_in_the_admin_clears_the_copy(folder, rf, admin_user):
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    manifest = Manifest.objects.get(folder=folder, filename="a.json")
+    _admin_save(manifest, rf, admin_user, False)
+    manifest = Manifest.with_content.get(pk=manifest.pk)
+    assert not manifest.file
+    assert manifest.cached_content is None
+    assert manifest.size_bytes is None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_first_write_from_a_stale_instance_does_not_reuse_the_plain_key(
+    folder, overwriting_storage
+):
+    """Two writers that loaded the manifest without a file: the second sees
+    the first one's file under the row lock and takes a key of its own, so
+    that its rollback cannot leave the first one's copy with its bytes."""
+    Manifest.objects.create(
+        filename="a.json", folder=folder, permissions=folder.permissions, kind="der"
+    )
+    first = Manifest.objects.get(folder=folder, filename="a.json")
+    second = Manifest.objects.get(pk=first.pk)
+    first.save_file(ContentFile(b'{"v": 1}'), cache_in_db=True)
+    with pytest.raises(RuntimeError):
+        with transaction.atomic():
+            second.save_file(ContentFile(b'{"v": 2}'), cache_in_db=True)
+            assert second.file.name != first.file.name
+            raise RuntimeError("rolled back")
+    manifest = Manifest.with_content.get(pk=first.pk)
+    assert manifest.file.name == first.file.name
+    assert json.loads(manifest.file.open("rb").read()) == {"v": 1}
+    assert json.loads(manifest.cached_content) == {"v": 1}
+
+
+@pytest.mark.django_db
+def test_save_json_knows_the_size_without_asking_storage(folder, mocker):
+    default_storage.exists  # set up the lazy storage
+    mocker.patch.object(
+        default_storage._wrapped, "size", side_effect=AssertionError("asked storage")
+    )
+    folder.save_json("a.json", {"unit": "µm"})
+    manifest = Manifest.objects.get(folder=folder, filename="a.json")
+    assert manifest.size_bytes == len('{"unit": "\\u00b5m"}'.encode())
