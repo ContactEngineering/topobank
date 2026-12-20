@@ -1685,8 +1685,8 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             if update_fields is not None and "data_version" not in update_fields:
                 update_fields.append("data_version")
 
-        with transaction.atomic():
-            if created and self.position is None:
+        if created and self.position is None:
+            with transaction.atomic():
                 # A new measurement goes to the end of its dataset: the place is
                 # taken under the dataset's lock, which reorders and other
                 # inserts hold too, and kept through the insert
@@ -1694,15 +1694,25 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                     pk=self.surface_id
                 ).first()
                 self.position = Surface.next_measurement_position(self.surface)
-            elif moved:
-                # Moved to another dataset: it goes to the end of that one, a
-                # place taken under its lock
-                Surface.all_objects.select_for_update().filter(
-                    pk=self.surface_id
-                ).first()
-                self.position = Surface.next_measurement_position(self.surface)
-                if "position" not in update_fields:
-                    update_fields.append("position")
+                super().save(*args, **kwargs)
+        elif moved:
+            with transaction.atomic():
+                # Moved to another dataset: both datasets are locked, in order
+                # of id, then the measurement's row, as everywhere else, so that
+                # a reorder of either cannot interleave with the move (one of
+                # the source that read this measurement would otherwise write
+                # its old place over the new one)
+                current = self._lock_with_dataset(self.surface_id)
+                if current is not None and current.pk != self.surface_id:
+                    # It goes to the end of the destination
+                    self.position = Surface.next_measurement_position(self.surface)
+                    if "position" not in update_fields:
+                        update_fields.append("position")
+                super().save(*args, **kwargs)
+        else:
+            # No transaction of its own: the dataset's search vector, updated
+            # after the save (`signals`), would be locked while the
+            # measurement's row is, the reverse of the order reorders take
             super().save(*args, **kwargs)
         if refresh_dependent_data:
             self.refresh_from_db(fields=["data_version"])

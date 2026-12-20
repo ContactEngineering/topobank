@@ -2,11 +2,14 @@
 
 import datetime
 import importlib
+import threading
+import time
 
 import pytest
 from django.apps import apps
+from django.db import DatabaseError, connection, transaction
 
-from topobank.manager.models import Topography
+from topobank.manager.models import Surface, Topography
 from topobank.testing.factories import SurfaceFactory, Topography1DFactory
 
 migration = importlib.import_module("topobank.manager.migrations.0096_topography_position")
@@ -200,7 +203,7 @@ def test_migration_numbers_measurements_as_listed_before():
 @pytest.mark.django_db
 @pytest.mark.parametrize(
     "update_fields",
-    [["surface"], ["surface_id"], ("surface",), {"surface"}],
+    [None, ["surface"], ["surface_id"], ("surface",), {"surface"}],
 )
 def test_a_moved_measurement_is_appended(update_fields):
     source = SurfaceFactory()
@@ -216,3 +219,100 @@ def test_a_moved_measurement_is_appended(update_fields):
 
     assert Topography.objects.get(pk=moved.pk).position == 2
     assert _names(target) == ["a", "b", "moved"]
+
+
+def _in_thread(target):
+    """Run `target` in a thread of its own, on a database connection of its
+    own; returns the thread and the list that collects what it raised."""
+    errors = []
+
+    def run():
+        try:
+            target()
+        except Exception as exc:  # pragma: no cover - surfaced by the tests
+            errors.append(exc)
+        finally:
+            connection.close()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread, errors
+
+
+def _wait_for_a_lock_wait(thread, errors, timeout=10):
+    """Wait until another connection waits for a lock."""
+    deadline = time.monotonic() + timeout
+    with connection.cursor() as cursor:
+        while time.monotonic() < deadline:
+            # The activity is read once per transaction unless cleared
+            cursor.execute("SELECT pg_stat_clear_snapshot()")
+            cursor.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                "AND datname = current_database() AND pid <> pg_backend_pid()"
+            )
+            if cursor.fetchone()[0]:
+                return
+            if not thread.is_alive():
+                raise AssertionError(f"the thread ended without waiting: {errors}")
+            time.sleep(0.05)
+    raise AssertionError("no connection waits for a lock")
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_move_waits_for_a_reorder_of_its_source():
+    """A reorder of the source holds the source's lock while it numbers the
+    measurements it read; a move out of it must wait for it, or the reorder
+    would write the measurement's old place over its new one."""
+    source = SurfaceFactory()
+    measurement = Topography1DFactory(surface=source)
+    target = SurfaceFactory(created_by=source.created_by)
+    Topography1DFactory(surface=target)
+
+    def move():
+        moving = Topography.objects.get(pk=measurement.pk)
+        moving.surface = target
+        moving.save(update_fields=["surface"])
+
+    with transaction.atomic():
+        # As `set_measurement_order` holds it
+        Surface.all_objects.select_for_update().get(pk=source.pk)
+        thread, errors = _in_thread(move)
+        _wait_for_a_lock_wait(thread, errors)
+        assert thread.is_alive()
+    thread.join(timeout=30)
+
+    assert not errors, errors
+    moved = Topography.objects.get(pk=measurement.pk)
+    assert (moved.surface_id, moved.position) == (target.pk, 1)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_an_edit_does_not_hold_its_row_while_it_updates_the_dataset():
+    """A save that neither creates nor moves the measurement commits its row
+    before the dataset's search vector is updated: a reorder, which holds the
+    dataset's lock and then writes the measurements, would otherwise deadlock
+    with it."""
+    surface = SurfaceFactory()
+    measurement = Topography1DFactory(surface=surface)
+
+    def edit():
+        editing = Topography.objects.get(pk=measurement.pk)
+        editing.description = "edited"
+        editing.save(update_fields=["description"])
+
+    with transaction.atomic():
+        # As `set_measurement_order` holds it
+        Surface.all_objects.select_for_update().get(pk=surface.pk)
+        thread, errors = _in_thread(edit)
+        # The edit waits for the dataset, to update its search vector
+        _wait_for_a_lock_wait(thread, errors)
+        try:
+            Topography.all_objects.select_for_update(nowait=True).get(
+                pk=measurement.pk
+            )
+        except DatabaseError:
+            pytest.fail("the edit holds the measurement's row while it waits")
+    thread.join(timeout=30)
+
+    assert not errors, errors
+    assert Topography.objects.get(pk=measurement.pk).description == "edited"
