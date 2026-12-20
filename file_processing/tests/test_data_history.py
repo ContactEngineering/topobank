@@ -223,3 +223,52 @@ def test_a_large_array_is_cut_before_it_is_converted():
     values = normalized[0]["parameters"]["array"]
     assert len(values) == data_history.MAX_PARAMETERS
     assert values[1] == [float(i) for i in range(1000, 1000 + data_history.MAX_PARAMETERS)]
+
+
+class _CountingArray:
+    """An array of `shape` that counts the items it hands out, and fails
+    `tolist`, which would convert all of them."""
+
+    def __init__(self, shape, counter):
+        self.shape = shape
+        self.counter = counter
+
+    @property
+    def ndim(self):
+        return len(self.shape)
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, index):
+        if self.ndim == 1:
+            self.counter.append(index)
+            return 1.5
+        return _CountingArray(self.shape[1:], self.counter)
+
+    def tolist(self):
+        raise AssertionError("converted whole")
+
+
+def test_the_inner_axes_of_an_array_are_bounded_too():
+    counter = []
+    steps = [{"name": "filter", "parameters": {"array": _CountingArray((1, 10**6), counter)}}]
+    normalized = data_history.normalize_processing_steps(steps)
+    assert normalized[0]["parameters"]["array"] == [[1.5] * data_history.MAX_PARAMETERS]
+    assert len(counter) == data_history.MAX_PARAMETERS
+
+
+def test_an_array_beyond_the_depth_is_dropped_unconverted():
+    counter = []
+    # Parameters at depth 1: rows at 2, items at 3, and their items beyond
+    steps = [{"name": "filter", "parameters": {"array": _CountingArray((2, 2, 2), counter)}}]
+    normalized = data_history.normalize_processing_steps(steps)
+    assert normalized[0]["parameters"]["array"] == [[], []]
+    assert counter == []
+
+
+def test_a_wide_numpy_array_is_bounded_in_both_axes():
+    array = np.arange(10**6, dtype=np.longdouble).reshape(1, 10**6)
+    steps = [{"name": "filter", "parameters": {"array": array}}]
+    values = data_history.normalize_processing_steps(steps)[0]["parameters"]["array"]
+    assert values == [[float(i) for i in range(data_history.MAX_PARAMETERS)]]

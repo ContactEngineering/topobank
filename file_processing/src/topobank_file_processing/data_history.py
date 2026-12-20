@@ -84,11 +84,21 @@ def _json_value(value, depth=0):
         return [item for item in items if item is not _DROP]
     tolist = getattr(value, "tolist", None)
     if callable(tolist) and not isinstance(value, numbers.Number):
-        # An array: cut to the items kept before it is converted
+        if getattr(value, "ndim", 0):
+            # An array: a list of its first `MAX_PARAMETERS` items along the
+            # first axis, each converted on its own (rows of a matrix, say,
+            # which are bounded the same way), so that no item that is not
+            # kept is converted, and nothing is beyond the depth
+            if depth >= MAX_DEPTH:
+                return _DROP
+            try:
+                rows = [value[i] for i in range(min(len(value), MAX_PARAMETERS))]
+            except Exception:
+                return _DROP
+            items = [_json_value(row, depth + 1) for row in rows]
+            return [item for item in items if item is not _DROP]
         try:
-            if getattr(value, "ndim", 0):
-                value = value[:MAX_PARAMETERS]
-            converted = value.tolist()
+            converted = tolist()
         except Exception:
             return _DROP
         # A conversion to a value of the same type would never end
