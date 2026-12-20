@@ -75,6 +75,9 @@ def load_container_metadata(surface_zip, unsafe_yaml_loader=False) -> ContainerM
             data = f.read(size)
     except DAMAGED_ARCHIVE_ERRORS as exc:
         raise ValueError(f"The archive is damaged: {exc}") from exc
+    # A file declaring more than it holds reads short, without an error
+    if len(data) != size:
+        raise ValueError(f"The archive is damaged: {name} is shorter than declared.")
     if name == CONTAINER_METADATA_FILENAME:
         return ContainerMeta.model_validate_json(data)
     if unsafe_yaml_loader:
@@ -137,6 +140,8 @@ def container_processing(topo_meta: TopographyMeta):
 #: the archive's central directory, found only while the member is read.
 #: (`UnicodeDecodeError`: a local header whose name is marked UTF-8 and is not)
 DAMAGED_ARCHIVE_ERRORS = (zipfile.BadZipFile, zlib.error, EOFError, UnicodeDecodeError)
+#: Files are read in chunks of this size to check them
+_CHUNK_SIZE = 1024 * 1024
 
 #: Compression methods an import reads: those the writers of containers use
 #: (TopoBank's export deflates, SurfaceTopography's stores)
@@ -204,14 +209,8 @@ def check_references(meta, surface_zip):
             f"{max_datasets} are allowed."
         )
 
-    names = []
-    nb_measurements = 0
-    for surface_meta in meta.surfaces:
-        names += [a.file for a in surface_meta.attachments or []]
-        for topo_meta in surface_meta.topographies:
-            nb_measurements += 1
-            names.append(topo_meta.datafile.original)
-            names += [a.file for a in topo_meta.attachments or []]
+    names = _named_files(meta)
+    nb_measurements = sum(len(s.topographies) for s in meta.surfaces)
 
     seen = set()
     for name in names:
@@ -236,6 +235,55 @@ def check_references(meta, surface_zip):
             f"The files the archive names are larger than "
             f"{format_bytes_binary(max_bytes)} together."
         )
+
+
+def _named_files(meta):
+    """The names of the files the metadata names, in the order it names them."""
+    names = []
+    for surface_meta in meta.surfaces:
+        names += [a.file for a in surface_meta.attachments or []]
+        for topo_meta in surface_meta.topographies:
+            names.append(topo_meta.datafile.original)
+            names += [a.file for a in topo_meta.attachments or []]
+    return names
+
+
+def check_contents(meta, surface_zip):
+    """
+    Read every file the metadata names once, before anything is stored, so a
+    damaged archive is refused before anything is created.
+
+    `zipfile` checks a file's checksum when it has read it to its declared
+    size. A file declaring more than it holds, with the right checksum, reads
+    short without an error; it is counted, since it would otherwise be stored
+    with the size it declares. Storage would see the other damage only while
+    it reads, and S3 storage reports it as an error of its own.
+
+    Parameters
+    ----------
+    meta : ContainerMeta
+        Validated metadata of the container; `check_references` has bounded
+        what its files declare.
+    surface_zip : zipfile.ZipFile
+        The container archive.
+
+    Raises
+    ------
+    ValueError
+        If a file is damaged, or shorter than it declares.
+    """
+    for name in _named_files(meta):
+        nb_bytes = 0
+        try:
+            with surface_zip.open(name, mode="r") as f:
+                while chunk := f.read(_CHUNK_SIZE):
+                    nb_bytes += len(chunk)
+        except DAMAGED_ARCHIVE_ERRORS as exc:
+            raise ValueError(f"The archive is damaged: {exc}") from exc
+        if nb_bytes != surface_zip.getinfo(name).file_size:
+            raise ValueError(
+                f"The archive is damaged: {name} is shorter than declared."
+            )
 
 
 def check_database_limits(surface_meta):
@@ -532,9 +580,10 @@ def import_container_zip(
         check_measurements(surface_meta, surface_zip)
         check_attachments(surface_meta, surface_zip)
     check_references(meta, surface_zip)
+    check_contents(meta, surface_zip)
 
-    # A file whose data does not match what the archive declares is only
-    # noticed while it is read; nothing of the import is kept then
+    # Storing can still fail, from storage itself; nothing of the import is
+    # kept then
     surfaces = []
     try:
         with transaction.atomic():

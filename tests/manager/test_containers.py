@@ -668,6 +668,47 @@ def test_import_rejects_a_measurement_lying_about_its_size():
     _import_fails(filename, "damaged")
 
 
+def _declare_more(filename, name, extra=100):
+    """Make member `name` declare `extra` bytes more than it holds. Its
+    checksum stays right, so zipfile returns what there is and no error."""
+    with zipfile.ZipFile(filename) as zf:
+        size = zf.getinfo(name).file_size
+    _declare_size(filename, name, size + extra)
+
+
+@pytest.mark.django_db
+def test_reading_metadata_declaring_more_than_it_holds():
+    filename = _container_with_attachments([])
+    _declare_more(filename, "index.json")
+    try:
+        with zipfile.ZipFile(filename) as zf:
+            with pytest.raises(ValueError, match="damaged"):
+                load_container_metadata(zf)
+    finally:
+        os.remove(filename)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("which", ["measurement", "attachment"])
+def test_import_rejects_a_file_declaring_more_than_it_holds(which):
+    # It would be stored with the size it declares. Found before anything is
+    # stored, as all damage is
+    filename = _container_with_attachments([("a.txt", b"a" * 100)])
+    with zipfile.ZipFile(filename) as zf:
+        meta = json.loads(zf.read("index.json"))
+    surface = meta["surfaces"][0]
+    name = (
+        surface["topographies"][0]["datafile"]["original"]
+        if which == "measurement"
+        else surface["attachments"][0]["file"]
+    )
+    _declare_more(filename, name)
+    stored, storage, patch = _stored_names()
+    with patch:
+        _import_fails(filename, "damaged")
+    assert not stored
+
+
 @pytest.mark.django_db
 def test_import_rejects_metadata_too_large():
     # The metadata is read whole into memory, so it has a limit of its own
@@ -757,19 +798,28 @@ def _listing(storage, folder="uploads"):
 
 
 @pytest.mark.django_db
-def test_import_of_a_damaged_archive_leaves_no_files_in_storage():
-    # The dataset's attachment is stored before the damaged measurement is
-    # read; a rolled back import must not leave it behind. Nor the damaged
-    # measurement's own file: local storage creates it before the damage is
-    # found while copying, so it is left empty or partly written. Hence a
-    # listing of storage, which sees it, rather than the files whose storing
-    # completed, which do not include it
+def test_a_failure_while_storing_leaves_no_files_in_storage():
+    # The dataset's attachment is stored before storing the measurement fails;
+    # a rolled back import must not leave it behind. Nor the measurement's own
+    # file: local storage creates it before copying into it, so it is left
+    # empty or partly written. Hence a listing of storage, which sees it,
+    # rather than the files whose storing completed, which do not include it.
+    # Damage is found before anything is stored, so it is let through here to
+    # make storing fail late, as a full disk or a lost connection would
     filename = _container_with_attachments([("a.txt", b"a" * 100)])
     _declare_size(filename, _measurement_name(filename), 1)
     stored, storage, patch = _stored_names()
     before = _listing(storage)
-    with patch:
-        _import_fails(filename, "damaged")
+    try:
+        with patch, mock.patch(
+            "topobank.manager.import_zip.check_contents"
+        ), zipfile.ZipFile(filename, mode="r") as zf:
+            # Local storage reports the damage, S3 its own error
+            with pytest.raises(Exception):
+                import_container_zip(zf, UserFactory())
+    finally:
+        os.remove(filename)
+    assert not Surface.objects.filter(description__contains="Imported").exists()
     # The attachment was stored, so the test checks what it means to
     assert stored
     assert _listing(storage) - before == set()
