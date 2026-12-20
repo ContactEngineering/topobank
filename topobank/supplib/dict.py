@@ -1,4 +1,5 @@
 import json
+import warnings
 
 from django.core.files.base import ContentFile
 
@@ -52,6 +53,13 @@ class SplitDictionaryHere:
         supplementary : dict
             Supplementary dictionary to include only into the split variant.
         """
+        warnings.warn(
+            "`SplitDictionaryHere` is deprecated: write the file with "
+            "`ManifestSet.save_json` and put its name into the result (see "
+            "`topobank.analysis.workflows.series_entry`).",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self._name = name
         self._dict = dict
         self._supplementary = supplementary
@@ -95,9 +103,12 @@ def store_split_dict(folder, name, src_dict):
     bytes
         The content of the root file, `<name>.json`.
 
-    The stored data can be retrieved again from multiple files by using
-    `load_split_dict`, given the `storage prefix` and `name` used here to store the
-    dict.
+    Each split dictionary is replaced in the root file by its supplementary
+    dictionary and the key `file`, the name of the file it was written to.
+
+    Deprecated: a workflow writes the files it needs itself (see
+    `topobank.analysis.workflows.series_entry`), and returns what goes into the
+    root file.
 
     Caution: Don't use the string literals "NaN" and "Infinity" and "-Infinity" as
              values, unless you want them decoded as the corresponding float values.
@@ -118,7 +129,7 @@ def store_split_dict(folder, name, src_dict):
                 ContentFile(json.dumps(split_d, cls=encoder_cls).encode("utf-8")),
             )
             # Include supplementary dictionary in the toplevel JSON
-            return {**{"__external__": f"{d.name}.json"}, **d.supplementary}
+            return {**d.supplementary, "file": f"{d.name}.json"}
         elif hasattr(d, "items"):
             new_d = {}
             for key, value in d.items():
@@ -138,74 +149,19 @@ def store_split_dict(folder, name, src_dict):
     return content
 
 
-def load_split_dict(folder, name, root=None):
-    """Load split dicts from storage, previously written by `store_split_dict`.
-
-    Parameters
-    ----------
-    folder : topobank.files.models.ManifestSet
-        ManifestSet that contains the dictionary files written by `store_split_dict`.
-    name: str
-        Name used as parameter of `store_split_dict`.
-    root: dict, optional
-        The content of the root file, `<name>.json`, if the caller has it
-        already; it is then not read from storage.
-
-    Returns
-    -------
-    Original dict as stored with `store_split_dict`, but without the wrapper classes
-    of type `SplitDictionaryHere`.
-    """
-
-    def _unsplit_dict(d):
-        if hasattr(d, "items"):
-            new_d = {}
-            for key, value in d.items():
-                if key == "__external__":
-                    # '__external__' will override anything that is at this level in the dictionary
-                    return _unsplit_dict(json.load(folder.open_file(value)))
-                new_d[key] = _unsplit_dict(value)
-            return new_d
-        elif isinstance(d, list):
-            new_d = []
-            for value in d:
-                new_d.append(_unsplit_dict(value))
-            return new_d
-        elif isinstance(d, str) and (d in JSON_CONSTANTS):
-            # reinsert NaN instead of "NaN" (with quotes)
-            return JSON_CONSTANTS[d]
-        else:
-            return d
-
-    if root is None:
-        root = json.load(folder.open_file(f"{name}.json"))
-    return _unsplit_dict(root)
+#: Key under which result files from before `file` name the file a part of the
+#: result was written to (by `store_split_dict`)
+LEGACY_FILE_KEY = "__external__"
 
 
-def unsplit_dict(d):
-    """Unsplit a dictionary which was split by `store_split_dict`.
-
-    Parameters
-    ----------
-    d: dict
-        Dictionary which was split by `store_split_dict`.
-
-    Returns
-    -------
-    Original dict as stored with `store_split_dict`, but without the wrapper classes
-    of type `SplitDictionaryHere`.
-    """
-    if isinstance(d, SplitDictionaryHere):
-        return unsplit_dict(d.dict)
-    elif hasattr(d, "items"):
-        new_d = {}
-        for key, value in d.items():
-            new_d[key] = unsplit_dict(value)
-        return new_d
+def rename_legacy_file_keys(d):
+    """Rename the key `__external__`, under which older result files name the
+    file a part of the result was written to, to `file`, as it is written now."""
+    if isinstance(d, dict):
+        return {
+            ("file" if key == LEGACY_FILE_KEY else key): rename_legacy_file_keys(value)
+            for key, value in d.items()
+        }
     elif isinstance(d, list):
-        new_d = []
-        for value in d:
-            new_d.append(unsplit_dict(value))
-        return new_d
-    else:
-        return d
+        return [rename_legacy_file_keys(value) for value in d]
+    return d
