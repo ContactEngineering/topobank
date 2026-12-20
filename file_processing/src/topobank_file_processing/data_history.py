@@ -23,9 +23,13 @@ what does not, and bounds the size of what it keeps, so that it can be stored
 and shown as it is.
 """
 
+import itertools
 import json
-import math
 import numbers
+
+import numpy as np
+
+from .json_values import to_json
 
 #: What can have been done to the data (`Topography.DATA_HISTORY_CHOICES`)
 DATA_HISTORIES = ("raw", "instrument-processed", "manually-processed")
@@ -60,33 +64,68 @@ def _text(value):
 
 
 def _json_value(value, depth=0):
-    """`value` as a JSON value (finite numbers, text, mappings with text keys,
-    lists), bounded in size; `_DROP` where it cannot be one."""
+    """`value` as a JSON value (as `json_values.to_json` converts it: numbers, a
+    number that is not finite as None, text, mappings with text keys, lists),
+    bounded in size; `_DROP` where it cannot be one.
+
+    The bounds apply before the items of a container or an array are
+    converted: only the items kept are converted, each on its own, so that
+    one that cannot be does not take the others with it."""
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, str):
         return value[:MAX_TEXT_LENGTH]
-    if isinstance(value, numbers.Integral):
-        return int(value)
-    if isinstance(value, numbers.Real):
-        value = float(value)
-        # NaN and infinities are no JSON
-        return value if math.isfinite(value) else _DROP
-    if depth >= MAX_DEPTH:
-        return _DROP
-    if isinstance(value, dict):
-        return _json_mapping(value, depth + 1)
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, (set, frozenset)):
+        value = list(itertools.islice(value, MAX_PARAMETERS))
+    if isinstance(value, (dict, list, tuple)):
+        if depth >= MAX_DEPTH:
+            return _DROP
+        if isinstance(value, dict):
+            return _json_mapping(value, depth + 1)
         items = [_json_value(item, depth + 1) for item in value[:MAX_PARAMETERS]]
         return [item for item in items if item is not _DROP]
-    # A numpy scalar or array, say
-    item = getattr(value, "tolist", None)
-    if callable(item):
+    tolist = getattr(value, "tolist", None)
+    if callable(tolist) and not isinstance(value, numbers.Number):
+        ndim = getattr(value, "ndim", None)
+        if ndim:
+            # An array: a list of its first `MAX_PARAMETERS` items along the
+            # first axis, each converted on its own (rows of a matrix, say,
+            # which are bounded the same way), so that no item that is not
+            # kept is converted, and nothing is beyond the depth
+            if depth >= MAX_DEPTH:
+                return _DROP
+            if isinstance(value, np.matrix):
+                # A row of a matrix is a matrix of as many dimensions, which
+                # would never reach its numbers; a view as an array does
+                value = np.asarray(value)
+            try:
+                rows = [value[i] for i in range(min(len(value), MAX_PARAMETERS))]
+            except Exception:
+                return _DROP
+            items = [_json_value(row, depth + 1) for row in rows]
+            return [item for item in items if item is not _DROP]
+        if ndim is None and depth >= MAX_DEPTH:
+            # An array-like that does not tell its dimensions, beyond the
+            # depth: not converted, as what it converts to is likely a list,
+            # which would be dropped here, and possibly a large one
+            return _DROP
         try:
-            return _json_value(item(), depth)
+            converted = tolist()
         except Exception:
             return _DROP
-    return _DROP
+        # A conversion to a value of the same type would never end
+        if type(converted) is type(value):
+            return _DROP
+        return _json_value(converted, depth)
+    # A number (also NumPy's, of any precision), bytes, a date
+    try:
+        converted = to_json(value, default=_drop)
+    except Exception:
+        return _DROP
+    if isinstance(converted, (dict, list, str)):
+        # Bytes that are no text (`{"base64": ...}`), a complex number
+        return _json_value(converted, depth)
+    return converted
 
 
 def _json_mapping(mapping, depth=0):
@@ -103,6 +142,11 @@ def _json_mapping(mapping, depth=0):
 
 
 _DROP = object()
+
+
+def _drop(value):
+    """What stands in for a value that cannot be JSON: a mark to drop it."""
+    return _DROP
 
 
 def _step(entry):

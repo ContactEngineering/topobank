@@ -203,7 +203,10 @@ def test_malformed_steps_are_cleaned():
     ]
     with _file_says({"history": "instrument-processed", "steps": steps}):
         topo = _inspect(topo)
-    assert topo.data_processing_steps == [{"name": "filter", "parameters": {"order": 2}}]
+    # A number that is not finite is kept as None, which JSON holds
+    assert topo.data_processing_steps == [
+        {"name": "filter", "parameters": {"cutoff": None, "order": 2}}
+    ]
 
 
 @pytest.mark.django_db

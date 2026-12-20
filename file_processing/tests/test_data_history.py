@@ -97,7 +97,23 @@ def test_malformed_steps_are_dropped():
                            "obj": object()},
         },
     ]
-    assert data_history.normalize_processing_steps(steps) == [{"name": "filter"}]
+    assert data_history.normalize_processing_steps(steps) == [
+        {"name": "filter", "parameters": {"nan": None, "inf": None}}
+    ]
+
+
+def test_parameters_are_converted_as_json_values():
+    """NumPy numbers, also those that are not finite, and bytes become what
+    JSON holds; a number that is not finite becomes None."""
+    steps = [{"name": "filter", "parameters": {
+        "order": np.int64(2), "cutoff": np.float32("nan"), "unit": b"\xc2\xb5m",
+        "weights": np.array([1.5, np.inf]),
+    }}]
+    normalized = data_history.normalize_processing_steps(steps)
+    assert normalized == [{"name": "filter", "parameters": {
+        "order": 2, "cutoff": None, "unit": "\u00b5m", "weights": [1.5, None],
+    }}]
+    json.dumps(normalized, allow_nan=False)
 
 
 @pytest.mark.parametrize(
@@ -159,3 +175,129 @@ def test_steps_are_bounded_in_size_with_their_separators():
     normalized = data_history.normalize_processing_steps([step] * count)
     assert normalized == [step] * (count - 1)
     assert len(json.dumps(normalized)) <= data_history.MAX_STEPS_SIZE
+
+
+class _ArrayLike:
+    """An array-like as a reader might hand it over: converted by `tolist`."""
+
+    def __init__(self, items):
+        self.items = items
+
+    def tolist(self):
+        return list(self.items)
+
+
+class _Unconvertible:
+    def tolist(self):
+        raise RuntimeError("cannot be converted")
+
+
+@pytest.mark.parametrize(
+    "values", [list, tuple, _ArrayLike], ids=["list", "tuple", "array-like"]
+)
+def test_an_item_beyond_the_bound_is_never_converted(values):
+    """Only the items kept are converted: one beyond `MAX_PARAMETERS` that
+    cannot be does not drop those before it."""
+    items = [1] * data_history.MAX_PARAMETERS + [_Unconvertible()]
+    steps = [{"name": "filter", "parameters": {"values": values(items)}}]
+    assert data_history.normalize_processing_steps(steps) == [
+        {"name": "filter",
+         "parameters": {"values": [1] * data_history.MAX_PARAMETERS}}
+    ]
+
+
+def test_an_item_that_cannot_be_converted_is_dropped_alone():
+    steps = [{"name": "filter", "parameters": {
+        "values": _ArrayLike([1, _Unconvertible(), 2]),
+        "set": {_Unconvertible()},
+    }}]
+    assert data_history.normalize_processing_steps(steps) == [
+        {"name": "filter", "parameters": {"values": [1, 2], "set": []}}
+    ]
+
+
+def test_a_large_array_is_cut_before_it_is_converted():
+    array = np.arange(10**6, dtype=np.longdouble).reshape(1000, 1000)
+    steps = [{"name": "filter", "parameters": {"array": array}}]
+    normalized = data_history.normalize_processing_steps(steps)
+    values = normalized[0]["parameters"]["array"]
+    assert len(values) == data_history.MAX_PARAMETERS
+    assert values[1] == [float(i) for i in range(1000, 1000 + data_history.MAX_PARAMETERS)]
+
+
+class _CountingArray:
+    """An array of `shape` that counts the items it hands out, and fails
+    `tolist`, which would convert all of them."""
+
+    def __init__(self, shape, counter):
+        self.shape = shape
+        self.counter = counter
+
+    @property
+    def ndim(self):
+        return len(self.shape)
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, index):
+        if self.ndim == 1:
+            self.counter.append(index)
+            return 1.5
+        return _CountingArray(self.shape[1:], self.counter)
+
+    def tolist(self):
+        raise AssertionError("converted whole")
+
+
+def test_the_inner_axes_of_an_array_are_bounded_too():
+    counter = []
+    steps = [{"name": "filter", "parameters": {"array": _CountingArray((1, 10**6), counter)}}]
+    normalized = data_history.normalize_processing_steps(steps)
+    assert normalized[0]["parameters"]["array"] == [[1.5] * data_history.MAX_PARAMETERS]
+    assert len(counter) == data_history.MAX_PARAMETERS
+
+
+def test_an_array_beyond_the_depth_is_dropped_unconverted():
+    counter = []
+    # Parameters at depth 1: rows at 2, items at 3, and their items beyond
+    steps = [{"name": "filter", "parameters": {"array": _CountingArray((2, 2, 2), counter)}}]
+    normalized = data_history.normalize_processing_steps(steps)
+    assert normalized[0]["parameters"]["array"] == [[], []]
+    assert counter == []
+
+
+def test_a_wide_numpy_array_is_bounded_in_both_axes():
+    array = np.arange(10**6, dtype=np.longdouble).reshape(1, 10**6)
+    steps = [{"name": "filter", "parameters": {"array": array}}]
+    values = data_history.normalize_processing_steps(steps)[0]["parameters"]["array"]
+    assert values == [[float(i) for i in range(data_history.MAX_PARAMETERS)]]
+
+
+@pytest.mark.filterwarnings("ignore::PendingDeprecationWarning")
+def test_a_matrix_keeps_its_numbers():
+    """A row of a `numpy.matrix` is a matrix of two dimensions again: it is
+    taken apart as the array it views, so its numbers are reached."""
+    steps = [{"name": "filter", "parameters": {"matrix": np.matrix([[1, 2], [3, 4]])}}]
+    normalized = data_history.normalize_processing_steps(steps)
+    assert normalized[0]["parameters"]["matrix"] == [[1, 2], [3, 4]]
+
+
+class _RecordingArrayLike:
+    """An array-like without `ndim` that records being converted."""
+
+    def __init__(self, calls):
+        self.calls = calls
+
+    def tolist(self):
+        self.calls.append(True)
+        return list(range(10))
+
+
+def test_an_array_like_beyond_the_depth_is_dropped_unconverted():
+    calls = []
+    # Parameters at depth 1: the outer list at 1, the inner at 2, its items at 3
+    steps = [{"name": "filter", "parameters": {"nested": [[_RecordingArrayLike(calls)]]}}]
+    normalized = data_history.normalize_processing_steps(steps)
+    assert normalized[0]["parameters"]["nested"] == [[]]
+    assert calls == []
