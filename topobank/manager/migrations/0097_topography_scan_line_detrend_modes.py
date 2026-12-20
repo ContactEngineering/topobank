@@ -6,7 +6,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ("manager", "0095_topography_detected_processing"),
+        ("manager", "0096_topography_position"),
     ]
 
     operations = [
