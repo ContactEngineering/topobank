@@ -52,13 +52,9 @@ settings to resolve them; it needs only the packages that provide them.
 Like the rest of this package, this module imports no Django.
 """
 
-import base64
-import datetime
 import hashlib
 import importlib
 import json
-import math
-import numbers
 import os
 import tempfile
 
@@ -72,6 +68,7 @@ from .files import (
     THUMBNAIL_STEM,
     thumbnail_filename,
 )
+from .json_values import to_json
 
 
 class SqueezedStep:
@@ -172,44 +169,6 @@ class PyramidStep:
             save(PYRAMID_FILENAME, path)
 
 
-def json_safe(value):
-    """`value` as JSON can hold it: arrays as lists, NumPy and other numbers as
-    numbers (a value that is not a finite number as None, which JSON has no
-    other word for), dates as ISO strings, bytes as text if they are UTF-8 and
-    as base64 otherwise, and anything else under its string form. Keys become
-    strings."""
-    if value is None or isinstance(value, (bool, str)):
-        return value
-    if isinstance(value, dict):
-        return {str(key): json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple, set, frozenset)):
-        return [json_safe(item) for item in value]
-    if isinstance(value, (datetime.date, datetime.time)):
-        return value.isoformat()
-    if isinstance(value, (bytes, bytearray)):
-        try:
-            return bytes(value).decode("utf-8")
-        except UnicodeDecodeError:
-            return {"base64": base64.b64encode(bytes(value)).decode("ascii")}
-    # Numbers, also NumPy's, which register with the abstract number types:
-    # among them extended precision (`longdouble`, `clongdouble`), whose
-    # `tolist` returns a scalar of the same type rather than a Python number
-    if isinstance(value, numbers.Integral):
-        return int(value)
-    if isinstance(value, numbers.Real):
-        number = float(value)
-        return number if math.isfinite(number) else None
-    if isinstance(value, numbers.Complex):
-        return json_safe([value.real, value.imag])
-    tolist = getattr(value, "tolist", None)  # NumPy arrays and other scalars
-    if callable(tolist):
-        converted = tolist()
-        # A conversion to a value of the same type would never end
-        if type(converted) is not type(value):
-            return json_safe(converted)
-    return str(value)
-
-
 class MetadataStep:
     """The metadata the reader found in the header of the data file, as the
     reader reports it (`raw_metadata` of the channel's `info`), in
@@ -235,7 +194,7 @@ class MetadataStep:
         if not metadata:
             return
         with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8") as tmp:
-            json.dump(json_safe(metadata), tmp, allow_nan=False, ensure_ascii=False)
+            json.dump(to_json(metadata), tmp, allow_nan=False, ensure_ascii=False)
             tmp.flush()
             save(METADATA_FILENAME, tmp.name)
 

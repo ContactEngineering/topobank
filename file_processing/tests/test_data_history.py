@@ -97,7 +97,23 @@ def test_malformed_steps_are_dropped():
                            "obj": object()},
         },
     ]
-    assert data_history.normalize_processing_steps(steps) == [{"name": "filter"}]
+    assert data_history.normalize_processing_steps(steps) == [
+        {"name": "filter", "parameters": {"nan": None, "inf": None}}
+    ]
+
+
+def test_parameters_are_converted_as_json_values():
+    """NumPy numbers, also those that are not finite, and bytes become what
+    JSON holds; a number that is not finite becomes None."""
+    steps = [{"name": "filter", "parameters": {
+        "order": np.int64(2), "cutoff": np.float32("nan"), "unit": b"\xc2\xb5m",
+        "weights": np.array([1.5, np.inf]),
+    }}]
+    normalized = data_history.normalize_processing_steps(steps)
+    assert normalized == [{"name": "filter", "parameters": {
+        "order": 2, "cutoff": None, "unit": "\u00b5m", "weights": [1.5, None],
+    }}]
+    json.dumps(normalized, allow_nan=False)
 
 
 @pytest.mark.parametrize(
