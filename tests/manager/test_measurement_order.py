@@ -316,3 +316,152 @@ def test_an_edit_does_not_hold_its_row_while_it_updates_the_dataset():
 
     assert not errors, errors
     assert Topography.objects.get(pk=measurement.pk).description == "edited"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_full_save_waits_for_a_reorder_of_its_dataset():
+    """A full save writes the dataset, and so may move the measurement back to
+    the one it was loaded in: whether it does is only known under the
+    datasets' locks, which it waits for."""
+    surface = SurfaceFactory()
+    measurement = Topography1DFactory(surface=surface)
+
+    def save():
+        saving = Topography.objects.get(pk=measurement.pk)
+        saving.description = "edited"
+        saving.save()
+
+    with transaction.atomic():
+        # As `set_measurement_order` holds it
+        Surface.all_objects.select_for_update().get(pk=surface.pk)
+        thread, errors = _in_thread(save)
+        _wait_for_a_lock_wait(thread, errors)
+        # It waits before it writes anything
+        assert Topography.objects.get(pk=measurement.pk).description != "edited"
+    thread.join(timeout=30)
+    assert not errors, errors
+    assert Topography.objects.get(pk=measurement.pk).description == "edited"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_move_that_commits_during_a_full_save_is_taken_back_to_the_end(mocker):
+    """A move commits after a full save read the row and before it writes:
+    the save writes the dataset it was loaded in back, which moves the
+    measurement there again, so that it is appended to it rather than keeping
+    the place it got in the other dataset."""
+    source = SurfaceFactory()
+    measurement = Topography1DFactory(surface=source, name="saved")
+    Topography1DFactory(surface=source, name="other")
+    target = SurfaceFactory(created_by=source.created_by)
+    saving = Topography.objects.get(pk=measurement.pk)
+
+    manager_class = type(Topography.all_objects)
+    get = manager_class.get
+    moved = []
+
+    def get_then_move(manager, *args, **kwargs):
+        result = get(manager, *args, **kwargs)
+        if not moved and kwargs.get("pk") == measurement.pk:
+            # The move, committed by another writer once the save has read
+            # the row
+            moved.append(True)
+            Topography.all_objects.filter(pk=measurement.pk).update(
+                surface=target, position=0
+            )
+        return result
+
+    mocker.patch.object(manager_class, "get", get_then_move)
+    saving.save()
+
+    assert moved
+    row = Topography.all_objects.get(pk=measurement.pk)
+    assert (row.surface_id, row.position) == (source.pk, 2)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_locking_after_a_move_releases_the_dataset_it_locked_first():
+    """`_lock_with_dataset` that finds the measurement moved under its locks
+    tries again for the new dataset, and holds the old one's lock no longer:
+    a reorder of it would otherwise wait for it in vain."""
+    source = SurfaceFactory()
+    measurement = Topography1DFactory(surface=source)
+    target = SurfaceFactory(created_by=source.created_by)
+    locked = threading.Event()
+    release = threading.Event()
+    result = {}
+
+    def lock():
+        with transaction.atomic():
+            result["surface"] = Topography.objects.get(
+                pk=measurement.pk
+            )._lock_with_dataset()
+            locked.set()
+            release.wait(timeout=30)
+
+    with transaction.atomic():
+        Surface.all_objects.select_for_update().get(pk=source.pk)
+        thread, errors = _in_thread(lock)
+        # It read the source and waits for its lock; meanwhile the
+        # measurement moves
+        _wait_for_a_lock_wait(thread, errors)
+        Topography.all_objects.filter(pk=measurement.pk).update(surface=target)
+    try:
+        assert locked.wait(timeout=30), errors
+        assert result["surface"].pk == target.pk
+        with transaction.atomic():
+            try:
+                Surface.all_objects.select_for_update(nowait=True).get(pk=source.pk)
+            except DatabaseError:
+                pytest.fail("the source is still locked")
+    finally:
+        release.set()
+        thread.join(timeout=30)
+    assert not errors, errors
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_hard_delete_waits_for_the_dataset_before_it_deletes_the_row():
+    """The custodian removes a measurement marked for deletion for good while
+    a reorder, which numbers that measurement too, holds its dataset's lock:
+    the deletion locks the dataset before it deletes the measurement's row, in
+    the order the reorder takes them. Without the tags handler, which updates
+    the dataset's search vector before the row is deleted and would lock it
+    too."""
+    surface = SurfaceFactory()
+    Topography1DFactory(surface=surface)
+    doomed = Topography1DFactory(surface=surface)
+    doomed.lazy_delete()
+    from django.db.models.signals import m2m_changed
+
+    from topobank.manager import signals
+
+    m2m_changed.disconnect(
+        signals.update_search_vector_on_topography_tags_change,
+        sender=Topography.tags.through,
+    )
+
+    def delete():
+        Topography.all_objects.get(pk=doomed.pk).delete()
+
+    try:
+        with transaction.atomic():
+            # As `set_measurement_order` holds it
+            Surface.all_objects.select_for_update().get(pk=surface.pk)
+            thread, errors = _in_thread(delete)
+            _wait_for_a_lock_wait(thread, errors)
+            try:
+                list(
+                    Topography.all_objects.select_for_update(nowait=True).filter(
+                        pk=doomed.pk
+                    )
+                )
+            except DatabaseError:
+                pytest.fail("the deletion holds the measurement's row while it waits")
+        thread.join(timeout=30)
+    finally:
+        m2m_changed.connect(
+            signals.update_search_vector_on_topography_tags_change,
+            sender=Topography.tags.through,
+        )
+    assert not errors, errors
+    assert not Topography.all_objects.filter(pk=doomed.pk).exists()

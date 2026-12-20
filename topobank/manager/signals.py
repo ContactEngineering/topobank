@@ -27,6 +27,13 @@ def _remove_notifications(instance):
 
 @receiver(pre_delete, sender=Topography)
 def pre_delete_topography(sender, instance, using, **kwargs):
+    # The dataset is locked before the measurement's row is deleted (and its
+    # search vector updated after, `update_search_vector_on_topography_delete`),
+    # in the order reorders (`Surface.set_measurement_order`), moves and soft
+    # deletions take them, so that a deletion cannot deadlock with them
+    Surface.all_objects.using(using).select_for_update().filter(
+        pk=instance.surface_id
+    ).first()
     _remove_notifications(instance)
     instance.remove_files()
 

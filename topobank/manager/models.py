@@ -1609,8 +1609,6 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
 
         # Reset to no refresh
         refresh_dependent_data = False
-        # Whether this save moves the measurement to another dataset
-        moved = False
 
         # Strategies to detect changes in significant fields:
         # https://stackoverflow.com/questions/1355150/when-saving-how-can-you-check-if-a-field-has-changed
@@ -1636,12 +1634,6 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                         f"Saving topography {self.id} leaves {', '.join(dropped)} "
                         "as the row has them; the instance's values are not written."
                     )
-
-            # Django accepts the foreign key under its field or column name
-            moved = (
-                update_fields is None
-                or not {"surface", "surface_id"}.isdisjoint(update_fields)
-            ) and self.surface_id != old_obj.surface_id
 
             # Check which fields actually changed
             changed_fields = [
@@ -1695,24 +1687,29 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 ).first()
                 self.position = Surface.next_measurement_position(self.surface)
                 super().save(*args, **kwargs)
-        elif moved:
+        elif not created and not {"surface", "surface_id"}.isdisjoint(update_fields):
+            # Django accepts the foreign key under its field or column name.
+            # A save that writes the dataset (every full save does) may move
+            # the measurement, which only the row as locked can tell: a move
+            # may have committed since this save read it. The dataset the row
+            # is in and the one written are locked, in order of id, then the
+            # measurement's row, as everywhere else, so that a reorder of
+            # either cannot interleave with a move (one of the source that
+            # read this measurement would otherwise write its old place over
+            # the new one)
             with transaction.atomic():
-                # Moved to another dataset: both datasets are locked, in order
-                # of id, then the measurement's row, as everywhere else, so that
-                # a reorder of either cannot interleave with the move (one of
-                # the source that read this measurement would otherwise write
-                # its old place over the new one)
                 current = self._lock_with_dataset(self.surface_id)
                 if current is not None and current.pk != self.surface_id:
-                    # It goes to the end of the destination
+                    # Moved: it goes to the end of the destination
                     self.position = Surface.next_measurement_position(self.surface)
                     if "position" not in update_fields:
                         update_fields.append("position")
                 super().save(*args, **kwargs)
         else:
-            # No transaction of its own: the dataset's search vector, updated
-            # after the save (`signals`), would be locked while the
-            # measurement's row is, the reverse of the order reorders take
+            # A save that writes neither has no transaction of its own: the
+            # dataset's search vector, updated after the save (`signals`),
+            # would be locked while the measurement's row is, the reverse of
+            # the order reorders take
             super().save(*args, **kwargs)
         if refresh_dependent_data:
             self.refresh_from_db(fields=["data_version"])
@@ -1743,6 +1740,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             if surface_id is None:
                 return None
             ids = {surface_id, *(pk for pk in also if pk is not None)}
+            # Each attempt in a savepoint of its own: one that finds the
+            # measurement moved releases its locks before the next is made,
+            # which would otherwise wait for the new dataset while holding the
+            # measurement's row that a reorder of that dataset waits for
+            attempt = transaction.savepoint()
             surfaces = {
                 surface.pk: surface
                 for surface in Surface.all_objects.select_for_update()
@@ -1753,9 +1755,12 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 rows.select_for_update().values_list("surface_id", flat=True).first()
             )
             if locked_id is None:
+                transaction.savepoint_commit(attempt)
                 return None
             if locked_id == surface_id:
+                transaction.savepoint_commit(attempt)
                 return surfaces[surface_id]
+            transaction.savepoint_rollback(attempt)
 
     @transaction.atomic
     def lazy_delete(self, deleted_by=None):
