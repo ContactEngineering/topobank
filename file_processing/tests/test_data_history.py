@@ -272,3 +272,32 @@ def test_a_wide_numpy_array_is_bounded_in_both_axes():
     steps = [{"name": "filter", "parameters": {"array": array}}]
     values = data_history.normalize_processing_steps(steps)[0]["parameters"]["array"]
     assert values == [[float(i) for i in range(data_history.MAX_PARAMETERS)]]
+
+
+@pytest.mark.filterwarnings("ignore::PendingDeprecationWarning")
+def test_a_matrix_keeps_its_numbers():
+    """A row of a `numpy.matrix` is a matrix of two dimensions again: it is
+    taken apart as the array it views, so its numbers are reached."""
+    steps = [{"name": "filter", "parameters": {"matrix": np.matrix([[1, 2], [3, 4]])}}]
+    normalized = data_history.normalize_processing_steps(steps)
+    assert normalized[0]["parameters"]["matrix"] == [[1, 2], [3, 4]]
+
+
+class _RecordingArrayLike:
+    """An array-like without `ndim` that records being converted."""
+
+    def __init__(self, calls):
+        self.calls = calls
+
+    def tolist(self):
+        self.calls.append(True)
+        return list(range(10))
+
+
+def test_an_array_like_beyond_the_depth_is_dropped_unconverted():
+    calls = []
+    # Parameters at depth 1: the outer list at 1, the inner at 2, its items at 3
+    steps = [{"name": "filter", "parameters": {"nested": [[_RecordingArrayLike(calls)]]}}]
+    normalized = data_history.normalize_processing_steps(steps)
+    assert normalized[0]["parameters"]["nested"] == [[]]
+    assert calls == []

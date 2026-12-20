@@ -27,6 +27,8 @@ import itertools
 import json
 import numbers
 
+import numpy as np
+
 from .json_values import to_json
 
 #: What can have been done to the data (`Topography.DATA_HISTORY_CHOICES`)
@@ -84,19 +86,29 @@ def _json_value(value, depth=0):
         return [item for item in items if item is not _DROP]
     tolist = getattr(value, "tolist", None)
     if callable(tolist) and not isinstance(value, numbers.Number):
-        if getattr(value, "ndim", 0):
+        ndim = getattr(value, "ndim", None)
+        if ndim:
             # An array: a list of its first `MAX_PARAMETERS` items along the
             # first axis, each converted on its own (rows of a matrix, say,
             # which are bounded the same way), so that no item that is not
             # kept is converted, and nothing is beyond the depth
             if depth >= MAX_DEPTH:
                 return _DROP
+            if isinstance(value, np.matrix):
+                # A row of a matrix is a matrix of as many dimensions, which
+                # would never reach its numbers; a view as an array does
+                value = np.asarray(value)
             try:
                 rows = [value[i] for i in range(min(len(value), MAX_PARAMETERS))]
             except Exception:
                 return _DROP
             items = [_json_value(row, depth + 1) for row in rows]
             return [item for item in items if item is not _DROP]
+        if ndim is None and depth >= MAX_DEPTH:
+            # An array-like that does not tell its dimensions, beyond the
+            # depth: not converted, as what it converts to is likely a list,
+            # which would be dropped here, and possibly a large one
+            return _DROP
         try:
             converted = tolist()
         except Exception:
