@@ -24,8 +24,8 @@ and shown as it is.
 """
 
 import json
-import math
-import numbers
+
+from .json_values import to_json
 
 #: What can have been done to the data (`Topography.DATA_HISTORY_CHOICES`)
 DATA_HISTORIES = ("raw", "instrument-processed", "manually-processed")
@@ -60,33 +60,30 @@ def _text(value):
 
 
 def _json_value(value, depth=0):
-    """`value` as a JSON value (finite numbers, text, mappings with text keys,
-    lists), bounded in size; `_DROP` where it cannot be one."""
+    """`value` as a JSON value (`json_values.to_json`: numbers, a number that
+    is not finite as None, text, mappings with text keys, lists), bounded in
+    size; `_DROP` where it cannot be one."""
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, str):
         return value[:MAX_TEXT_LENGTH]
-    if isinstance(value, numbers.Integral):
-        return int(value)
-    if isinstance(value, numbers.Real):
-        value = float(value)
-        # NaN and infinities are no JSON
-        return value if math.isfinite(value) else _DROP
+    if not isinstance(value, (dict, list, tuple)):
+        # A number, a NumPy scalar or array, bytes, a date: converted first,
+        # bounded below
+        try:
+            value = to_json(value, default=_drop)
+        except Exception:
+            return _DROP
+        if not isinstance(value, (dict, list, str)):
+            return value
+        if isinstance(value, str):
+            return value[:MAX_TEXT_LENGTH]
     if depth >= MAX_DEPTH:
         return _DROP
     if isinstance(value, dict):
         return _json_mapping(value, depth + 1)
-    if isinstance(value, (list, tuple)):
-        items = [_json_value(item, depth + 1) for item in value[:MAX_PARAMETERS]]
-        return [item for item in items if item is not _DROP]
-    # A numpy scalar or array, say
-    item = getattr(value, "tolist", None)
-    if callable(item):
-        try:
-            return _json_value(item(), depth)
-        except Exception:
-            return _DROP
-    return _DROP
+    items = [_json_value(item, depth + 1) for item in value[:MAX_PARAMETERS]]
+    return [item for item in items if item is not _DROP]
 
 
 def _json_mapping(mapping, depth=0):
@@ -103,6 +100,11 @@ def _json_mapping(mapping, depth=0):
 
 
 _DROP = object()
+
+
+def _drop(value):
+    """What stands in for a value that cannot be JSON: a mark to drop it."""
+    return _DROP
 
 
 def _step(entry):
