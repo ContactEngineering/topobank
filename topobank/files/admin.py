@@ -13,6 +13,18 @@ class FileManifestAdmin(admin.ModelAdmin):
     exclude = ("cached_content",)
 
     def save_model(self, request, obj, form, change):
+        if change and "file" not in form.changed_data:
+            # Only what the form changed: the file loaded with the form may
+            # have been replaced meanwhile, together with its copy, and a full
+            # save would bring back the old one (maybe deleted by now)
+            fields = [
+                name
+                for name in form.changed_data
+                if name in {field.name for field in obj._meta.concrete_fields}
+            ]
+            if fields:
+                obj.save(update_fields=[*fields, "updated_at"])
+            return
         if "file" in form.changed_data:
             # A file replaced here has no copy (see `Manifest.save_file`)
             obj.cached_content = None

@@ -351,3 +351,144 @@ def test_deepcopy_takes_the_copy_from_the_file_it_stores(folder):
     copy = manifest.deepcopy()
     copy = Manifest.with_content.get(pk=copy.pk)
     assert json.loads(copy.cached_content) == {"v": 1}
+
+
+@pytest.mark.django_db
+def test_admin_metadata_edit_keeps_a_file_replaced_meanwhile(folder, rf, admin_user):
+    """A form loaded before a worker replaced the file does not bring the old
+    file back when it saves only a note."""
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    loaded = Manifest.objects.get(folder=folder, filename="a.json")
+    folder.save_json("a.json", {"v": 2}, cache_in_db=True)
+    replaced = Manifest.objects.get(pk=loaded.pk).file.name
+    request = rf.get("/")
+    request.user = admin_user
+    loaded.note = "checked"
+    site._registry[Manifest].save_model(
+        request, loaded, SimpleNamespace(changed_data=["note"]), change=True
+    )
+    manifest = Manifest.with_content.get(pk=loaded.pk)
+    assert manifest.note == "checked"
+    assert manifest.file.name == replaced
+    assert manifest.cached_content == '{"v": 2}'
+
+
+@pytest.fixture
+def overwriting_storage(mocker):
+    """Storage that overwrites a key that exists, as S3 does with
+    `AWS_S3_FILE_OVERWRITE = True` (the S3 job of the tests runs so)."""
+    default_storage.exists  # set up the lazy storage
+    storage = default_storage._wrapped
+    if hasattr(storage, "_allow_overwrite"):
+        mocker.patch.object(storage, "_allow_overwrite", True)
+    return storage
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_replacement_gets_a_key_of_its_own_on_storage_that_overwrites(
+    folder, overwriting_storage
+):
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    old_name = Manifest.objects.get(folder=folder, filename="a.json").file.name
+    folder.save_json("a.json", {"v": 2}, cache_in_db=True)
+    manifest = Manifest.with_content.get(folder=folder, filename="a.json")
+    assert manifest.file.name != old_name
+    assert manifest.filename == "a.json"
+    assert manifest.file.name.endswith("/a.json")
+    assert not default_storage.exists(old_name)
+    with default_storage.open(manifest.file.name) as fobj:
+        assert json.load(fobj) == {"v": 2}
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_replacements_use_keys_of_their_own(folder, overwriting_storage):
+    """Two writers that loaded the manifest with the same file each store
+    their own object; the last update wins with a copy of its own bytes."""
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    first = Manifest.objects.get(folder=folder, filename="a.json")
+    second = Manifest.objects.get(pk=first.pk)
+    first.save_file(ContentFile(b'{"v": 2}'), cache_in_db=True)
+    second.save_file(ContentFile(b'{"v": 3}'), cache_in_db=True)
+    manifest = Manifest.with_content.get(pk=first.pk)
+    assert manifest.file.name not in (first.file.name, "")
+    assert manifest.cached_content == '{"v": 3}'
+    with default_storage.open(manifest.file.name) as fobj:
+        assert json.load(fobj) == {"v": 3}
+    # The first writer's object was displaced under the lock and deleted
+    assert not default_storage.exists(first.file.name)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_only_the_file_displaced_under_the_lock_is_deleted(folder, mocker):
+    """A stale instance deletes the file the row has when it is replaced, not
+    the one it was loaded with, which may be another writer's by now."""
+    folder.save_json("a.json", {"v": 1}, cache_in_db=True)
+    stale = Manifest.objects.get(folder=folder, filename="a.json")
+    loaded_with = stale.file.name
+    folder.save_json("a.json", {"v": 2}, cache_in_db=True)
+    displaced = Manifest.objects.get(pk=stale.pk).file.name
+    delete = mocker.patch("topobank.files.models._delete_from_storage")
+    stale.save_file(ContentFile(b'{"v": 3}'))
+    delete.assert_called_once_with({displaced})
+    # Nor does the new file take the key that was freed, which the stale
+    # instance still names
+    assert Manifest.objects.get(pk=stale.pk).file.name != loaded_with
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_failed_first_write_leaves_no_entry_in_the_folder(folder, mocker):
+    mocker.patch.object(
+        default_storage.__class__, "_save", side_effect=OSError("storage is down")
+    )
+    with pytest.raises(OSError):
+        folder.save_json("a.json", {"v": 1})
+    mocker.stopall()
+    assert not folder.exists("a.json")
+    assert not Manifest.objects.filter(filename="a.json").exists()
+
+
+@pytest.mark.django_db
+def test_the_size_of_a_stream_that_cannot_tell_comes_from_storage(folder):
+    class Unseekable(io.RawIOBase):
+        def __init__(self, data):
+            self._data = io.BytesIO(data)
+
+        def readable(self):
+            return True
+
+        def readinto(self, buffer):
+            chunk = self._data.read(len(buffer))
+            buffer[: len(chunk)] = chunk
+            return len(chunk)
+
+    from django.core.files.base import File
+
+    folder.save_file("a.bin", "der", File(Unseekable(b"0123456789")))
+    assert Manifest.objects.get(folder=folder, filename="a.bin").size_bytes == 10
+
+
+@pytest.mark.django_db
+def test_the_size_of_text_is_counted_in_bytes(folder):
+    folder.save_file("a.txt", "der", ContentFile("µm"))
+    manifest = Manifest.objects.get(folder=folder, filename="a.txt")
+    assert manifest.size_bytes == len("µm".encode("utf-8")) == 3
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_manifest_deleted_while_its_file_is_stored_fails_the_write(folder, mocker):
+    folder.save_json("a.json", {"v": 1})
+    manifest = Manifest.objects.get(folder=folder, filename="a.json")
+    stored = []
+    save = default_storage.__class__.save
+
+    def save_then_delete_the_row(storage, name, content, max_length=None):
+        stored.append(save(storage, name, content, max_length=max_length))
+        Manifest.objects.filter(pk=manifest.pk).delete()
+        return stored[-1]
+
+    mocker.patch.object(default_storage.__class__, "save", save_then_delete_the_row)
+    with pytest.raises(Manifest.DoesNotExist):
+        manifest.save_file(ContentFile(b'{"v": 2}'))
+    mocker.stopall()
+    # The object stored for it is not left behind
+    assert stored and not default_storage.exists(stored[0])

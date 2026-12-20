@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import os
+import secrets
 from tempfile import NamedTemporaryFile
 
 import xarray
@@ -28,6 +29,20 @@ from .missing import missing_file_guard
 from .utils import confined_key, file_storage_path, is_folder_filename, is_storage_key
 
 _log = logging.getLogger(__name__)
+
+
+def _size_in_bytes(fobj):
+    """The size of `fobj` in bytes, if it can tell without being read, else
+    None (and storage is asked once the file is stored). A text stream
+    counts characters, not bytes; a stream that cannot seek may not know."""
+    stream = getattr(fobj, "file", fobj)
+    if isinstance(stream, io.TextIOBase):
+        return None
+    try:
+        size = getattr(fobj, "size", None)
+    except (AttributeError, OSError, ValueError, TypeError):
+        return None
+    return size if isinstance(size, int) else None
 
 
 def _delete_from_storage(names):
@@ -205,16 +220,20 @@ class ManifestSet(PermissionMixin, models.Model):
         copied unless asked for.
         """
         fobj.name = filename  # Make sure the filenames are the same
-        try:
-            manifest = self.files.get(filename=filename)
-        except Manifest.DoesNotExist:
-            manifest = Manifest.objects.create(filename=filename)
-        manifest.permissions = self.permissions
-        manifest.folder = self
-        manifest.kind = kind
-        manifest.save(update_fields=["permissions", "folder", "kind"])
-        # Replaces the file it has, together with the copy of its content
-        manifest.save_file(fobj, cache_in_db=cache_in_db)
+        # The entry is published with its file or not at all: a write that
+        # fails leaves no manifest without a file in the folder (nor the
+        # metadata of a write that did not happen on one that has a file)
+        with transaction.atomic():
+            try:
+                manifest = self.files.get(filename=filename)
+            except Manifest.DoesNotExist:
+                manifest = Manifest.objects.create(filename=filename)
+            manifest.permissions = self.permissions
+            manifest.folder = self
+            manifest.kind = kind
+            manifest.save(update_fields=["permissions", "folder", "kind"])
+            # Replaces the file it has, together with the copy of its content
+            manifest.save_file(fobj, cache_in_db=cache_in_db)
 
     def save_json(self, filename: str, data, cache_in_db: bool = False):
         """Store `data` as the JSON file `filename` (see `save_file`)."""
@@ -704,60 +723,68 @@ class Manifest(PermissionMixin, models.Model):
         )
         self._cached_stream = None
         if size_bytes is None:
-            # The size of an in-memory or local file comes from the content;
-            # only for a file that lives in storage would this ask storage
-            size_bytes = getattr(fobj, "size", None)
+            size_bytes = _size_in_bytes(fobj)
         self._store_replacing(fobj, cached_content, size_bytes)
 
     def _store_replacing(self, fobj, cached_content, size_bytes):
         """Store `fobj` as the file, with `cached_content` as its copy, and
         delete the file it replaces.
 
-        The new file is written first, under a key of its own: storage that
-        does not overwrite (`AWS_S3_FILE_OVERWRITE = False`, as deployed, or a
-        filesystem) names it anew while the old file is still there. The
-        reference and the copy then change together, in one update, and the
-        old file is deleted only once that update is committed. So storage and
-        the copy do not disagree: not when storing fails (the old file and its
-        copy stay), not when the transaction is rolled back (the old file is
-        still there for the reference that comes back), and not when two
-        writers replace the file at once (each stores its own object, and the
-        last update wins with its own copy). A rollback leaves the new object
-        behind in storage, unreferenced.
-
-        Storage that overwrites stores the new file under the old key; then
-        none of this holds, and the old file is not deleted, since it is the
-        new one.
+        A replacement is written first, under a key no other write uses: the
+        name of the file in a directory of its own (`_replacement_name`), so
+        that two writers replacing the file at once, or storage that
+        overwrites, cannot put different bytes under one key. The first file
+        of a manifest keeps the plain key, as an upload does. The reference
+        and the copy then change together, in one update of the locked row,
+        and the file that update displaces is deleted only once it is
+        committed. So storage and the copy do not disagree: not when storing
+        fails (the old file and its copy stay), not when the transaction is
+        rolled back (the old file is still there for the reference that comes
+        back), and not when two writers replace the file at once (each stores
+        its own object, and the last update wins with its own copy). A
+        rollback leaves the new object behind in storage, unreferenced.
         """
-        previous = self.file.name if self.file else None
-        self.file.save(self.filename, fobj, save=False)
+        name = self.filename if not self.file else self._replacement_name()
+        self.file.save(name, fobj, save=False)
         name = self.file.name
         confirmed_at = timezone.now()
         if size_bytes is None:
+            # What storage holds, for a size the content did not tell
             size_bytes = self.file.size
-        with transaction.atomic():
-            # The file to delete is the one referenced when the new one takes
-            # its place, which a concurrent writer may have replaced meanwhile
-            current = (
-                Manifest.objects.select_for_update()
-                .filter(pk=self.pk)
-                .values_list("file", flat=True)
-                .first()
-            )
-            Manifest.objects.filter(pk=self.pk).update(
-                file=name,
-                cached_content=cached_content,
-                confirmed_at=confirmed_at,
-                size_bytes=size_bytes,
-                updated_at=confirmed_at,
-            )
-            stale = {previous, current} - {name, None, ""}
-            if stale:
-                transaction.on_commit(lambda: _delete_from_storage(stale))
+        try:
+            with transaction.atomic():
+                # The file to delete is the one the row references when the new
+                # one takes its place: a concurrent writer may have replaced the
+                # one this instance was loaded with, and deleted it
+                current = (
+                    Manifest.objects.select_for_update()
+                    .values_list("file", flat=True)
+                    .get(pk=self.pk)
+                )
+                Manifest.objects.filter(pk=self.pk).update(
+                    file=name,
+                    cached_content=cached_content,
+                    confirmed_at=confirmed_at,
+                    size_bytes=size_bytes,
+                    updated_at=confirmed_at,
+                )
+                if current and current != name:
+                    transaction.on_commit(lambda: _delete_from_storage({current}))
+        except Manifest.DoesNotExist:
+            # Deleted while the file was stored: nothing references it
+            _delete_from_storage({name})
+            raise
         self.confirmed_at = confirmed_at
         self.updated_at = confirmed_at
         self.size_bytes = size_bytes
         self.cached_content = cached_content
+
+    def _replacement_name(self):
+        """The name under which a file replacing this manifest's is stored:
+        its filename in a directory no other write uses. Only the storage key
+        changes; the filename of the manifest, and the name a download gets,
+        stay."""
+        return f"{secrets.token_hex(8)}/{self.filename}"
 
     def deepcopy(self, permissions=None):
         # With all fields: an instance with deferred ones is saved as an update
