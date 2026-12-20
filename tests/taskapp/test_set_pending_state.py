@@ -216,6 +216,43 @@ def test_reloading_the_task_state_discards_the_unsaved_versions(
 
 
 @pytest.mark.django_db
+def test_reloading_the_task_state_restores_the_version_of_the_subject(
+    test_workflow,
+):
+    """For a measurement's result too: the data version and deprecation that
+    `set_pending_state(autosave=False)` reset in memory are reloaded with the
+    task state, so a later full save keeps the old result out of date."""
+    from django.db.models import F
+    from django.utils import timezone
+
+    from topobank.manager.models import Topography
+
+    analysis = TopographyAnalysisFactory(task_state=WorkflowResult.SUCCESS)
+    deprecated = timezone.now()
+    WorkflowResult.objects.filter(pk=analysis.pk).update(deprecation_time=deprecated)
+    analysis.refresh_from_db()
+    version = analysis.subject_data_version
+    Topography.objects.filter(pk=analysis.subject_topography_id).update(
+        data_version=F("data_version") + 1
+    )
+
+    analysis.set_pending_state(autosave=False)
+    assert analysis.subject_data_version == version + 1
+    analysis.refresh_from_db(fields=["task_state"])
+    assert analysis.subject_data_version == version
+    assert analysis.deprecation_time == deprecated
+    analysis.save()
+
+    analysis.refresh_from_db()
+    assert analysis.task_state == WorkflowResult.SUCCESS
+    assert analysis.subject_data_version == version
+    assert analysis.deprecation_time == deprecated
+    assert WorkflowResult.objects.filter(
+        WorkflowResult.outdated_q(), pk=analysis.pk
+    ).exists()
+
+
+@pytest.mark.django_db
 def test_saving_the_pending_state_alone_saves_the_versions_with_it(test_workflow):
     """Saving only `PENDING_STATE_FIELDS` after `set_pending_state(autosave=False)`
     also writes the subject's version and clears `deprecation_time`, so the

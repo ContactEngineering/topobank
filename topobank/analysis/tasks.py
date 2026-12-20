@@ -1,5 +1,6 @@
 import json
 import traceback
+from contextlib import contextmanager
 from datetime import timedelta
 from typing import Any, Dict
 
@@ -12,6 +13,7 @@ from django.utils import timezone
 from muTimer import Timer
 from SurfaceTopography.Support import doi
 
+from ..files.models import Manifest, ManifestSet
 from ..manager.models import Surface, Tag, Topography
 from ..supplib.db import advisory_lock
 from ..supplib.dict import store_split_dict
@@ -367,8 +369,16 @@ def _read_dependencies(analysis):
 
 def _is_current_run(analysis):
     """Whether the row of *analysis* still belongs to the run in progress; locks
-    the row until the end of the surrounding transaction. Logs a superseded run."""
-    if analysis.is_current_task_run():
+    the row until the end of the surrounding transaction. Logs a superseded run.
+
+    For the run in progress, takes the deprecation mark from the locked row: a
+    subject deleted while the run computed marks the result deprecated
+    (`analysis.signals`), and the full save that follows must not overwrite
+    the mark with the value this instance loaded before."""
+    row = analysis._lock_row("deprecation_time")
+    if analysis.is_current_task_run(row):
+        if row is not None:
+            analysis.deprecation_time = row["deprecation_time"]
         return True
     _log.warning(
         "%s/%s: Not recording the result: the workflow was submitted again "
@@ -377,6 +387,50 @@ def _is_current_run(analysis):
         analysis._task_run.task_id,
     )
     return False
+
+
+@contextmanager
+def _writing_to(analysis, staging):
+    """Point `analysis.folder` at the run's own `staging` folder while the
+    implementation computes, and back at the published folder afterwards.
+
+    Implementations write their files (series, archives) to `analysis.folder`
+    as they compute, before the run knows whether it still owns the row. A
+    superseded run would otherwise overwrite the files of the newer run with
+    output computed for older data. They are published by `_publish`, under
+    the same lock as the result, only by the run that still owns the row."""
+    published = analysis.folder
+    analysis.folder = staging
+    try:
+        yield
+    finally:
+        analysis.folder = published
+
+
+def _publish(staging, folder):
+    """Move the files a run wrote to `staging` into `folder`, replacing the
+    files of the same names there."""
+    names = list(staging.files.values_list("filename", flat=True))
+    if not names:
+        return
+    # One by one, so that each takes its file in storage with it
+    for replaced in Manifest.objects.filter(folder=folder, filename__in=names):
+        replaced.delete()
+    Manifest.objects.filter(folder=staging).update(
+        folder=folder, permissions=folder.permissions
+    )
+
+
+def _discard(staging):
+    """Delete the staging folder of a run, with what is left in it: everything
+    a superseded or failed run wrote, nothing once it is published."""
+    try:
+        # The manifests one by one, so that each takes its file with it
+        for manifest in staging.files.all():
+            manifest.delete()
+        ManifestSet.objects.filter(pk=staging.pk).delete()
+    except Exception as exc:
+        _log.warning("Could not discard staging folder %s: %s", staging.pk, exc)
 
 
 def _update_unless_superseded(analysis, **fields):
@@ -683,6 +737,8 @@ def execute_workflow(
         with transaction.atomic():
             if not _is_current_run(analysis):
                 return
+            if staging is not None:
+                _publish(staging, analysis.folder)
             analysis.task_state = task_state
             # Only store result if the implementation returned one. An
             # implementation that returns none may have written the file itself:
@@ -736,6 +792,9 @@ def execute_workflow(
     # finally, so an interrupted block — e.g. a SoftTimeLimitExceeded mid
     # LOO fold — still leaves its partial duration behind).
     timer = Timer()
+    # The folder the implementation writes to while it computes (see
+    # `_writing_to`), created once the budget check has passed
+    staging = None
     try:
         # Refuse an analysis that cannot fit before allocating anything. The
         # alternative is the OOM killer removing this process mid-computation,
@@ -771,7 +830,10 @@ def execute_workflow(
         # Peak-memory tracking: cheap RSS high-water mark by default;
         # precise (but ~35x slower on numeric workloads) tracemalloc only
         # when TOPOBANK_TRACK_MEMORY_USAGE is enabled. See taskapp/memory.py.
-        with track_memory_usage() as memory_usage:
+        staging = ManifestSet.objects.create(
+            permissions=analysis.folder.permissions, read_only=True
+        )
+        with track_memory_usage() as memory_usage, _writing_to(analysis, staging):
             result = evaluate_function(
                 dois=dois,
                 progress_recorder=ProgressRecorder(self, on_progress=on_progress),
@@ -816,6 +878,8 @@ def execute_workflow(
             _fail_parent_on_dependency_failure(parent_id, analysis, self.request.id)
         raise
     finally:
+        if staging is not None:
+            _discard(staging)
         try:
             analysis = WorkflowResult.objects.get(id=analysis_id)
         except WorkflowResult.DoesNotExist:
