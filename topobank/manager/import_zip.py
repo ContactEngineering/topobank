@@ -301,7 +301,9 @@ def check_database_limits(surface_meta):
     Raises
     ------
     ValueError
-        If a value does not fit its database field.
+        If a value does not fit its database field, or a name that must be
+        unique is repeated: a property or measurement name within a dataset,
+        or an attachment name within a folder.
     """
 
     def max_length(model, field):
@@ -332,6 +334,30 @@ def check_database_limits(surface_meta):
             )
     for tag in tags:
         check_length(tag, Tag, "name", "tag")
+
+    # Names the database holds once: properties and measurements per dataset,
+    # attachments per folder (the dataset's, and each measurement's)
+    where = f"Dataset '{surface_meta.name}'"
+    check_once([p.name for p in surface_meta.properties or []], where, "property")
+    check_once([t.name for t in surface_meta.topographies], where, "measurement")
+    check_once(
+        [a.filename for a in surface_meta.attachments or []], where, "attachment"
+    )
+    for topo_meta in surface_meta.topographies:
+        check_once(
+            [a.filename for a in topo_meta.attachments or []],
+            f"Measurement '{topo_meta.name}'",
+            "attachment",
+        )
+
+
+def check_once(names, where, what):
+    """Raise a ValueError if one of `names` is there more than once."""
+    seen = set()
+    for name in names:
+        if name in seen:
+            raise ValueError(f"{where} has more than one {what} named '{name[:80]}'.")
+        seen.add(name)
 
 
 def check_measurements(surface_meta, surface_zip):

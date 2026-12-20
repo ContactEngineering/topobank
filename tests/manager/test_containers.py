@@ -1021,6 +1021,88 @@ def test_import_rejects_metadata_the_database_cannot_hold(change, value, match):
     _import_fails(filename, match)
 
 
+def _duplicate_property(meta):
+    meta["surfaces"][0]["properties"] = [
+        {"name": "p", "value": 1},
+        {"name": "p", "value": 2},
+    ]
+
+
+def _duplicate_measurement(meta):
+    topographies = meta["surfaces"][0]["topographies"]
+    topographies[1]["name"] = topographies[0]["name"]
+
+
+def _duplicate_dataset_attachment(meta):
+    attachments = meta["surfaces"][0]["attachments"]
+    attachments[1]["filename"] = attachments[0]["filename"]
+
+
+def _duplicate_measurement_attachment(meta):
+    attachments = meta["surfaces"][0]["topographies"][0]["attachments"]
+    attachments[1]["filename"] = attachments[0]["filename"]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "build, change",
+    [
+        (lambda: _container_with_attachments([]), _duplicate_property),
+        (lambda: _container_with_measurements(2), _duplicate_measurement),
+        (
+            lambda: _container_with_attachments([("a.txt", b"a"), ("b.txt", b"b")]),
+            _duplicate_dataset_attachment,
+        ),
+        (
+            lambda: _container_with_attachments(
+                [], [("a.txt", b"a"), ("b.txt", b"b")]
+            ),
+            _duplicate_measurement_attachment,
+        ),
+    ],
+    ids=["property", "measurement", "dataset attachment", "measurement attachment"],
+)
+def test_import_rejects_names_the_database_holds_once(build, change):
+    # The database holds each of these names once per dataset (properties,
+    # measurements) or per folder (attachments). A second would be refused by
+    # the database only after files were stored, so it is refused before
+    # anything is created
+    filename = _rewrite_index(build(), change)
+    stored, storage, patch = _stored_names()
+    with patch:
+        _import_fails(filename, "more than one")
+    assert not stored
+
+
+@pytest.mark.django_db
+def test_import_accepts_the_same_name_in_different_places():
+    # Two datasets may have a property and a measurement of the same name, and
+    # a dataset an attachment of the same name as one of its measurement's:
+    # each is in another dataset or folder
+    def change(meta):
+        for surface in meta["surfaces"]:
+            surface["properties"] = [{"name": "p", "value": 1}]
+        second = meta["surfaces"][1]["topographies"][0]
+        second["name"] = meta["surfaces"][0]["topographies"][0]["name"]
+        meta["surfaces"][0]["attachments"] = [
+            {"filename": "a.txt", "file": "dataset-a.txt"}
+        ]
+        meta["surfaces"][0]["topographies"][0]["attachments"] = [
+            {"filename": "a.txt", "file": "measurement-a.txt"}
+        ]
+
+    filename = _replace_members(
+        _rewrite_index(_container_with_measurements(1, nb_surfaces=2), change),
+        {"dataset-a.txt": b"a", "measurement-a.txt": b"b"},
+    )
+    try:
+        with zipfile.ZipFile(filename) as zf:
+            surfaces = import_container_zip(zf, UserFactory())
+    finally:
+        os.remove(filename)
+    assert len(surfaces) == 2
+
+
 @pytest.mark.django_db
 def test_import_accepts_metadata_at_the_database_limits():
     # Exactly at each limit fits the column, so the checks must not be off by
