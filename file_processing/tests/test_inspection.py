@@ -171,6 +171,62 @@ def test_the_pyramid_step_writes_the_heights_in_one_file(tmp_path):
         assert fobj.read(2) == b"PK"  # a ZIP
 
 
+def test_the_metadata_step_keeps_the_header_of_the_file(tmp_path):
+    writer = LocalWriter(str(tmp_path))
+    with open(os.path.join(FIXTURE_DATA_DIR, "example3.di"), "rb") as source:
+        result = inspection.inspect_datafile(
+            source, _parameters(steps=("metadata",)), writer
+        )
+
+    assert _files(result, "metadata") == ["metadata.json"]
+    with open(os.path.join(str(tmp_path), "metadata.json"), encoding="utf-8") as fobj:
+        metadata = json.load(fobj)
+    # The header as the reader reports it, nested
+    assert isinstance(metadata, dict) and len(metadata) > 0
+    assert all(isinstance(key, str) for key in metadata)
+
+
+def test_the_metadata_step_writes_nothing_for_a_file_without_a_header(tmp_path):
+    writer = LocalWriter(str(tmp_path))
+    with open(os.path.join(FIXTURE_DATA_DIR, "10x10.txt"), "rb") as source:
+        result = inspection.inspect_datafile(
+            source, _parameters(steps=("metadata",)), writer
+        )
+
+    assert "metadata.json" not in writer.keys
+    assert _files(result, "metadata") == []
+
+
+def test_metadata_is_made_safe_for_json():
+    import datetime
+
+    import numpy as np
+
+    value = {
+        1: np.float32(1.5),
+        "array": np.arange(3),
+        "nan": float("nan"),
+        "inf": np.inf,
+        "date": datetime.date(2026, 12, 19),
+        "text": b"\xc2\xb5m",
+        "binary": b"\xff\x00",
+        "nested": ({"flag": np.bool_(True)}, {1, 2}),
+        "other": object,
+    }
+    safe = steps.json_safe(value)
+
+    assert safe["1"] == 1.5
+    assert safe["array"] == [0, 1, 2]
+    assert safe["nan"] is None and safe["inf"] is None
+    assert safe["date"] == "2026-12-19"
+    assert safe["text"] == "\u00b5m"
+    assert safe["binary"] == {"base64": "/wA="}
+    assert safe["nested"][0] == {"flag": True}
+    assert sorted(safe["nested"][1]) == [1, 2]
+    assert safe["other"] == str(object)
+    json.dumps(safe, allow_nan=False)
+
+
 def test_the_pyramid_step_names_the_extra_it_needs():
     """Without zarr, listing the step fails before any file is read."""
     step = steps.BUILTIN_STEPS["pyramid"]
