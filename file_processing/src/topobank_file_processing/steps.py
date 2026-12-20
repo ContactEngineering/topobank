@@ -58,6 +58,7 @@ import hashlib
 import importlib
 import json
 import math
+import numbers
 import os
 import tempfile
 
@@ -190,17 +191,22 @@ def json_safe(value):
             return bytes(value).decode("utf-8")
         except UnicodeDecodeError:
             return {"base64": base64.b64encode(bytes(value)).decode("ascii")}
-    tolist = getattr(value, "tolist", None)  # NumPy arrays and scalars
+    # Numbers, also NumPy's, which register with the abstract number types:
+    # among them extended precision (`longdouble`, `clongdouble`), whose
+    # `tolist` returns a scalar of the same type rather than a Python number
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, numbers.Real):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if isinstance(value, numbers.Complex):
+        return json_safe([value.real, value.imag])
+    tolist = getattr(value, "tolist", None)  # NumPy arrays and other scalars
     if callable(tolist):
         converted = tolist()
-        if converted is not value:
+        # A conversion to a value of the same type would never end
+        if type(converted) is not type(value):
             return json_safe(converted)
-    if isinstance(value, int):
-        return int(value)
-    if isinstance(value, float):
-        return float(value) if math.isfinite(value) else None
-    if isinstance(value, complex):
-        return json_safe([value.real, value.imag])
     return str(value)
 
 

@@ -227,6 +227,41 @@ def test_metadata_is_made_safe_for_json():
     json.dumps(safe, allow_nan=False)
 
 
+def test_metadata_with_extended_precision_is_made_safe_for_json():
+    """`tolist` of an extended-precision scalar returns a scalar of the same
+    type, which must not send the conversion into endless recursion."""
+    import numpy as np
+
+    value = {
+        "longdouble": np.longdouble(1.5),
+        "clongdouble": np.clongdouble(1 + 2j),
+        "longdouble_nan": np.longdouble("nan"),
+        "longdouble_array": np.array([1, 2], dtype=np.longdouble),
+        "clongdouble_array": np.array([1j], dtype=np.clongdouble),
+        "integer": np.int64(7),
+    }
+    safe = steps.json_safe(value)
+
+    assert safe["longdouble"] == 1.5
+    assert safe["clongdouble"] == [1.0, 2.0]
+    assert safe["longdouble_nan"] is None
+    assert safe["longdouble_array"] == [1.0, 2.0]
+    assert safe["clongdouble_array"] == [[0.0, 1.0]]
+    assert safe["integer"] == 7 and type(safe["integer"]) is int
+    json.dumps(safe, allow_nan=False)
+
+
+def test_a_value_whose_tolist_returns_its_own_type_is_kept_as_text():
+    class Stubborn:
+        def tolist(self):
+            return Stubborn()
+
+        def __str__(self):
+            return "stubborn"
+
+    assert steps.json_safe(Stubborn()) == "stubborn"
+
+
 def test_the_pyramid_step_names_the_extra_it_needs():
     """Without zarr, listing the step fails before any file is read."""
     step = steps.BUILTIN_STEPS["pyramid"]
