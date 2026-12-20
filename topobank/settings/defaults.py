@@ -113,8 +113,3 @@ TOPOBANK_PROCESSING_STEP_OPTIONS = {}
 #: The dependencies of a workflow are scheduled by the Celery task itself and do
 #: not pass through the dispatcher.
 TOPOBANK_WORKFLOW_DISPATCHER = None
-
-#: Largest file, in bytes, of which a copy is kept in the database
-#: (`Manifest.cached_content`) when its writer asks for one (`cache_in_db=True`).
-#: A larger file is only stored in storage, and read from there.
-TOPOBANK_MANIFEST_CACHED_CONTENT_MAX_BYTES = 256 * 1024

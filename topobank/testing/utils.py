@@ -233,12 +233,12 @@ class InMemoryFolder:
     def __init__(self):
         self.files = {}
 
-    def save_file(self, filename, kind, fobj, cache_in_db=False):
+    def save_file(self, filename, kind, fobj):
         fobj.seek(0)
         data = fobj.read()
         self.files[filename] = data.encode("utf-8") if isinstance(data, str) else data
 
-    def save_json(self, filename, data, cache_in_db=False):
+    def save_json(self, filename, data):
         from ..supplib.json import ExtendedJSONEncoder
 
         self.files[filename] = json.dumps(data, cls=ExtendedJSONEncoder).encode("utf-8")
