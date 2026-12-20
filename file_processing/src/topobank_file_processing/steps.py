@@ -5,8 +5,9 @@ units, instrument, bandwidth, ...) is the same for every deployment and lives in
 `inspection`. Which derived files are generated from the data
 depends on what the deployment's frontend needs: a thumbnail, a zoomable view of
 the heights, JPEG deep zoom images, mesh maps. Only the squeezed datafile is
-written for every deployment; this module ships a thumbnail and a height pyramid
-step besides, and a deployment adds its own.
+written for every deployment; this module ships a thumbnail, a height pyramid
+and a step that keeps the metadata in the file's header besides, and a
+deployment adds its own.
 Each such file (or set of files) is written by a *step*, and the steps a
 deployment runs are listed in the setting ``TOPOBANK_PROCESSING_STEPS``.
 
@@ -51,9 +52,13 @@ settings to resolve them; it needs only the packages that provide them.
 Like the rest of this package, this module imports no Django.
 """
 
+import base64
+import datetime
 import hashlib
 import importlib
 import json
+import math
+import numbers
 import os
 import tempfile
 
@@ -61,6 +66,7 @@ import SurfaceTopography
 
 from .files import (
     CANONICAL_DATAFILE_FORMAT,
+    METADATA_FILENAME,
     PYRAMID_FILENAME,
     SQUEEZED_FILENAME,
     THUMBNAIL_STEM,
@@ -166,9 +172,78 @@ class PyramidStep:
             save(PYRAMID_FILENAME, path)
 
 
+def json_safe(value):
+    """`value` as JSON can hold it: arrays as lists, NumPy and other numbers as
+    numbers (a value that is not a finite number as None, which JSON has no
+    other word for), dates as ISO strings, bytes as text if they are UTF-8 and
+    as base64 otherwise, and anything else under its string form. Keys become
+    strings."""
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, dict):
+        return {str(key): json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [json_safe(item) for item in value]
+    if isinstance(value, (datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            return bytes(value).decode("utf-8")
+        except UnicodeDecodeError:
+            return {"base64": base64.b64encode(bytes(value)).decode("ascii")}
+    # Numbers, also NumPy's, which register with the abstract number types:
+    # among them extended precision (`longdouble`, `clongdouble`), whose
+    # `tolist` returns a scalar of the same type rather than a Python number
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, numbers.Real):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if isinstance(value, numbers.Complex):
+        return json_safe([value.real, value.imag])
+    tolist = getattr(value, "tolist", None)  # NumPy arrays and other scalars
+    if callable(tolist):
+        converted = tolist()
+        # A conversion to a value of the same type would never end
+        if type(converted) is not type(value):
+            return json_safe(converted)
+    return str(value)
+
+
+class MetadataStep:
+    """The metadata the reader found in the header of the data file, as the
+    reader reports it (`raw_metadata` of the channel's `info`), in
+    `metadata.json`: often far more of the instrument's settings than the few
+    fields a measurement keeps (its date, instrument name and parameters).
+
+    A file whose reader reports no such metadata gets no file. Not required: a
+    measurement without it lacks nothing it is analysed with.
+    """
+
+    name = "metadata"
+    version = "1"
+    required = False
+
+    def applies_to(self, adapter):
+        return True
+
+    def owns(self, filename):
+        return filename == METADATA_FILENAME
+
+    def write(self, data, adapter, params, options, save):
+        metadata = (getattr(data, "info", None) or {}).get("raw_metadata")
+        if not metadata:
+            return
+        with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8") as tmp:
+            json.dump(json_safe(metadata), tmp, allow_nan=False, ensure_ascii=False)
+            tmp.flush()
+            save(METADATA_FILENAME, tmp.name)
+
+
 #: The built-in steps, by name
 BUILTIN_STEPS = {
-    step.name: step for step in (SqueezedStep(), ThumbnailStep(), PyramidStep())
+    step.name: step
+    for step in (SqueezedStep(), ThumbnailStep(), PyramidStep(), MetadataStep())
 }
 
 #: The steps every deployment runs, whatever it configures

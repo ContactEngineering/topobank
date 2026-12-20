@@ -152,10 +152,11 @@ Task processing
       - :code:`['squeezed']`
       - The processing steps that derive files from each measurement's data file
         (``topobank_file_processing.steps``), by the name of a shipped step (``squeezed``,
-        ``thumbnail``, ``pyramid``) or the import path of a step provided by another package.
+        ``thumbnail``, ``pyramid``, ``metadata``) or the import path of a step provided by another package.
         ``squeezed`` always runs, and is all that runs by default: a deployment lists the images its
         frontend shows. ``thumbnail`` writes ``thumbnail.<format>``, ``pyramid`` the height values of a
-        map at every zoom level in one file (``pyramid.ozx``). JPEG deep zoom images (``dzi.json``)
+        map at every zoom level in one file (``pyramid.ozx``), ``metadata`` the metadata in the header
+        of the data file as its reader reports it (``metadata.json``). JPEG deep zoom images (``dzi.json``)
         are a step of the deployment that shows them.
         The files of all steps go into the measurement's ``derived`` folder under names fixed by the
         steps, next to the folder's ``index.json`` and the ``result.json`` of the run that wrote it.

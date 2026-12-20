@@ -52,7 +52,7 @@ listed in the request by its import path.
 | `kinds` | measurement kinds (map, uniform and nonuniform line scan) and their adapters |
 | `metadata` | bandwidth, detrend parameters, undefined-data fraction |
 | `rendering` | writers of the thumbnail and of JPEG deep zoom images |
-| `steps` | the processing steps `squeezed` (always run), `thumbnail` and `pyramid`, and resolving a deployment's own |
+| `steps` | the processing steps `squeezed` (always run), `thumbnail`, `pyramid` and `metadata`, and resolving a deployment's own |
 | `inspection` | `inspect_datafile`, the compute core |
 
 ## Development
