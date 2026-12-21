@@ -479,3 +479,125 @@ def test_keeps_result_computed_after_the_data_changed_long_ago():
     periodic_cleanup()
 
     assert WorkflowResult.objects.filter(pk=current.pk).exists()
+
+
+# ---------------------------------------------------------------------------
+# Staging folders of runs that ended without cleaning up
+# ---------------------------------------------------------------------------
+
+
+def _abandoned_staging(analysis, ago):
+    """The staging folder of a run of `analysis` that was killed `ago` ago,
+    with a file in it."""
+    from topobank.analysis.models import WorkflowResultStaging
+
+    folder = WorkflowResultStaging.create(analysis, task_id=uuid.uuid4())
+    folder.save_json("series-0.json", {"x": [1, 2]})
+    WorkflowResultStaging.objects.filter(folder=folder).update(
+        created_at=timezone.now() - ago
+    )
+    return folder
+
+
+@pytest.fixture
+def hard_time_limit(settings):
+    """A hard time limit of an hour, past which no run is alive."""
+    settings.TOPOBANK_TASK_RECLAIM_AFTER = 3600
+    return datetime.timedelta(hours=1)
+
+
+@pytest.mark.django_db
+def test_a_run_records_its_staging_folder_while_it_computes(
+    two_topos, test_workflow, monkeypatch
+):
+    from topobank.analysis.models import WorkflowResultStaging
+    from topobank.analysis.tasks import execute_workflow
+    from topobank.manager.models import Topography
+
+    analysis = TopographyAnalysisFactory(
+        subject_topography=Topography.objects.first(),
+        workflow_name="topobank.testing.test",
+    )
+    WorkflowResult.objects.filter(pk=analysis.pk).update(
+        task_state=WorkflowResult.PENDING, task_id=None
+    )
+    seen = []
+
+    def computing(self, analysis, progress_recorder=None, timer=None):
+        record = WorkflowResultStaging.objects.get()
+        seen.append((record.result_id, record.folder_id, analysis.folder.pk))
+        return {"name": "Recorded", "xunit": "m", "series": []}
+
+    monkeypatch.setattr(
+        test_workflow.implementation, "topography_implementation", computing
+    )
+
+    execute_workflow.apply(args=(analysis.id,))
+
+    [(result_id, recorded_folder, written_folder)] = seen
+    assert result_id == analysis.pk
+    assert recorded_folder == written_folder
+    # The run cleaned up after itself
+    assert not WorkflowResultStaging.objects.exists()
+
+
+@pytest.mark.django_db
+def test_deletes_the_staging_folder_of_a_killed_run(hard_time_limit):
+    from topobank.analysis.models import WorkflowResultStaging
+    from topobank.files.models import Manifest, ManifestSet
+
+    analysis = TopographyAnalysisFactory()
+    folder = _abandoned_staging(analysis, hard_time_limit * 2)
+    file_name = folder.find_file("series-0.json").file.name
+    storage = folder.find_file("series-0.json").file.storage
+
+    assert custodian.discard_abandoned_staging() == 1
+
+    assert not WorkflowResultStaging.objects.exists()
+    assert not ManifestSet.objects.filter(pk=folder.pk).exists()
+    assert not Manifest.objects.filter(folder_id=folder.pk).exists()
+    assert not storage.exists(file_name)
+    # The result and its own folder stay
+    analysis.refresh_from_db()
+    assert ManifestSet.objects.filter(pk=analysis.folder_id).exists()
+
+
+@pytest.mark.django_db
+def test_keeps_the_staging_folder_of_a_run_that_may_be_alive(hard_time_limit):
+    from topobank.analysis.models import WorkflowResultStaging
+
+    folder = _abandoned_staging(TopographyAnalysisFactory(), hard_time_limit / 2)
+
+    assert custodian.discard_abandoned_staging() == 0
+
+    assert WorkflowResultStaging.objects.filter(folder=folder).exists()
+    assert folder.exists("series-0.json")
+
+
+@pytest.mark.django_db
+def test_nothing_is_left_of_the_staging_folder_of_a_result_that_is_gone(
+    hard_time_limit,
+):
+    from topobank.files.models import ManifestSet
+
+    analysis = TopographyAnalysisFactory()
+    folder = _abandoned_staging(analysis, hard_time_limit * 2)
+    file = folder.find_file("series-0.json").file
+    WorkflowResult.objects.filter(pk=analysis.pk).delete()
+
+    periodic_cleanup()
+
+    assert not ManifestSet.objects.filter(pk=folder.pk).exists()
+    assert not file.storage.exists(file.name)
+
+
+@pytest.mark.django_db
+def test_keeps_staging_folders_without_a_hard_time_limit(mocker):
+    from topobank.analysis.models import WorkflowResultStaging
+
+    mocker.patch.object(custodian, "reclaim_after", return_value=None)
+    folder = _abandoned_staging(TopographyAnalysisFactory(), datetime.timedelta(days=30))
+
+    assert custodian.discard_abandoned_staging() == 0
+
+    assert WorkflowResultStaging.objects.filter(folder=folder).exists()

@@ -13,7 +13,7 @@ from django.utils import timezone
 from muTimer import Timer
 from SurfaceTopography.Support import doi
 
-from ..files.models import Manifest, ManifestSet
+from ..files.models import Manifest
 from ..manager.models import Surface, Tag, Topography
 from ..supplib.db import advisory_lock
 from ..supplib.dict import store_split_dict
@@ -423,12 +423,13 @@ def _publish(staging, folder):
 
 def _discard(staging):
     """Delete the staging folder of a run, with what is left in it: everything
-    a superseded or failed run wrote, nothing once it is published."""
+    a superseded or failed run wrote, nothing once it is published. A folder
+    that cannot be deleted here, like that of a run killed before it got here,
+    is left to the custodian (`WorkflowResultStaging`)."""
+    from .models import WorkflowResultStaging
+
     try:
-        # The manifests one by one, so that each takes its file with it
-        for manifest in staging.files.all():
-            manifest.delete()
-        ManifestSet.objects.filter(pk=staging.pk).delete()
+        WorkflowResultStaging.discard(staging)
     except Exception as exc:
         _log.warning("Could not discard staging folder %s: %s", staging.pk, exc)
 
@@ -487,7 +488,7 @@ def execute_workflow(
         Queue to re-queue on while waiting, when the request does not carry
         one: schedule_workflow runs this task with ``.apply()``. (Default: None)
     """
-    from .models import RESULT_FILE_BASENAME, WorkflowResult
+    from .models import RESULT_FILE_BASENAME, WorkflowResult, WorkflowResultStaging
 
     #
     # Get analysis instance from database
@@ -827,12 +828,13 @@ def execute_workflow(
                 },
             )
 
+        # Recorded with the run that owns it: a worker killed while computing
+        # never reaches the `finally` below, and the custodian finds the
+        # folder through the record
+        staging = WorkflowResultStaging.create(analysis, task_id=self.request.id)
         # Peak-memory tracking: cheap RSS high-water mark by default;
         # precise (but ~35x slower on numeric workloads) tracemalloc only
         # when TOPOBANK_TRACK_MEMORY_USAGE is enabled. See taskapp/memory.py.
-        staging = ManifestSet.objects.create(
-            permissions=analysis.folder.permissions, read_only=True
-        )
         with track_memory_usage() as memory_usage, _writing_to(analysis, staging):
             result = evaluate_function(
                 dois=dois,

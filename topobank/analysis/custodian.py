@@ -6,8 +6,12 @@ from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from ..taskapp.celeryapp import app
-from ..taskapp.utils import custodian_deadline, delete_tolerating_restrict
-from .models import WorkflowResult
+from ..taskapp.utils import (
+    custodian_deadline,
+    delete_tolerating_restrict,
+    reclaim_after,
+)
+from .models import WorkflowResult, WorkflowResultStaging
 from .zip_model import ResultZipContainer
 
 _log = logging.getLogger(__name__)
@@ -156,6 +160,50 @@ def periodic_cleanup():
             horizon,
         )
         q.update(task_state=WorkflowResult.FAILURE, task_error=LOST_MESSAGE_ERROR)
+
+    discard_abandoned_staging()
+
+
+def discard_abandoned_staging(now=None):
+    """Delete the staging folders of runs that can no longer publish them.
+
+    A run writes its files to a staging folder and deletes it when it ends
+    (`tasks.execute_workflow`). A worker that is killed leaves the folder
+    behind, whatever becomes of the result afterwards: failed as lost,
+    submitted again or deleted. Past the task's hard time limit no worker runs
+    the task any more, so a folder that old belongs to no run. Without a hard
+    time limit nothing bounds a run, and the folders are kept. Returns how
+    many folders were deleted."""
+    from .tasks import execute_workflow
+
+    limit = reclaim_after(execute_workflow)
+    if limit is None:
+        return 0
+    now = now or timezone.now()
+    abandoned = WorkflowResultStaging.objects.filter(
+        created_at__lt=now - timedelta(seconds=limit)
+    ).select_related("folder")
+    discarded = 0
+    for record in abandoned.iterator():
+        try:
+            WorkflowResultStaging.discard(record.folder)
+        except Exception:  # the next pass tries again
+            _log.exception(
+                "Custodian: could not discard staging folder %s of workflow "
+                "result %s (task %s).",
+                record.folder_id,
+                record.result_id,
+                record.task_id,
+            )
+        else:
+            discarded += 1
+    if discarded:
+        _log.info(
+            "Custodian: Deleted %d staging folders of workflow runs that "
+            "ended without cleaning up.",
+            discarded,
+        )
+    return discarded
 
 
 ABANDONED_WAIT_ERROR = (

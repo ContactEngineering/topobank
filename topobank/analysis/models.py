@@ -980,6 +980,57 @@ def submit_analysis_task_to_celery(analysis: WorkflowResult, force_submit: bool)
         raise
 
 
+class WorkflowResultStaging(models.Model):
+    """The folder a run of a workflow writes its files to while it computes
+    (see `topobank.analysis.tasks.execute_workflow`), recorded so that it can
+    be found again without the run.
+
+    A run publishes the files and deletes the folder when it ends. A worker
+    that is killed (out of memory, hard time limit, restart) does neither, and
+    nothing else names the folder: the custodian deletes the folders recorded
+    here once they are older than the task's hard time limit, past which no
+    run can publish them any more (`custodian.discard_abandoned_staging`).
+    """
+
+    #: Deleting the folder deletes its record
+    folder = models.OneToOneField(
+        ManifestSet, on_delete=models.CASCADE, related_name="+"
+    )
+    #: The result the run computes. Should it be deleted without the folder
+    #: (which shares its permissions and normally goes with them), the record
+    #: stays, and leaves the folder to the custodian.
+    result = models.ForeignKey(
+        WorkflowResult, null=True, on_delete=models.SET_NULL, related_name="+"
+    )
+    #: The id of the task of the run
+    task_id = models.UUIDField(null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["created_at"])]
+
+    @classmethod
+    def create(cls, result, task_id=None):
+        """Create a staging folder for a run `task_id` of `result`, and its
+        record. Returns the folder."""
+        with transaction.atomic():
+            folder = ManifestSet.objects.create(
+                permissions=result.folder.permissions, read_only=True
+            )
+            cls.objects.create(folder=folder, result=result, task_id=task_id)
+        return folder
+
+    @staticmethod
+    def discard(folder):
+        """Delete the staging `folder` with what is left in it, and its
+        record: everything a superseded, failed or killed run wrote, nothing
+        once it is published."""
+        # The manifests one by one, so that each takes its file with it
+        for manifest in folder.files.all():
+            manifest.delete()
+        ManifestSet.objects.filter(pk=folder.pk).delete()
+
+
 class Workflow:
     """
     Workflow represents a registered analysis workflow.
