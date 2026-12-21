@@ -51,7 +51,9 @@ a message delivered that late is refused (``utils.claim_started``). The model
 already reports such a row as failed (``TaskStateModel.get_task_state``); the
 sweep records it, so that everything that reads the stored state (the API, the
 dashboard) sees the failure too, also for measurements, which no other sweep
-covers.
+covers. Workflow results are excluded (``PENDING_CLAIMS_EXPIRE``):
+`schedule_workflow` runs a late message, so ``analysis.custodian`` declares a
+pending one lost only after a much longer horizon.
 
 A run handed to a task backend (see ``TaskStateModel.task_backend``) is held by
 no worker, so the workers cannot vouch for it, and nothing on the row says
@@ -232,38 +234,55 @@ def find_lost(live, min_age=DEFAULT_MIN_AGE):
     return lost
 
 
-def fail_expired_claims(now=None):
-    """Record as failed the claims that can no longer run.
+def expired_claims(now=None):
+    """The claims `fail_expired_claims` would fail, as ``(model, queryset)``.
 
-    A row still ``PENDING`` under a task id more than the task's hard time
-    limit after its dispatch has no message left that will run it: the message
-    was never sent, was lost with the broker or a worker, or would be refused
-    on delivery (``utils.claim_started``). The row already reads as failed
-    (``TaskStateModel.get_task_state``) and may be dispatched again
-    (``utils.claim_pending``); this writes the failure, with the error
-    ``utils.fail_expired_claim`` records when such a message is delivered. A
-    newer dispatch resets the submission time, so it is never caught. Safe
-    without an answer from the workers: no worker can still run such a claim.
-    Returns how many rows were failed; without a hard time limit, none.
+    Only models whose claims expire (``PENDING_CLAIMS_EXPIRE``); empty without
+    a hard time limit.
     """
     limit = reclaim_after(task_dispatch)
     if limit is None:
-        return 0
+        return []
+    cutoff = (now or timezone.now()) - timedelta(seconds=limit)
+    return [
+        (
+            model,
+            # All rows, also those a default manager hides (deleted, say)
+            model.all_objects.filter(
+                task_state=model.PENDING, task_submission_time__lt=cutoff
+            ).exclude(task_id=None),
+        )
+        for model in task_state_models()
+        if model.PENDING_CLAIMS_EXPIRE
+    ]
+
+
+def fail_expired_claims(now=None):
+    """Record as failed the claims that can no longer run.
+
+    A row dispatched with `run_task` that is still ``PENDING`` under a task id
+    more than the task's hard time limit after its dispatch has no message left
+    that will run it: the message was never sent, was lost with the broker or a
+    worker, or would be refused on delivery (``utils.claim_started``). The row
+    already reads as failed (``TaskStateModel.get_task_state``) and may be
+    dispatched again (``utils.claim_pending``); this writes the failure, with
+    the error ``utils.fail_expired_claim`` records when such a message is
+    delivered. A newer dispatch resets the submission time, so it is never
+    caught. Safe without an answer from the workers: no worker can still run
+    such a claim.
+
+    Models dispatched otherwise (``PENDING_CLAIMS_EXPIRE = False``: workflow
+    results, whose late messages still run) are left alone. Returns how many
+    rows were failed; without a hard time limit, none.
+    """
+    limit = reclaim_after(task_dispatch)
     now = now or timezone.now()
     failed = 0
-    for model in task_state_models():
-        # All rows, also those a default manager hides (deleted, say)
-        count = (
-            model.all_objects.filter(
-                task_state=model.PENDING,
-                task_submission_time__lt=now - timedelta(seconds=limit),
-            )
-            .exclude(task_id=None)
-            .update(
-                task_state=model.FAILURE,
-                task_end_time=now,
-                task_error=expired_claim_error(limit),
-            )
+    for model, queryset in expired_claims(now):
+        count = queryset.update(
+            task_state=model.FAILURE,
+            task_end_time=now,
+            task_error=expired_claim_error(limit),
         )
         if count:
             _log.warning(

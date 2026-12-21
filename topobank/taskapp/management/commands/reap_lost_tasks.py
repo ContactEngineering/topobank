@@ -1,5 +1,5 @@
 """
-Fail tasks whose worker disappeared.
+Fail tasks whose worker disappeared, and claims that can no longer run.
 
 The same sweep runs on a schedule (see ``topobank.taskapp.custodian``); this
 command exists for the cases where waiting two scheduled passes is pointless
@@ -15,6 +15,8 @@ from django.core.management.base import BaseCommand, CommandError
 
 from ...custodian import (
     DEFAULT_MIN_AGE,
+    expired_claims,
+    fail_expired_claims,
     find_lost,
     live_task_ids,
     mark_lost,
@@ -23,7 +25,10 @@ from ...custodian import (
 
 
 class Command(BaseCommand):
-    help = "Fail tasks stuck in STARTED whose worker no longer exists."
+    help = (
+        "Fail tasks stuck in STARTED whose worker no longer exists, and claims "
+        "that waited in the queue past the time limit and can no longer run."
+    )
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -80,6 +85,24 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         min_age_minutes = options["min_age_minutes"]
         dry_run = options["dry_run"]
+
+        # Needs no answer from the workers: no worker can run these any more
+        if dry_run:
+            for model, queryset in expired_claims():
+                for pk, task_id in queryset.values_list("pk", "task_id"):
+                    self.stdout.write(
+                        f"  would fail expired claim {model.__name__} {pk} "
+                        f"(task {task_id})"
+                    )
+        else:
+            expired = fail_expired_claims()
+            if expired:
+                self.stdout.write(
+                    self.style.SUCCESS(
+                        f"Failed {expired} claim(s) that waited in the queue "
+                        "past the time limit."
+                    )
+                )
 
         live = self._live_task_ids(options["wait_seconds"])
         if live is None:

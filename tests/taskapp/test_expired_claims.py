@@ -4,12 +4,14 @@ The custodian records as failed the claims that can no longer run
 twice-daily cleanups at fixed times of day.
 """
 
+import io
 import uuid
 from datetime import timedelta
 from unittest import mock
 
 import pytest
 from celery.schedules import crontab
+from django.core.management import call_command
 from django.utils import timezone
 
 import topobank.testing.workflows  # noqa: F401 - registers the test workflows
@@ -17,6 +19,7 @@ from topobank.analysis.models import WorkflowResult
 from topobank.manager.models import Topography
 from topobank.taskapp import custodian
 from topobank.taskapp.celeryapp import app
+from topobank.taskapp.management.commands import reap_lost_tasks as reap_command
 from topobank.taskapp.models import TaskStateModel
 from topobank.taskapp.utils import run_task, task_dispatch
 from topobank.testing.factories import (
@@ -65,14 +68,25 @@ def test_a_measurement_claim_past_the_limit_is_failed(settings):
 
 
 @pytest.mark.django_db
-def test_an_analysis_claim_past_the_limit_is_failed(settings):
+def test_an_analysis_claim_past_the_limit_is_left_alone(settings):
+    """`schedule_workflow` still runs a message that waited this long, so only
+    the analysis custodian's much longer horizon may declare it lost."""
     settings.TOPOBANK_TASK_RECLAIM_AFTER = 600
     analysis = TopographyAnalysisFactory()
     _claim(WorkflowResult, analysis, 601)
 
-    custodian.fail_expired_claims()
+    assert custodian.fail_expired_claims() == 0
+    assert _state(WorkflowResult, analysis).task_state == TaskStateModel.PENDING
 
-    assert _state(WorkflowResult, analysis).task_state == TaskStateModel.FAILURE
+
+@pytest.mark.django_db
+def test_only_models_dispatched_with_run_task_are_swept():
+    swept = {
+        model.__name__
+        for model in custodian.task_state_models()
+        if model.PENDING_CLAIMS_EXPIRE
+    }
+    assert swept == {"Topography", "ZipContainer", "ResultZipContainer"}
 
 
 @pytest.mark.django_db
@@ -181,3 +195,44 @@ def test_the_daily_cleanups_run_at_fixed_times(entry):
     schedule = app.conf.beat_schedule[entry]["schedule"]
     assert isinstance(schedule, crontab)
     assert schedule.hour == {3, 15}
+
+
+@pytest.mark.django_db
+def test_the_command_fails_expired_claims(settings):
+    """Deployments run the command, not the Celery task."""
+    settings.TOPOBANK_TASK_RECLAIM_AFTER = 600
+    topo = Topography1DFactory()
+    _claim(Topography, topo, 601)
+    out = io.StringIO()
+
+    with mock.patch.object(reap_command, "live_task_ids", return_value=set()):
+        call_command("reap_lost_tasks", stdout=out)
+
+    assert _state(Topography, topo).task_state == TaskStateModel.FAILURE
+    assert "Failed 1 claim(s)" in out.getvalue()
+
+
+@pytest.mark.django_db
+def test_the_command_fails_expired_claims_without_workers(settings):
+    settings.TOPOBANK_TASK_RECLAIM_AFTER = 600
+    topo = Topography1DFactory()
+    _claim(Topography, topo, 601)
+
+    with mock.patch.object(reap_command, "live_task_ids", return_value=None):
+        call_command("reap_lost_tasks", "--allow-no-workers", stdout=io.StringIO())
+
+    assert _state(Topography, topo).task_state == TaskStateModel.FAILURE
+
+
+@pytest.mark.django_db
+def test_the_command_dry_run_lists_expired_claims_and_changes_nothing(settings):
+    settings.TOPOBANK_TASK_RECLAIM_AFTER = 600
+    topo = Topography1DFactory()
+    _claim(Topography, topo, 601)
+    out = io.StringIO()
+
+    with mock.patch.object(reap_command, "live_task_ids", return_value=set()):
+        call_command("reap_lost_tasks", "--dry-run", stdout=out)
+
+    assert f"would fail expired claim Topography {topo.pk}" in out.getvalue()
+    assert _state(Topography, topo).task_state == TaskStateModel.PENDING
