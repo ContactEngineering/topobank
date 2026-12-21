@@ -1,3 +1,4 @@
+import json
 import logging
 
 from django.db.models import F, Q
@@ -255,9 +256,16 @@ class AnalysisController:
     def __len__(self):
         return len(self._analyses)
 
-    def _get_latest_analyses(self, include_deprecated=False, latest_first=None):
+    def _get_latest_analyses(
+        self, include_deprecated=False, latest_first=None, also=None
+    ):
         """
         Get the latest analyses.
+
+        `also` are ids of further results to return, results of other users
+        that `trigger_missing_analyses` found the user may view and reuses. The
+        query stays lazy either way: it reads the results when they are used,
+        which may be after the analyses just submitted have run.
 
         Deprecated results (computed from data that has changed since) are
         left out unless `include_deprecated` is set: without them, their
@@ -311,6 +319,10 @@ class AnalysisController:
                 "subject_tag_id",
             )
         )
+        if also:
+            qs = self.queryset.filter(
+                Q(pk__in=qs.values("pk")) | Q(pk__in=also)
+            ).order_by("subject_topography_id", "subject_surface_id", "subject_tag_id")
 
         return qs
 
@@ -381,6 +393,69 @@ class AnalysisController:
                         has_nonunique_kwargs = True
         return {} if unique_kwargs is None else unique_kwargs, has_nonunique_kwargs
 
+    def _reusable_results(self, planned):
+        """
+        The results `Workflow.submit` would hand back for ``planned``, a list of
+        ``(subject, kwargs)`` with cleaned keyword arguments, instead of
+        starting an analysis: current, viable results with these parameters
+        that the user can see, also through the anonymous user or an
+        organization. Results of tags count only with a permission of the user
+        itself, as in `submit`. Returns them by subject.
+
+        This controller lists only the results the user holds a permission on,
+        so without this a subject whose result reaches the user otherwise would
+        stay missing for good: each call would submit it again, get the same
+        result back and, at the cap on starts, keep the subjects after it from
+        ever being started.
+        """
+        by_kwargs = {}
+        for subject, kwargs in planned:
+            key = json.dumps(kwargs, sort_keys=True, default=str)
+            by_kwargs.setdefault(key, (kwargs, []))[1].append(subject)
+        if not by_kwargs:
+            return {}
+        query = Q()
+        for kwargs, subjects in by_kwargs.values():
+            query |= WorkflowResult.Qs(self._user, subjects) & Q(kwargs=kwargs)
+        results = (
+            self.queryset.filter(
+                query,
+                pk__in=WorkflowResult.objects.for_user(self._user).values("pk"),
+                workflow_name=self._workflow.name,
+                deprecation_time__isnull=True,
+                task_state__in=[
+                    WorkflowResult.PENDING,
+                    WorkflowResult.PENDING_DEPENDENCIES,
+                    WorkflowResult.RETRY,
+                    WorkflowResult.STARTED,
+                    WorkflowResult.SUCCESS,
+                ],
+            )
+            .order_by(
+                "subject_topography_id",
+                "subject_surface_id",
+                "subject_tag_id",
+                "kwargs",
+                F("task_start_time").desc(nulls_last=True),
+            )
+            .distinct(
+                "subject_topography_id",
+                "subject_surface_id",
+                "subject_tag_id",
+                "kwargs",
+            )
+        )
+        wanted = {
+            (subject, json.dumps(kwargs, sort_keys=True, default=str))
+            for subject, kwargs in planned
+        }
+        reusable = {}
+        for result in results:
+            key = (result.subject, json.dumps(result.kwargs, sort_keys=True, default=str))
+            if key in wanted:
+                reusable[result.subject] = result
+        return reusable
+
     def trigger_missing_analyses(self):
         """
         Automatically trigger analyses for missing subjects (tags,
@@ -416,15 +491,10 @@ class AnalysisController:
             for analysis in self._parameter_source():
                 previous_kwargs.setdefault(analysis.subject, analysis.kwargs)
 
-        nb_triggered = 0
+        planned = []
         for subject in self.subjects_without_analysis_results:
-            if nb_triggered >= self.max_nb_triggered:
-                _log.info(
-                    f"Triggered workflow '{self._workflow.name}' for "
-                    f"{nb_triggered} subjects; leaving the remaining ones to the "
-                    "next request."
-                )
-                break
+            if not subject.is_shared(self._user):
+                continue
             if defaults is not None:
                 kwargs = dict(defaults)
             else:
@@ -432,27 +502,49 @@ class AnalysisController:
                 # Manually provided function kwargs override those of prior analyses
                 if self._kwargs is not None:
                     kwargs.update(self._kwargs)
-            if subject.is_shared(self._user):
-                try:
-                    triggered_analysis = self._workflow.submit(
-                        self._user, subject, kwargs=kwargs
-                    )
-                    nb_triggered += 1
-                    _log.info(
-                        f"Triggered workflow '{self._workflow.name}' for "
-                        f"{subject} with kwargs '{triggered_analysis.kwargs}' "
-                        f"(result id {triggered_analysis.id})."
-                    )
-                except WorkflowNotImplementedException:
-                    _log.info(
-                        f"Did NOT trigger workflow '{self._workflow.name}' because it "
-                        f"does not have an implementation for {subject}."
-                    )
+            if self._workflow.has_implementation(type(subject)):
+                # As `submit` does, so that they compare with stored results
+                kwargs = self._workflow.clean_kwargs(kwargs)
+            planned.append((subject, kwargs))
+
+        # Results that reach the user other than through a permission of its own
+        # are what `submit` would return: they are shown, not submitted, and do
+        # not count against the cap on starts
+        reused = self._reusable_results(planned)
+
+        nb_triggered = 0
+        for subject, kwargs in planned:
+            if subject in reused:
+                continue
+            if nb_triggered >= self.max_nb_triggered:
+                _log.info(
+                    f"Triggered workflow '{self._workflow.name}' for "
+                    f"{nb_triggered} subjects; leaving the remaining ones to the "
+                    "next request."
+                )
+                break
+            try:
+                triggered_analysis = self._workflow.submit(
+                    self._user, subject, kwargs=kwargs
+                )
+                nb_triggered += 1
+                _log.info(
+                    f"Triggered workflow '{self._workflow.name}' for "
+                    f"{subject} with kwargs '{triggered_analysis.kwargs}' "
+                    f"(result id {triggered_analysis.id})."
+                )
+            except WorkflowNotImplementedException:
+                _log.info(
+                    f"Did NOT trigger workflow '{self._workflow.name}' because it "
+                    f"does not have an implementation for {subject}."
+                )
 
         # Now all subjects which needed to be triggered, should have been triggered with common arguments if possible
         # collect information about available analyses again.
-        if nb_triggered > 0:
-            self._analyses = self._get_latest_analyses()
+        if nb_triggered > 0 or reused:
+            self._analyses = self._get_latest_analyses(
+                also=[result.id for result in reused.values()]
+            )
             self._reset_cache()
 
     def _get_dois(self):
