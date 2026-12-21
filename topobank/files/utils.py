@@ -42,5 +42,8 @@ def confined_key(key, prefix) -> bool:
 def is_folder_filename(name) -> bool:
     """Whether `name` can name a file in a folder: a relative path shaped like
     a storage key (folders hold tile trees such as `dzi_files/8/0_0.jpg`)
-    that fits `Manifest.filename` (255 characters)."""
-    return is_storage_key(name) and len(name) <= 255
+    that fits `Manifest.filename`."""
+    from .models import Manifest
+
+    max_length = Manifest._meta.get_field("filename").max_length
+    return is_storage_key(name) and len(name) <= max_length

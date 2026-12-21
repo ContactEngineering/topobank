@@ -270,6 +270,14 @@ CLAIM_RETRIES = 5
 CLAIM_RETRY_DELAY = 1.0
 
 
+def expired_claim_error(reclaim_after):
+    """The error recorded for a claim whose message no longer runs."""
+    return (
+        f"The task waited in the queue for more than {reclaim_after:g} "
+        "seconds and was not run."
+    )
+
+
 def fail_expired_claim(model, obj_id, task_id, reclaim_after):
     """Fail the row if it is still ``PENDING`` under ``task_id`` more than
     ``reclaim_after`` seconds after its dispatch.
@@ -291,10 +299,7 @@ def fail_expired_claim(model, obj_id, task_id, reclaim_after):
         ).update(
             task_state=TaskStateModel.FAILURE,
             task_end_time=now,
-            task_error=(
-                f"The task waited in the queue for more than {reclaim_after} "
-                "seconds and was not run."
-            ),
+            task_error=expired_claim_error(reclaim_after),
         )
         == 1
     )

@@ -685,7 +685,17 @@ class Manifest(PermissionMixin, models.Model):
         # Never under the plain key (`generate_storage_path`), which is the
         # direct upload's: `confirm_upload` would take an object a rolled-back
         # write left there for the upload, and serve its bytes
-        self.file.save(self._replacement_name(filename), fobj, save=False)
+        replacement = self._replacement_name(filename)
+        try:
+            self.file.save(replacement, fobj, save=False)
+        except Exception:
+            # Local storage creates the file before it writes it; what was
+            # written of it has no manifest to remove it with. The name is
+            # this write's own
+            _delete_from_storage(
+                {self.file.field.generate_filename(self, replacement)}
+            )
+            raise
         name = self.file.name
         now = timezone.now()
         using = using or router.db_for_write(Manifest, instance=self)

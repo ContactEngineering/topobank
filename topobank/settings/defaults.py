@@ -16,6 +16,18 @@ TOPOBANK_MAX_ATTACHMENT_UPLOAD_BYTES = 100 * 1024**2
 #: Ceiling on attachments per dataset; bounds the unpaginated listing.
 TOPOBANK_MAX_ATTACHMENTS_PER_SURFACE = 200
 
+#: Ceiling on the uncompressed size of the files an import of a container
+#: archive reads: its metadata and the files it names (each file is also held
+#: to its own upload ceiling).
+TOPOBANK_MAX_CONTAINER_IMPORT_BYTES = 20 * 1024**3
+
+#: Ceiling on the number of measurements an import of a container archive
+#: creates, over all of its datasets.
+TOPOBANK_MAX_MEASUREMENTS_PER_IMPORT = 1000
+
+#: Ceiling on the number of datasets an import of a container archive creates.
+TOPOBANK_MAX_SURFACES_PER_IMPORT = 1000
+
 #: Stored type for an attachment that is not previewable. Opaque on purpose: a
 #: bare presigned GET serves from the bucket origin, where an inline ``.html``
 #: or ``.svg`` would be stored XSS.
@@ -43,9 +55,9 @@ TOPOBANK_INLINE_PREVIEW_TYPES = {
 TOPOBANK_TASK_RECLAIM_AFTER = None
 
 #: Detrending applied to a measurement's thumbnail and deep zoom images on top of
-#: its own ``detrend_mode`` -- one of the ``Topography.DETREND_MODE_CHOICES`` keys,
-#: or ``None`` to show the measurement exactly as analyses see it. Only the images
-#: are affected.
+#: its own ``detrend_mode`` -- ``"center"``, ``"height"`` or ``"curvature"`` (the
+#: scan line modes are not a visualization), or ``None`` to show the measurement
+#: exactly as analyses see it. Only the images are affected.
 TOPOBANK_VISUALIZATION_DETREND_MODE = None
 
 #: Image format of a measurement's thumbnail

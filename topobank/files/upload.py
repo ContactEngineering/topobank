@@ -34,6 +34,34 @@ def max_upload_bytes(kind):
     )
 
 
+def max_container_import_bytes():
+    """Ceiling on the uncompressed size of what an import of a container
+    archive reads."""
+    return getattr(
+        settings,
+        "TOPOBANK_MAX_CONTAINER_IMPORT_BYTES",
+        defaults.TOPOBANK_MAX_CONTAINER_IMPORT_BYTES,
+    )
+
+
+def max_measurements_per_import():
+    """Ceiling on the measurements an imported container archive may hold."""
+    return getattr(
+        settings,
+        "TOPOBANK_MAX_MEASUREMENTS_PER_IMPORT",
+        defaults.TOPOBANK_MAX_MEASUREMENTS_PER_IMPORT,
+    )
+
+
+def max_surfaces_per_import():
+    """Ceiling on the datasets an imported container archive may hold."""
+    return getattr(
+        settings,
+        "TOPOBANK_MAX_SURFACES_PER_IMPORT",
+        defaults.TOPOBANK_MAX_SURFACES_PER_IMPORT,
+    )
+
+
 def max_attachments_per_surface():
     """Ceiling on attachments a single dataset may hold."""
     return getattr(
