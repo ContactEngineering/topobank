@@ -4,6 +4,7 @@ import traceback as tb
 from collections.abc import Mapping
 
 from celery import Celery
+from celery.schedules import crontab
 from celery.signals import task_failure, task_revoked, task_success
 from django.apps import AppConfig, apps
 from django.conf import settings
@@ -56,15 +57,21 @@ class CeleryAppConfig(AppConfig):
                 f"{type(extra_schedule).__name__!r}."
             )
 
+        # The twice-daily cleanups run at fixed times of day. An interval
+        # counts from beat's last run of the entry, which beat keeps in a file
+        # inside its container: every restart (each deployment replaces the
+        # container) started the twelve hours afresh, so with a deployment
+        # more often than that they never ran at all. A crontab entry is due at
+        # its time whenever beat is up then.
         app.conf.beat_schedule = {
             "manager-periodic-cleanup": {
                 "task": "topobank.manager.custodian.periodic_cleanup",
-                "schedule": 12 * 3600,  # Twice a day
+                "schedule": crontab(minute=0, hour="3,15"),  # Twice a day
                 "options": {"queue": settings.TOPOBANK_MANAGER_QUEUE}
             },
             "analysis-periodic-cleanup": {
                 "task": "topobank.analysis.custodian.periodic_cleanup",
-                "schedule": 12 * 3600,  # Twice a day
+                "schedule": crontab(minute=30, hour="3,15"),  # Twice a day
                 "options": {"queue": settings.TOPOBANK_MANAGER_QUEUE}
             },
             # Tasks whose worker died leave their row in STARTED forever, and
