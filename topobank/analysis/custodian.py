@@ -2,9 +2,11 @@ import logging
 from datetime import timedelta
 
 from django.conf import settings
+from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
+from ..files.models import lock_manifests
 from ..taskapp.celeryapp import app
 from ..taskapp.utils import custodian_deadline, delete_tolerating_restrict
 from .models import WorkflowResult
@@ -99,7 +101,11 @@ def periodic_cleanup():
         _log.info(
             f"Custodian: Deleting {count} temporary ZIP containers of workflow results."
         )
-        q.delete()
+        with transaction.atomic():
+            # The archives of all of them first, in one order (see
+            # `lock_manifests`)
+            lock_manifests(q.values("manifest_id"))
+            q.delete()
 
     # Update WorkflowResults stuck in pending state with no Celery task assigned
     q = WorkflowResult.objects.filter(

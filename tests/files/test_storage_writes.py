@@ -986,3 +986,64 @@ def test_update_fields_with_a_file_never_insert(folder, mocker):
     with pytest.raises(ValueError, match="both insert and updating"):
         new().save(force_insert=True, update_fields=["file"])
     assert not Manifest.objects.filter(folder=folder).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_the_custodian_keeps_an_upload_confirmed_after_its_sweep(folder, mocker):
+    """The sweep found no file, and the upload is confirmed before the
+    custodian deletes the manifest: it stays, and so does its file."""
+    from topobank.manager import custodian
+
+    manifest = Manifest.objects.create(
+        filename="a.txt", folder=folder, permissions=folder.permissions, kind="raw"
+    )
+    mocker.patch.object(
+        custodian,
+        "sweep_unconfirmed_uploads",
+        return_value=SimpleNamespace(confirmed=[], missing=[manifest]),
+    )
+    name = default_storage.save(manifest.generate_storage_path(), ContentFile(b"abc"))
+    with transaction.atomic():
+        # The confirmation, not committed yet
+        Manifest.objects.filter(pk=manifest.pk).update(
+            file=name, confirmed_at=timezone.now(), size_bytes=3
+        )
+        thread, errors = _in_thread(custodian.periodic_cleanup)
+        _wait_for_a_lock_wait(thread)
+    thread.join(timeout=30)
+    assert not errors, errors
+    assert Manifest.objects.get(pk=manifest.pk).read() == b"abc"
+
+
+@pytest.mark.django_db
+def test_the_custodian_locks_the_archives_before_it_deletes_the_containers(folder):
+    from django.conf import settings
+    from django.test.utils import CaptureQueriesContext
+
+    from topobank.manager.custodian import periodic_cleanup
+    from topobank.manager.zip_model import ZipContainer
+
+    for filename in ("a.zip", "b.zip"):
+        folder.save_json(filename, {"v": 1})
+        ZipContainer.objects.create(
+            permissions=PermissionSet.objects.create(),
+            manifest=Manifest.objects.get(folder=folder, filename=filename),
+        )
+    ZipContainer.objects.update(
+        updated_at=timezone.now() - 2 * settings.TOPOBANK_TEMPORARY_DELAY
+    )
+    with CaptureQueriesContext(connection) as queries:
+        periodic_cleanup()
+    assert not ZipContainer.objects.exists()
+    sql = [query["sql"] for query in queries.captured_queries]
+    table = Manifest._meta.db_table
+    # One query locks the archives of all containers, in the order of their ids
+    lock = next(
+        i for i, q in enumerate(sql)
+        if f'FROM "{table}"' in q and "FOR UPDATE" in q and "ORDER BY" in q
+    )
+    assert ZipContainer._meta.db_table in sql[lock] and '"updated_at"' in sql[lock]
+    assert lock < next(
+        i for i, q in enumerate(sql)
+        if q.startswith(f'DELETE FROM "{ZipContainer._meta.db_table}"')
+    )
