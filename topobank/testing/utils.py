@@ -226,15 +226,63 @@ class FakeTopographyModel:
         return self.t
 
 
+class InMemoryFolder:
+    """Stands in for a `ManifestSet` where a test has no database: keeps the
+    files written to it in memory."""
+
+    def __init__(self):
+        self.files = {}
+
+    def save_file(self, filename, kind, fobj, cache_in_db=False):
+        fobj.seek(0)
+        data = fobj.read()
+        self.files[filename] = data.encode("utf-8") if isinstance(data, str) else data
+
+    def save_json(self, filename, data, cache_in_db=False):
+        from ..supplib.json import ExtendedJSONEncoder
+
+        self.files[filename] = json.dumps(data, cls=ExtendedJSONEncoder).encode("utf-8")
+
+    def exists(self, filename):
+        return filename in self.files
+
+    def open_file(self, filename, mode="r"):
+        import io
+
+        if filename not in self.files:
+            raise FileNotFoundError(f"Manifest for file '{filename}' not found in folder")
+        if "b" in mode:
+            return io.BytesIO(self.files[filename])
+        return io.StringIO(self.files[filename].decode("utf-8"))
+
+    def read_json(self, filename):
+        with self.open_file(filename) as f:
+            return json.load(f)
+
+
 class AnalysisResultMock:
+    """Stands in for a `WorkflowResult` when a test calls an implementation of
+    a workflow directly. Its folder is a `ManifestSet` if one is given or the
+    subject has permissions, and an `InMemoryFolder` otherwise."""
+
     subject: Union[Tag, Surface, Topography] = None
     folder: ManifestSet = None
 
     def __init__(self, subject: Union[Tag, Surface, Topography], folder: ManifestSet = None):
         self.subject = subject
         self.folder = folder
-        if self.folder is None and hasattr(self.subject, "permissions"):
-            self.folder = ManifestSet.objects.create(permissions=self.subject.permissions)
+        if self.folder is None:
+            if hasattr(self.subject, "permissions"):
+                self.folder = ManifestSet.objects.create(
+                    permissions=self.subject.permissions
+                )
+            else:
+                self.folder = InMemoryFolder()
+
+    def read_series(self, result):
+        """The data series of `result`, read from the files its entries name
+        (see `topobank.analysis.workflows.series_entry`)."""
+        return [self.folder.read_json(entry["file"]) for entry in result["series"]]
 
 
 class DummyProgressRecorder:

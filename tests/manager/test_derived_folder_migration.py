@@ -37,13 +37,13 @@ BEFORE_REMOVAL = ("manager", "0092_topography_data_version")
 REMOVAL = ("manager", "0093_remove_deprecated_derived_fields")
 #: The last migration of the analysis app that needs none after
 #: `BEFORE_REMOVAL`
-ANALYSIS_BEFORE = ("analysis", "0070_workflowresult_stored_result_metadata")
+ANALYSIS_BEFORE = ("analysis", "0071_workflowresult_result_data")
 #: The migration that removed `Topography.data_changed`, which the models of
 #: `BEFORE_REMOVAL` still have, and the state it was applied to
-DATA_CHANGED_REMOVAL = ("manager", "0098_remove_topography_data_changed")
+DATA_CHANGED_REMOVAL = ("manager", "0099_remove_topography_data_changed")
 BEFORE_DATA_CHANGED_REMOVAL = [
-    ("manager", "0097_data_versions_of_surfaces"),
-    ("analysis", "0072_record_data_versions"),
+    ("manager", "0098_data_versions_of_surfaces"),
+    ("analysis", "0073_record_data_versions"),
 ]
 
 

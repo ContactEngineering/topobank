@@ -1,5 +1,5 @@
 """The backfill of the data versions existing results were computed for
-(`analysis/0072_record_data_versions`, #1469).
+(`analysis/0073_record_data_versions`, #1469).
 
 The rows are created at the latest state, the database is taken back to before
 the backfill, the legacy state (`deprecation_time`, `data_changed`) is set, and
@@ -12,14 +12,10 @@ from django.db.migrations.executor import MigrationExecutor
 from django.utils import timezone
 
 from topobank.analysis.models import WorkflowResult
-from topobank.testing.factories import (
-    SurfaceFactory,
-    Topography1DFactory,
-    UserFactory,
-)
+from topobank.testing.factories import SurfaceFactory, Topography1DFactory, UserFactory
 
-BEFORE = [("analysis", "0071_workflowresult_data_versions")]
-BACKFILL = [("analysis", "0072_record_data_versions")]
+BEFORE = [("analysis", "0072_workflowresult_data_versions")]
+BACKFILL = [("analysis", "0073_record_data_versions")]
 
 
 def _migrate(targets):

@@ -3,7 +3,7 @@ from django.db import migrations, models
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("manager", "0096_topography_scan_line_detrend_modes"),
+        ("manager", "0097_topography_scan_line_detrend_modes"),
     ]
 
     operations = [

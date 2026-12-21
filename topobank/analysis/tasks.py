@@ -742,13 +742,13 @@ def execute_workflow(
             analysis.task_state = task_state
             # Only store result if the implementation returned one. An
             # implementation that returns none may have written the file itself:
-            # its copy is filled when it is first read (`result_metadata`).
+            # its copy is filled when it is first read (`result`).
             content = None
             if result is not None:
                 content = store_split_dict(
                     analysis.folder, RESULT_FILE_BASENAME, result
                 )
-            analysis.store_result_metadata(content)
+            analysis.store_result_data(content)
             analysis.task_memory = peak_memory
             analysis.dois = list(dois)
             if timer is not None:

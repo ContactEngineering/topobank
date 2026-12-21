@@ -16,6 +16,44 @@ trailing period.
 
 <!-- towncrier release notes start -->
 
+# 1.76.0 (2026-12-16)
+
+- API: Submitting a workflow for a single subject no longer checks that the user
+  may view it; the caller must check this first, as when submitting for a set of
+  surfaces (#1486)
+- ENH: The memory check of analyses sizes each measurement by its kind;
+  nonuniform line scans count their positions too, and measurements of an
+  unknown kind are no longer sized as line scans (#1480)
+- ENH: Downloaded surface containers include the files attached to surfaces and
+  measurements, and importing a container restores them (#1483)
+- ENH: Measurements record whether their data is raw or post-processed by the
+  instrument or by hand, as `data_history`, which containers carry along (#1485)
+- ENH: Measurements record whether their data file reports processing, and which
+  steps; this fills in the data history unless the user chose one (#1487)
+- ENH: Deleted datasets and measurements can be restored until they are removed
+  for good; deleting or restoring a measurement outdates its dataset's averages
+  (#1493)
+- BUG: Container `index.json` keeps non-ASCII text such as `µm` readable instead
+  of escaping it (#1482)
+- BUG: Nonuniform NetCDF line scans no longer fail to read when a size is
+  stored, and the instrument entered by the user replaces the one in DATX, IBW
+  and OPDx files (#1495)
+- PERF: Results of old analyses get their folder in a migration instead of on
+  every read, which spent a query per read and replaced an empty folder each
+  time (#1489)
+- PERF: Lists and plots of analysis results read each result's units, labels and
+  series names from the database instead of a file in storage per result (#1490)
+- DEP: SurfaceTopography 1.31.0 (#1495)
+- MAINT: Timers of tasks and analyses are created without the name muTimer
+  ignored, which suggested a label that was never recorded (#1477)
+- MAINT: The `storage_prefix` properties of measurements and analyses are
+  removed; the migrations that need the old storage layout compute it themselves
+  (#1484)
+- TST: The test doubles of a measurement in `topobank.testing` read with
+  `read()`, as `Topography` does since `topography()` was removed (#1479)
+- TST: `periodic_cleanup` is tested with a result that has no permission set
+  (#1481)
+
 # 1.75.0 (2026-12-09)
 
 - API: A subclass of `TaskStateModel` that declares its own `Meta` must extend
