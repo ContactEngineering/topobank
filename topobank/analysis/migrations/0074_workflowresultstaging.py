@@ -26,6 +26,7 @@ class Migration(migrations.Migration):
                 ),
                 ("task_id", models.UUIDField(null=True)),
                 ("created_at", models.DateTimeField(auto_now_add=True)),
+                ("expires_at", models.DateTimeField(null=True)),
                 (
                     "folder",
                     models.OneToOneField(
@@ -47,7 +48,7 @@ class Migration(migrations.Migration):
             options={
                 "indexes": [
                     models.Index(
-                        fields=["created_at"], name="analysis_wo_created_045b4e_idx"
+                        fields=["expires_at"], name="analysis_wo_expires_d48987_idx"
                     )
                 ],
             },

@@ -5,6 +5,7 @@ Models related to analyses.
 import json
 import logging
 import warnings
+from datetime import timedelta
 from functools import partial
 from typing import Union
 from urllib.parse import urlparse
@@ -988,8 +989,7 @@ class WorkflowResultStaging(models.Model):
     A run publishes the files and deletes the folder when it ends. A worker
     that is killed (out of memory, hard time limit, restart) does neither, and
     nothing else names the folder: the custodian deletes the folders recorded
-    here once they are older than the task's hard time limit, past which no
-    run can publish them any more (`custodian.discard_abandoned_staging`).
+    here once they have expired (`custodian.discard_abandoned_staging`).
     """
 
     #: Deleting the folder deletes its record
@@ -1005,26 +1005,38 @@ class WorkflowResultStaging(models.Model):
     #: The id of the task of the run
     task_id = models.UUIDField(null=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    #: When the worker has killed the run at the latest, so that it can no
+    #: longer write to the folder or publish it: the hard time limit of the
+    #: run itself, counted from the creation of the folder (the run started
+    #: before). Null if nothing limits the run; the folder is then kept.
+    expires_at = models.DateTimeField(null=True)
 
     class Meta:
-        indexes = [models.Index(fields=["created_at"])]
+        indexes = [models.Index(fields=["expires_at"])]
 
     @classmethod
-    def create(cls, result, task_id=None):
+    def create(cls, result, task_id=None, time_limit=None):
         """Create a staging folder for a run `task_id` of `result`, and its
-        record. Returns the folder."""
+        record. `time_limit` is the hard time limit of the run in seconds
+        (`taskapp.utils.hard_time_limit`), None if it has none. Returns the
+        folder."""
         with transaction.atomic():
             folder = ManifestSet.objects.create(
                 permissions=result.folder.permissions, read_only=True
             )
-            cls.objects.create(folder=folder, result=result, task_id=task_id)
+            expires_at = None
+            if time_limit is not None:
+                expires_at = timezone.now() + timedelta(seconds=time_limit)
+            cls.objects.create(
+                folder=folder, result=result, task_id=task_id, expires_at=expires_at
+            )
         return folder
 
     @staticmethod
     def discard(folder):
         """Delete the staging `folder` with what is left in it, and its
-        record: everything a superseded, failed or killed run wrote, nothing
-        once it is published."""
+        record: everything a superseded, failed or killed run wrote, and once
+        it is published the files it replaced (`tasks._publish`)."""
         # The manifests one by one, so that each takes its file with it
         for manifest in folder.files.all():
             manifest.delete()

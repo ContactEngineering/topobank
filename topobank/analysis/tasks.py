@@ -21,7 +21,7 @@ from ..taskapp.celeryapp import app
 from ..taskapp.memory import track_memory_usage
 from ..taskapp.models import Configuration, TaskRun
 from ..taskapp.tasks import ProgressRecorder
-from ..taskapp.utils import get_package_version
+from ..taskapp.utils import get_package_version, hard_time_limit
 from .sizing import check_memory_budget
 from .workflows import WorkflowDefinition
 
@@ -409,21 +409,33 @@ def _writing_to(analysis, staging):
 
 def _publish(staging, folder):
     """Move the files a run wrote to `staging` into `folder`, replacing the
-    files of the same names there."""
-    names = list(staging.files.values_list("filename", flat=True))
-    if not names:
+    files of the same names there.
+
+    The two sets of files change places, and nothing is deleted: only rows are
+    updated, so a transaction that fails afterwards leaves `folder` with the
+    files it had, in storage too. The replaced files are deleted with
+    `staging` (`_discard`, or the custodian if the run is killed first), which
+    the caller does once the transaction is committed."""
+    staged = list(staging.files.values_list("pk", "filename"))
+    if not staged:
         return
-    # One by one, so that each takes its file in storage with it
-    for replaced in Manifest.objects.filter(folder=folder, filename__in=names):
-        replaced.delete()
-    Manifest.objects.filter(folder=staging).update(
+    replaced = list(
+        Manifest.objects.filter(
+            folder=folder, filename__in=[name for _, name in staged]
+        ).values_list("pk", flat=True)
+    )
+    # Through no folder, since a folder has one file of a name
+    Manifest.objects.filter(pk__in=replaced).update(folder=None)
+    Manifest.objects.filter(pk__in=[pk for pk, _ in staged]).update(
         folder=folder, permissions=folder.permissions
     )
+    Manifest.objects.filter(pk__in=replaced).update(folder=staging)
 
 
 def _discard(staging):
     """Delete the staging folder of a run, with what is left in it: everything
-    a superseded or failed run wrote, nothing once it is published. A folder
+    a superseded or failed run wrote, and the files it replaced once it is
+    published. A folder
     that cannot be deleted here, like that of a run killed before it got here,
     is left to the custodian (`WorkflowResultStaging`)."""
     from .models import WorkflowResultStaging
@@ -738,17 +750,23 @@ def execute_workflow(
         with transaction.atomic():
             if not _is_current_run(analysis):
                 return
-            if staging is not None:
-                _publish(staging, analysis.folder)
-            analysis.task_state = task_state
             # Only store result if the implementation returned one. An
             # implementation that returns none may have written the file itself:
             # its copy is filled when it is first read (`result`).
+            #
+            # Written to the staging folder like the implementation's files,
+            # and published with them: storing a file replaces the one of the
+            # same name for good, which no rollback restores.
             content = None
             if result is not None:
                 content = store_split_dict(
-                    analysis.folder, RESULT_FILE_BASENAME, result
+                    analysis.folder if staging is None else staging,
+                    RESULT_FILE_BASENAME,
+                    result,
                 )
+            if staging is not None:
+                _publish(staging, analysis.folder)
+            analysis.task_state = task_state
             analysis.store_result_data(content)
             analysis.task_memory = peak_memory
             analysis.dois = list(dois)
@@ -831,7 +849,9 @@ def execute_workflow(
         # Recorded with the run that owns it: a worker killed while computing
         # never reaches the `finally` below, and the custodian finds the
         # folder through the record
-        staging = WorkflowResultStaging.create(analysis, task_id=self.request.id)
+        staging = WorkflowResultStaging.create(
+            analysis, task_id=self.request.id, time_limit=hard_time_limit(self)
+        )
         # Peak-memory tracking: cheap RSS high-water mark by default;
         # precise (but ~35x slower on numeric workloads) tracemalloc only
         # when TOPOBANK_TRACK_MEMORY_USAGE is enabled. See taskapp/memory.py.

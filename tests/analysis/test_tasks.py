@@ -414,3 +414,67 @@ def test_a_superseded_run_publishes_none_of_the_files_it_wrote(
     assert analysis.folder.read_json("series-0.json") == {"new": 1}
     assert ManifestSet.objects.count() == nb_folders
     assert Manifest.objects.count() == nb_manifests
+
+
+@pytest.mark.django_db
+def test_publishing_replaces_the_files_of_the_run_before(two_topos, test_workflow):
+    """The files a run writes, the result file among them, replace those of
+    the same names; the replaced ones are deleted, in storage too."""
+    from django.core.files.base import ContentFile
+
+    from topobank.analysis.models import RESULT_FILE_BASENAME
+    from topobank.files.models import Manifest
+
+    topo = Topography.objects.first()
+    analysis = _pending_analysis(topo, "topobank.testing.test")
+    result_name = f"{RESULT_FILE_BASENAME}.json"
+    for name in ("series-0.json", result_name):
+        analysis.folder.save_file(name, "der", ContentFile(b'{"old": 1}'))
+    old = {m.pk: m.file for m in analysis.folder.files.all()}
+
+    execute_workflow.apply(args=(analysis.id,))
+
+    analysis.refresh_from_db()
+    assert analysis.task_state == WorkflowResult.SUCCESS
+    assert analysis.folder.read_json("series-0.json") != {"old": 1}
+    assert analysis.folder.read_json(result_name) != {"old": 1}
+    assert not Manifest.objects.filter(pk__in=old).exists()
+    for file in old.values():
+        assert not file.storage.exists(file.name)
+
+
+@pytest.mark.django_db
+def test_a_run_that_fails_to_record_its_result_keeps_the_files_before(
+    two_topos, test_workflow, mocker
+):
+    """Publishing deletes nothing before the result is recorded: if recording
+    it fails, the folder keeps the files it had, in storage too."""
+    from django.core.files.base import ContentFile
+
+    from topobank.analysis.models import RESULT_FILE_BASENAME
+    from topobank.files.models import Manifest, ManifestSet
+
+    topo = Topography.objects.first()
+    analysis = _pending_analysis(topo, "topobank.testing.test")
+    result_name = f"{RESULT_FILE_BASENAME}.json"
+    for name in ("series-0.json", result_name):
+        analysis.folder.save_file(name, "der", ContentFile(b'{"old": 1}'))
+    nb_folders = ManifestSet.objects.count()
+    nb_manifests = Manifest.objects.count()
+    mocker.patch.object(
+        WorkflowResult, "store_result_data", side_effect=RuntimeError("no")
+    )
+
+    execute_workflow.apply(args=(analysis.id,))
+
+    analysis.refresh_from_db()
+    assert analysis.task_state == WorkflowResult.FAILURE
+    assert set(analysis.folder.files.values_list("filename", flat=True)) == {
+        "series-0.json",
+        result_name,
+    }
+    assert analysis.folder.read_json("series-0.json") == {"old": 1}
+    assert analysis.folder.read_json(result_name) == {"old": 1}
+    # Nothing of the failed run is left
+    assert ManifestSet.objects.count() == nb_folders
+    assert Manifest.objects.count() == nb_manifests

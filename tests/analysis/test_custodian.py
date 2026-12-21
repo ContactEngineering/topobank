@@ -486,23 +486,28 @@ def test_keeps_result_computed_after_the_data_changed_long_ago():
 # ---------------------------------------------------------------------------
 
 
-def _abandoned_staging(analysis, ago):
+def _abandoned_staging(analysis, ago, time_limit=3600):
     """The staging folder of a run of `analysis` that was killed `ago` ago,
-    with a file in it."""
+    with a file in it. The run had a hard time limit of `time_limit` seconds
+    (None: none)."""
     from topobank.analysis.models import WorkflowResultStaging
 
-    folder = WorkflowResultStaging.create(analysis, task_id=uuid.uuid4())
+    folder = WorkflowResultStaging.create(
+        analysis, task_id=uuid.uuid4(), time_limit=time_limit
+    )
     folder.save_json("series-0.json", {"x": [1, 2]})
+    record = WorkflowResultStaging.objects.get(folder=folder)
     WorkflowResultStaging.objects.filter(folder=folder).update(
-        created_at=timezone.now() - ago
+        created_at=record.created_at - ago,
+        expires_at=record.expires_at and record.expires_at - ago,
     )
     return folder
 
 
 @pytest.fixture
-def hard_time_limit(settings):
-    """A hard time limit of an hour, past which no run is alive."""
-    settings.TOPOBANK_TASK_RECLAIM_AFTER = 3600
+def hard_time_limit():
+    """The hard time limit of the runs of `_abandoned_staging`, an hour, past
+    which no such run is alive."""
     return datetime.timedelta(hours=1)
 
 
@@ -522,10 +527,12 @@ def test_a_run_records_its_staging_folder_while_it_computes(
         task_state=WorkflowResult.PENDING, task_id=None
     )
     seen = []
+    lifetimes = []
 
     def computing(self, analysis, progress_recorder=None, timer=None):
         record = WorkflowResultStaging.objects.get()
         seen.append((record.result_id, record.folder_id, analysis.folder.pk))
+        lifetimes.append(record.expires_at - record.created_at)
         return {"name": "Recorded", "xunit": "m", "series": []}
 
     monkeypatch.setattr(
@@ -537,6 +544,10 @@ def test_a_run_records_its_staging_folder_while_it_computes(
     [(result_id, recorded_folder, written_folder)] = seen
     assert result_id == analysis.pk
     assert recorded_folder == written_folder
+    # The folder expires with the hard time limit of the run itself
+    [lifetime] = lifetimes
+    limit = datetime.timedelta(seconds=execute_workflow.time_limit)
+    assert abs(lifetime - limit) < datetime.timedelta(minutes=1)
     # The run cleaned up after itself
     assert not WorkflowResultStaging.objects.exists()
 
@@ -592,12 +603,30 @@ def test_nothing_is_left_of_the_staging_folder_of_a_result_that_is_gone(
 
 
 @pytest.mark.django_db
-def test_keeps_staging_folders_without_a_hard_time_limit(mocker):
+def test_keeps_staging_folders_without_a_hard_time_limit():
     from topobank.analysis.models import WorkflowResultStaging
 
-    mocker.patch.object(custodian, "reclaim_after", return_value=None)
-    folder = _abandoned_staging(TopographyAnalysisFactory(), datetime.timedelta(days=30))
+    folder = _abandoned_staging(
+        TopographyAnalysisFactory(), datetime.timedelta(days=30), time_limit=None
+    )
 
     assert custodian.discard_abandoned_staging() == 0
 
     assert WorkflowResultStaging.objects.filter(folder=folder).exists()
+
+
+@pytest.mark.django_db
+def test_keeps_the_staging_folder_of_a_run_past_the_reclaim_time(settings):
+    """`TOPOBANK_TASK_RECLAIM_AFTER` kills no run: one that is allowed six
+    hours still writes to its folder two hours in, whatever the setting."""
+    from topobank.analysis.models import WorkflowResultStaging
+
+    settings.TOPOBANK_TASK_RECLAIM_AFTER = 3600
+    folder = _abandoned_staging(
+        TopographyAnalysisFactory(), datetime.timedelta(hours=2), time_limit=6 * 3600
+    )
+
+    assert custodian.discard_abandoned_staging() == 0
+
+    assert WorkflowResultStaging.objects.filter(folder=folder).exists()
+    assert folder.exists("series-0.json")

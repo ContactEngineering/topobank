@@ -6,11 +6,7 @@ from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from ..taskapp.celeryapp import app
-from ..taskapp.utils import (
-    custodian_deadline,
-    delete_tolerating_restrict,
-    reclaim_after,
-)
+from ..taskapp.utils import custodian_deadline, delete_tolerating_restrict
 from .models import WorkflowResult, WorkflowResultStaging
 from .zip_model import ResultZipContainer
 
@@ -170,18 +166,16 @@ def discard_abandoned_staging(now=None):
     A run writes its files to a staging folder and deletes it when it ends
     (`tasks.execute_workflow`). A worker that is killed leaves the folder
     behind, whatever becomes of the result afterwards: failed as lost,
-    submitted again or deleted. Past the task's hard time limit no worker runs
-    the task any more, so a folder that old belongs to no run. Without a hard
-    time limit nothing bounds a run, and the folders are kept. Returns how
-    many folders were deleted."""
-    from .tasks import execute_workflow
-
-    limit = reclaim_after(execute_workflow)
-    if limit is None:
-        return 0
+    submitted again or deleted. Each folder records when the hard time limit
+    of its own run ends (`WorkflowResultStaging.expires_at`); the worker has
+    killed the run by then, so an expired folder belongs to no run. That is
+    not `reclaim_after`, which `TOPOBANK_TASK_RECLAIM_AFTER` may set below
+    the time a run is allowed: a run taken over may still be writing. A run
+    without a hard time limit is not bounded, and its folder is kept. Returns
+    how many folders were deleted."""
     now = now or timezone.now()
     abandoned = WorkflowResultStaging.objects.filter(
-        created_at__lt=now - timedelta(seconds=limit)
+        expires_at__lt=now
     ).select_related("folder")
     discarded = 0
     for record in abandoned.iterator():

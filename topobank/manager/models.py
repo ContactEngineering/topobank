@@ -935,7 +935,8 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
                 permissions=self.permissions, read_only=False
             )
             if update_fields is not None and "attachments" not in update_fields:
-                update_fields.append("attachments")
+                # Any iterable is accepted for `update_fields`
+                kwargs["update_fields"] = [*update_fields, "attachments"]
         super().save(*args, **kwargs)
 
     @transaction.atomic
