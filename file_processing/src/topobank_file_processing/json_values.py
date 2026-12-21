@@ -23,9 +23,10 @@ def to_json(value, default=str):
     numbers (a number that is not finite as None, complex numbers as
     `[real, imag]`), dates as ISO strings, bytes as text if they are UTF-8 and
     as `{"base64": ...}` otherwise. Keys become text, the text `json.dumps`
-    writes for them (None, True and False as "null", "true" and "false", so
-    that they do not collide with the keys "None", "True" and "False"); tuples
-    and sets become lists.
+    writes for them (None, True and False as "null", "true" and "false", and
+    numbers that are not finite as "NaN", "Infinity" and "-Infinity", so that
+    they do not collide with the keys "None", "True", "False", "nan", "inf"
+    and "-inf"); tuples and sets become lists.
 
     `default` is called with a value that is none of these and returns what to
     put in its place: its text by default. It may raise, as a JSON encoder's
@@ -67,4 +68,9 @@ def _key(key):
     """`key` as the text `json.dumps` writes for it."""
     if key is None or isinstance(key, bool):
         return json.dumps(key)
+    # NumPy's floats included, even those `json.dumps` refuses as keys
+    if isinstance(key, numbers.Real) and not isinstance(key, numbers.Integral):
+        number = float(key)
+        if not math.isfinite(number):
+            return json.dumps(number)  # "NaN", "Infinity" or "-Infinity"
     return str(key)

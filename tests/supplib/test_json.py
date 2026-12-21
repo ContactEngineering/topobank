@@ -151,6 +151,17 @@ def test_keys_that_are_not_text_do_not_collide():
     }
 
 
+def test_keys_that_are_not_finite_do_not_collide():
+    value = {float("inf"): 1, "inf": 2, float("nan"): 3, "nan": 4, float("-inf"): 5}
+    assert json.loads(json.dumps(value, cls=ExtendedJSONEncoder)) == {
+        "Infinity": 1,
+        "inf": 2,
+        "NaN": 3,
+        "nan": 4,
+        "-Infinity": 5,
+    }
+
+
 def test_an_array_holding_another_object_is_encoded():
     assert json.dumps(xarray.DataArray(None), cls=ExtendedJSONEncoder) == "null"
 
