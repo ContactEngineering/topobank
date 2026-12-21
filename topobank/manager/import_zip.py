@@ -1,7 +1,10 @@
+import zipfile
+import zlib
 from typing import Optional
 
 import yaml
 from django.core.files import File
+from django.db import transaction
 from django.utils.timezone import now
 from topobank_file_processing.data_history import (
     normalize_data_history,
@@ -13,6 +16,9 @@ from ..files.models import Manifest
 from ..files.upload import (
     format_bytes_binary,
     max_attachments_per_surface,
+    max_container_import_bytes,
+    max_measurements_per_import,
+    max_surfaces_per_import,
     max_upload_bytes,
     storage_content_type,
 )
@@ -24,7 +30,11 @@ from .container_schema import (
     ContainerMeta,
     TopographyMeta,
 )
-from .models import Surface, Topography
+from .models import Surface, Tag, Topography
+from .storage import delete_keys
+
+#: Ceiling on the size of the metadata file of a container
+MAX_METADATA_BYTES = 10 * 1024**2
 
 
 def load_container_metadata(surface_zip, unsafe_yaml_loader=False) -> ContainerMeta:
@@ -50,15 +60,57 @@ def load_container_metadata(surface_zip, unsafe_yaml_loader=False) -> ContainerM
     ContainerMeta
         The validated container metadata.
     """
+    name = _metadata_filename(surface_zip)
+    info = surface_zip.getinfo(name)
+    check_readable(info)
+    size = info.file_size
+    if size > MAX_METADATA_BYTES:
+        raise ValueError(
+            f"{name} is larger than {format_bytes_binary(MAX_METADATA_BYTES)}."
+        )
+    try:
+        with surface_zip.open(name, mode="r") as f:
+            # A read without a size decompresses up to 1 GiB at once before it
+            # stops at the declared size; one of the declared size decompresses
+            # no more than that
+            data = f.read(size)
+    except DAMAGED_ARCHIVE_ERRORS as exc:
+        raise ValueError(f"The archive is damaged: {exc}") from exc
+    # A file declaring more than it holds reads short, without an error
+    if len(data) != size:
+        raise ValueError(f"The archive is damaged: {name} is shorter than declared.")
+    if name == CONTAINER_METADATA_FILENAME:
+        return ContainerMeta.model_validate_json(data)
+    if unsafe_yaml_loader:
+        return ContainerMeta.model_validate(yaml.full_load(data))
+    return ContainerMeta.model_validate(yaml.load(data, Loader=_LoaderWithoutAliases))
+
+
+class _LoaderWithoutAliases(yaml.SafeLoader):
+    """`yaml.SafeLoader` that refuses aliases.
+
+    An alias repeats what an anchor names without copying it, so a small file
+    can describe metadata of any size; validating it builds every copy. No
+    version of TopoBank wrote an alias into ``meta.yml``.
+    """
+
+    def compose_node(self, parent, index):
+        if self.check_event(yaml.AliasEvent):
+            raise ValueError(
+                f"{LEGACY_METADATA_FILENAME} uses YAML aliases, which are not "
+                f"supported."
+            )
+        return super().compose_node(parent, index)
+
+
+def _metadata_filename(surface_zip):
+    """Name of the metadata file of a container archive: ``index.json``, or
+    the legacy ``meta.yml`` of older archives."""
     names = set(surface_zip.namelist())
-    if CONTAINER_METADATA_FILENAME in names:
-        with surface_zip.open(CONTAINER_METADATA_FILENAME, mode="r") as f:
-            return ContainerMeta.model_validate_json(f.read())
-    if LEGACY_METADATA_FILENAME in names:
-        with surface_zip.open(LEGACY_METADATA_FILENAME, mode="r") as f:
-            yaml_loader = yaml.full_load if unsafe_yaml_loader else yaml.safe_load
-            return ContainerMeta.model_validate(yaml_loader(f))
-    raise RuntimeError(
+    for name in (CONTAINER_METADATA_FILENAME, LEGACY_METADATA_FILENAME):
+        if name in names:
+            return name
+    raise ValueError(
         f"Container archive contains neither '{CONTAINER_METADATA_FILENAME}' nor "
         f"'{LEGACY_METADATA_FILENAME}'; cannot determine its contents."
     )
@@ -83,6 +135,264 @@ def container_processing(topo_meta: TopographyMeta):
             topo_meta.data_processing_steps
         ),
     }
+
+
+#: What `zipfile` raises for a member whose data or local header does not match
+#: the archive's central directory, found only while the member is read.
+#: (`UnicodeDecodeError`: a local header whose name is marked UTF-8 and is not)
+DAMAGED_ARCHIVE_ERRORS = (zipfile.BadZipFile, zlib.error, EOFError, UnicodeDecodeError)
+#: Files are read in chunks of this size to check them
+_CHUNK_SIZE = 1024 * 1024
+
+#: Compression methods an import reads: those the writers of containers use
+#: (TopoBank's export deflates, SurfaceTopography's stores)
+READABLE_COMPRESSION_METHODS = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+
+
+def check_readable(info):
+    """
+    Check that a member of a container archive is one the import reads: not
+    encrypted, and compressed in a way the writers of containers use.
+
+    Parameters
+    ----------
+    info : zipfile.ZipInfo
+        The member, as the archive's central directory describes it.
+
+    Raises
+    ------
+    ValueError
+        If the member is not one the import reads.
+    """
+    # Bit 0: encrypted; bit 6: strong encryption; bit 5: compressed patched data
+    if info.flag_bits & 0x41:
+        raise ValueError(f"'{info.filename}' is encrypted, which is not supported.")
+    if info.flag_bits & 0x20:
+        raise ValueError(
+            f"'{info.filename}' holds compressed patched data, which is not "
+            f"supported."
+        )
+    if info.compress_type not in READABLE_COMPRESSION_METHODS:
+        raise ValueError(
+            f"'{info.filename}' uses a compression method that is not supported."
+        )
+
+
+def check_references(meta, surface_zip):
+    """
+    Check what an import of a container archive would create and read, over
+    all of its datasets: how many datasets and measurements, and how large the
+    files it reads are together.
+
+    Every file the metadata names is stored once for each time it is named, so
+    a file may be named only once; the total counts the metadata file and the
+    files it names, as the sizes the archive declares. `zipfile` never
+    decompresses a file past its declared size, so they bound what an import
+    reads. Files the metadata does not name are never read and not counted.
+
+    Parameters
+    ----------
+    meta : ContainerMeta
+        Validated metadata of the container.
+    surface_zip : zipfile.ZipFile
+        The container archive; every file the metadata names must be in it.
+
+    Raises
+    ------
+    ValueError
+        If a file is named more than once, or there are too many datasets or
+        measurements, or the files are too large together.
+    """
+    max_datasets = max_surfaces_per_import()
+    if len(meta.surfaces) > max_datasets:
+        raise ValueError(
+            f"The archive has {len(meta.surfaces)} datasets; at most "
+            f"{max_datasets} are allowed."
+        )
+
+    names = _named_files(meta)
+    nb_measurements = sum(len(s.topographies) for s in meta.surfaces)
+
+    seen = set()
+    for name in names:
+        if name in seen:
+            raise ValueError(f"'{name}' is named more than once in the archive.")
+        seen.add(name)
+        check_readable(surface_zip.getinfo(name))
+
+    max_count = max_measurements_per_import()
+    if nb_measurements > max_count:
+        raise ValueError(
+            f"The archive has {nb_measurements} measurements; at most "
+            f"{max_count} are allowed."
+        )
+
+    max_bytes = max_container_import_bytes()
+    total = surface_zip.getinfo(_metadata_filename(surface_zip)).file_size + sum(
+        surface_zip.getinfo(name).file_size for name in names
+    )
+    if total > max_bytes:
+        raise ValueError(
+            f"The files the archive names are larger than "
+            f"{format_bytes_binary(max_bytes)} together."
+        )
+
+
+def _named_files(meta):
+    """The names of the files the metadata names, in the order it names them."""
+    names = []
+    for surface_meta in meta.surfaces:
+        names += [a.file for a in surface_meta.attachments or []]
+        for topo_meta in surface_meta.topographies:
+            names.append(topo_meta.datafile.original)
+            names += [a.file for a in topo_meta.attachments or []]
+    return names
+
+
+def check_contents(meta, surface_zip):
+    """
+    Read every file the metadata names once, before anything is stored, so a
+    damaged archive is refused before anything is created.
+
+    `zipfile` checks a file's checksum when it has read it to its declared
+    size. A file declaring more than it holds, with the right checksum, reads
+    short without an error; it is counted, since it would otherwise be stored
+    with the size it declares. Storage would see the other damage only while
+    it reads, and S3 storage reports it as an error of its own.
+
+    Parameters
+    ----------
+    meta : ContainerMeta
+        Validated metadata of the container; `check_references` has bounded
+        what its files declare.
+    surface_zip : zipfile.ZipFile
+        The container archive.
+
+    Raises
+    ------
+    ValueError
+        If a file is damaged, or shorter than it declares.
+    """
+    for name in _named_files(meta):
+        nb_bytes = 0
+        try:
+            with surface_zip.open(name, mode="r") as f:
+                while chunk := f.read(_CHUNK_SIZE):
+                    nb_bytes += len(chunk)
+        except DAMAGED_ARCHIVE_ERRORS as exc:
+            raise ValueError(f"The archive is damaged: {exc}") from exc
+        if nb_bytes != surface_zip.getinfo(name).file_size:
+            raise ValueError(
+                f"The archive is damaged: {name} is shorter than declared."
+            )
+
+
+def check_database_limits(surface_meta):
+    """
+    Check the values of a surface in a container that the database bounds,
+    before importing any: the import builds its objects from the metadata
+    directly, so nothing else checks them before the database refuses them.
+    The limits are read from the model fields.
+
+    Parameters
+    ----------
+    surface_meta : SurfaceMeta
+        Validated metadata of the surface.
+
+    Raises
+    ------
+    ValueError
+        If a value does not fit its database field, or a name that must be
+        unique is repeated: a property or measurement name within a dataset,
+        or an attachment name within a folder.
+    """
+
+    def max_length(model, field):
+        return model._meta.get_field(field).max_length
+
+    def check_length(value, model, field, what):
+        if value is not None and len(value) > max_length(model, field):
+            raise ValueError(
+                f"A {what} is longer than {max_length(model, field)} characters."
+            )
+
+    check_length(surface_meta.name, Surface, "name", "dataset name")
+    categories = {value for value, _ in Surface._meta.get_field("category").choices}
+    if surface_meta.category is not None and surface_meta.category not in categories:
+        raise ValueError(
+            f"Dataset '{surface_meta.name}' has the unknown category "
+            f"'{surface_meta.category}'."
+        )
+    tags = list(surface_meta.tags)
+    for topo_meta in surface_meta.topographies:
+        tags += topo_meta.tags
+        # The name of a measurement names its data file in storage
+        if not is_folder_filename(topo_meta.name):
+            raise ValueError(f"'{topo_meta.name[:80]}' is not a valid measurement name.")
+        if topo_meta.instrument is not None:
+            check_length(
+                topo_meta.instrument.name, Topography, "instrument_name", "instrument name"
+            )
+    for tag in tags:
+        check_length(tag, Tag, "name", "tag")
+
+    # Names the database holds once: properties and measurements per dataset,
+    # attachments per folder (the dataset's, and each measurement's)
+    where = f"Dataset '{surface_meta.name}'"
+    check_once([p.name for p in surface_meta.properties or []], where, "property")
+    check_once([t.name for t in surface_meta.topographies], where, "measurement")
+    check_once(
+        [a.filename for a in surface_meta.attachments or []], where, "attachment"
+    )
+    for topo_meta in surface_meta.topographies:
+        check_once(
+            [a.filename for a in topo_meta.attachments or []],
+            f"Measurement '{topo_meta.name}'",
+            "attachment",
+        )
+
+
+def check_once(names, where, what):
+    """Raise a ValueError if one of `names` is there more than once."""
+    seen = set()
+    for name in names:
+        if name in seen:
+            raise ValueError(f"{where} has more than one {what} named '{name[:80]}'.")
+        seen.add(name)
+
+
+def check_measurements(surface_meta, surface_zip):
+    """
+    Check the measurement files of a surface in a container before importing
+    any: each must be in the archive and fit the size limit of an upload.
+
+    Parameters
+    ----------
+    surface_meta : SurfaceMeta
+        Validated metadata of the surface.
+    surface_zip : zipfile.ZipFile
+        The container archive holding the files.
+
+    Raises
+    ------
+    ValueError
+        If a measurement file is not acceptable.
+    """
+    max_bytes = max_upload_bytes("raw")
+    for topo_meta in surface_meta.topographies:
+        name = topo_meta.datafile.original
+        try:
+            info = surface_zip.getinfo(name)
+        except KeyError:
+            raise ValueError(
+                f"Measurement '{topo_meta.name}' is listed, but '{name}' is not "
+                f"in the archive."
+            )
+        if info.file_size > max_bytes:
+            raise ValueError(
+                f"Measurement '{topo_meta.name}' is larger than "
+                f"{format_bytes_binary(max_bytes)}."
+            )
 
 
 def check_attachments(surface_meta, surface_zip):
@@ -141,7 +451,11 @@ def check_attachments(surface_meta, surface_zip):
 
 
 def import_attachments(
-    attachments_meta: Optional[list[AttachmentMeta]], surface_zip, folder, user
+    attachments_meta: Optional[list[AttachmentMeta]],
+    surface_zip,
+    folder,
+    user,
+    stored_keys=None,
 ):
     """
     Restore attached files from a surface container into a folder.
@@ -156,6 +470,8 @@ def import_attachments(
         Attachments folder of the newly created surface or topography.
     user : topobank.users.models.User
         The user who is recorded as having attached the files.
+    stored_keys : list of str, optional
+        The storage key of each file is appended once it is stored.
     """
     for attachment_meta in attachments_meta or []:
         # Names, sizes and count were checked by `check_attachments`
@@ -170,11 +486,22 @@ def import_attachments(
             # `storage_content_type`)
             content_type=storage_content_type(attachment_meta.filename),
         )
-        with surface_zip.open(attachment_meta.file, mode="r") as f:
-            manifest.save_file(File(f))
+        # The size the archive declares, which reading it confirmed: Django
+        # would ask the server for the size of a file of the member's name
+        info = surface_zip.getinfo(attachment_meta.file)
+        with surface_zip.open(info, mode="r") as f:
+            manifest.save_file(File(f), size_bytes=info.file_size)
+        if stored_keys is not None:
+            stored_keys.append(manifest.file.name)
 
 
-def import_measurement(topo_meta: TopographyMeta, topo_file, surface):
+def import_measurement(
+    topo_meta: TopographyMeta,
+    topo_file,
+    surface,
+    size_bytes=None,
+    stored_keys=None,
+):
     """
     Create a single topography from a surface container.
 
@@ -186,6 +513,12 @@ def import_measurement(topo_meta: TopographyMeta, topo_file, surface):
         File object with the topography data.
     surface : Surface
         Surface instance to which the topography belongs.
+    size_bytes : int, optional
+        Size of the data. Django would ask the server for the size of a file
+        named like `topo_file`, and an archive names its members as it likes.
+        If None, Django works it out from `topo_file`.
+    stored_keys : list of str, optional
+        The storage key of the data file is appended once it is stored.
 
     Returns
     -------
@@ -234,7 +567,9 @@ def import_measurement(topo_meta: TopographyMeta, topo_file, surface):
         kind="raw",
         created_by=user,
     )
-    topography.datafile.save_file(File(topo_file))
+    topography.datafile.save_file(File(topo_file), size_bytes=size_bytes)
+    if stored_keys is not None:
+        stored_keys.append(topography.datafile.file.name)
     # We need to save again to store the new file name
     topography.save()
     return topography
@@ -285,12 +620,54 @@ def import_container_zip(
     """
     meta = load_container_metadata(surface_zip, unsafe_yaml_loader=unsafe_yaml_loader)
 
-    # Nothing is created for a container with an attachment that is not
-    # acceptable
+    # Nothing is created for a container with a file that is not acceptable
     for surface_meta in meta.surfaces:
+        check_database_limits(surface_meta)
+        check_measurements(surface_meta, surface_zip)
         check_attachments(surface_meta, surface_zip)
+    check_references(meta, surface_zip)
+    check_contents(meta, surface_zip)
 
+    # Storing can still fail, and so can the database; nothing of the import is
+    # kept then. A rollback removes the rows but not the files stored, and once
+    # the database has failed it cannot be asked which files belong to the
+    # rows, so the import records each file it stores and removes them itself
     surfaces = []
+    stored_keys = []
+    error = _run_import(meta, surface_zip, user, tag, surfaces, stored_keys)
+    if error is not None:
+        # Rolled back: none of the rows exist, so their files can go
+        delete_keys(Manifest._meta.get_field("file").storage, stored_keys)
+        if isinstance(error, DAMAGED_ARCHIVE_ERRORS):
+            raise ValueError(f"The archive is damaged: {error}") from error
+        raise error
+    return surfaces
+
+
+def _run_import(meta, surface_zip, user, tag, surfaces, stored_keys):
+    """
+    Run `_import_surfaces` in a transaction.
+
+    Returns the exception the import raised, once the transaction is rolled
+    back, or None once it is committed. An error from committing is raised
+    instead: the database may have committed before the connection failed,
+    so whether the rows exist is unknown.
+    """
+    with transaction.atomic():
+        try:
+            _import_surfaces(meta, surface_zip, user, tag, surfaces, stored_keys)
+        except Exception as exc:
+            # Leaving the block rolls the transaction back instead of
+            # committing it
+            transaction.set_rollback(True)
+            return exc
+    return None
+
+
+def _import_surfaces(meta, surface_zip, user, tag, surfaces, stored_keys):
+    """Create the surfaces of a checked container (see `import_container_zip`),
+    appending each to `surfaces` as soon as it exists, and the storage key of
+    each file to `stored_keys` as soon as it is stored."""
     import_time = str(now())
 
     for surface_meta in meta.surfaces:
@@ -310,6 +687,7 @@ def import_container_zip(
             permissions=get_permission_model().objects.create(),
         )
         surface.save()
+        surfaces.append(surface)
         surface.permissions.grant_for_user(user, "full")
 
         if surface_meta.properties:
@@ -324,16 +702,21 @@ def import_container_zip(
                 )
             surface.save()
 
-        import_attachments(surface_meta.attachments, surface_zip, surface.attachments, user)
-
-        surfaces.append(surface)
+        import_attachments(
+            surface_meta.attachments, surface_zip, surface.attachments, user, stored_keys
+        )
 
         for topo_meta in surface_meta.topographies:
             # We just import the original data file.
-            topo_file = surface_zip.open(topo_meta.datafile.original, mode="r")
-            topography = import_measurement(topo_meta, topo_file, surface)
-            import_attachments(
-                topo_meta.attachments, surface_zip, topography.attachments, user
+            info = surface_zip.getinfo(topo_meta.datafile.original)
+            topo_file = surface_zip.open(info, mode="r")
+            topography = import_measurement(
+                topo_meta, topo_file, surface, info.file_size, stored_keys
             )
-
-    return surfaces
+            import_attachments(
+                topo_meta.attachments,
+                surface_zip,
+                topography.attachments,
+                user,
+                stored_keys,
+            )
