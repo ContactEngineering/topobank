@@ -397,12 +397,15 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
             # with that one: another partial save leaves the stored result as
             # it was, with the versions it was computed for. A partial save
             # of the pending state also writes the rest of what
-            # `set_pending_state` reset, so that the row's own version goes
-            # with the versions of its surfaces
+            # `set_pending_state` reset: the row's own version, which goes
+            # with the versions of its surfaces, and the task id and start
+            # time, without which a run still in progress would keep owning
+            # the row (`is_current_task_run`) and record its result, computed
+            # for the versions before, under the new ones
             if update_fields is not None:
                 kwargs["update_fields"] = list(update_fields) + [
                     name
-                    for name in self._PENDING_RESULT_FIELDS
+                    for name in (*self.PENDING_STATE_FIELDS, *self._PENDING_RESULT_FIELDS)
                     if name not in update_fields
                 ]
             with transaction.atomic():

@@ -288,3 +288,34 @@ def test_saving_the_pending_state_alone_saves_the_versions_with_it(test_workflow
     assert not WorkflowResult.objects.filter(
         WorkflowResult.outdated_q(), pk=analysis.pk
     ).exists()
+
+
+@pytest.mark.django_db
+def test_saving_the_state_alone_takes_the_row_from_the_run_in_progress(test_workflow):
+    """Saving only `task_state` after `set_pending_state(autosave=False)` writes
+    the versions the next run computes for, so it must also write the rest of
+    the pending state: with its task id left on the row, the run in progress
+    would still own it and record old output under the new versions."""
+    from django.utils import timezone
+
+    from topobank.taskapp.models import TaskRun
+
+    analysis = TopographyAnalysisFactory(
+        task_state=WorkflowResult.STARTED,
+        task_id=uuid.uuid4(),
+        task_start_time=timezone.now(),
+        workflow_name=test_workflow.name,
+    )
+    analysis.refresh_from_db()
+    running = WorkflowResult.objects.get(pk=analysis.pk)
+    running._task_run = TaskRun(str(running.task_id), running.task_start_time)
+    assert running.is_current_task_run()
+
+    analysis.set_pending_state(autosave=False)
+    analysis.save(update_fields=["task_state"])
+
+    analysis.refresh_from_db()
+    assert analysis.task_state == WorkflowResult.PENDING
+    assert analysis.task_id is None
+    assert analysis.task_start_time is None
+    assert not running.is_current_task_run()
