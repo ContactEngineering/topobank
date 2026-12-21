@@ -6,6 +6,7 @@ import datetime
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 from numbers import Number
 from operator import itemgetter
@@ -213,27 +214,51 @@ def assert_dicts_equal(a, b, key=None, ignore_keys=set(), rtol=1e-07, atol=0):
 ###############################################################################
 
 
+def _lookup_query(table, condition=None):
+    """A matcher for a query that selects only columns of ``table`` from
+    ``table`` and, if given, contains ``condition``. Anchored at the start of
+    the query, so that a query on another table that merely joins ``table``, or
+    selects from it in a subquery, does not match."""
+    column = rf'"{table}"\."\w+"(?: AS "\w+")?'
+    pattern = re.compile(
+        rf'^SELECT (?:DISTINCT )?{column}(?:, {column})* FROM "{table}"(?=[ ]|$)'
+    )
+    return lambda sql: pattern.match(sql) is not None and (
+        condition is None or condition in sql
+    )
+
+
+# The queries of the test permission backend (`topobank.testing.mock_auth`):
+# `get_for_user` and the group lookup of `filter_queryset`. A permission
+# lookup by ``IN``, as a prefetch of a real backend makes, is not among them.
+_MOCK_PERMISSION_LOOKUPS = (
+    _lookup_query("auth_group"),
+    _lookup_query("authorization_organizationpermission"),
+    _lookup_query("users_user", '"users_user"."username" = \'anonymous\''),
+    _lookup_query(
+        "authorization_userpermission", '"authorization_userpermission"."parent_id" = '
+    ),
+)
+
+
 def without_mock_permission_lookups(context):
     """
     The SQL of the queries that `context` (a `CaptureQueriesContext`) captured,
-    less the lookups of `get_for_user` of the test permission backend
+    less the lookups of the test permission backend
     (`topobank.testing.mock_auth`).
 
-    That backend queries on every call: a fixed number of queries per
-    permission set, i.e. per dataset. A real backend can answer from a
-    prefetched `permissions__user_permissions`. Tests that pin the number of
-    queries of a list of datasets count what is left after this.
+    That backend queries on every call of `get_for_user`: a fixed number of
+    queries per permission set, i.e. per dataset. A real backend can answer
+    from a prefetched `permissions__user_permissions`. Tests that pin the
+    number of queries of a list of datasets count what is left after this.
+    Only the lookups themselves are left out: a query for datasets or
+    measurements that joins the permission tables, as `filter_queryset` does
+    for a user in a group, is kept.
     """
-    lookups = (
-        '"auth_group"',
-        '"authorization_organizationpermission"',
-        '"username" = \'anonymous\'',
-        '"authorization_userpermission"."parent_id" = ',
-    )
     return [
         q["sql"]
         for q in context.captured_queries
-        if not any(lookup in q["sql"] for lookup in lookups)
+        if not any(is_lookup(q["sql"]) for is_lookup in _MOCK_PERMISSION_LOOKUPS)
     ]
 
 
