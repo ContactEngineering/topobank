@@ -1,6 +1,10 @@
+import datetime
+import decimal
 import json
+import uuid
 
 import numpy as np
+import pytest
 import xarray
 from pydantic import BaseModel
 
@@ -9,51 +13,7 @@ try:
 except ModuleNotFoundError:
     jnp = np
 
-from topobank.supplib.json import ExtendedJSONEncoder, none_to_nan
-
-
-def test_json_import_fallbacks_without_jax_and_pydantic(monkeypatch):
-    """The module degrades gracefully when jaxlib / pydantic are absent.
-
-    Both are installed in the test environment, so we reload the module with
-    those imports forced to fail to exercise the fallback branches.
-    """
-    import builtins
-    import importlib
-
-    import topobank.supplib.json as json_module
-
-    real_import = builtins.__import__
-
-    def fake_import(name, *args, **kwargs):
-        if name.startswith("jaxlib") or name == "pydantic":
-            raise ModuleNotFoundError(name)
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", fake_import)
-    try:
-        reloaded = importlib.reload(json_module)
-        # Fallbacks: ArrayImpl -> np.ndarray, PydanticBaseModel -> None
-        assert reloaded.ArrayImpl is reloaded.np.ndarray
-        assert reloaded.PydanticBaseModel is None
-    finally:
-        # Restore the real module so later tests use the genuine imports.
-        monkeypatch.undo()
-        importlib.reload(json_module)
-
-
-def test_none_to_nan():
-    out = none_to_nan({"a": None, "b": [None, 1], "c": 2, "d": {None}})
-    assert np.isnan(out["a"])
-    assert np.isnan(out["b"][0])
-    assert out["b"][1] == 1
-    assert out["c"] == 2
-    # sets are converted to lists, with None -> NaN
-    assert len(out["d"]) == 1 and np.isnan(out["d"][0])
-
-    # Scalars pass straight through (None -> NaN, others unchanged).
-    assert np.isnan(none_to_nan(None))
-    assert none_to_nan(5) == 5
+from topobank.supplib.json import ExtendedJSONEncoder
 
 
 class SampleModel(BaseModel):
@@ -124,3 +84,58 @@ def test_json_encoder_pydantic_model_in_dict():
     data = {"model": SampleModel(name="test", value=42), "other": "value"}
     result = json.dumps(data, cls=ExtendedJSONEncoder)
     assert result == '{"model": {"name": "test", "value": 42}, "other": "value"}'
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        float("inf"),
+        float("-inf"),
+        np.float32("nan"),
+        np.float64("inf"),
+        np.longdouble("nan"),
+        np.array([np.inf]),
+        np.ma.masked_invalid(np.array([np.inf])),
+    ],
+)
+def test_numbers_that_are_not_finite_become_null(value):
+    """Not `NaN` or `Infinity`, which are no JSON (a JSONB column refuses them,
+    as does `JSON.parse`)."""
+    encoded = json.dumps({"x": value}, cls=ExtendedJSONEncoder)
+    assert json.loads(encoded) == {"x": None if np.ndim(value) == 0 else [None]}
+    json.dumps(json.loads(encoded), allow_nan=False)
+
+
+def test_extended_precision_and_complex_numbers_are_encoded():
+    encoded = json.dumps(
+        {"l": np.longdouble(1.5), "c": np.complex128(1 + 2j), "f": np.float32(2)},
+        cls=ExtendedJSONEncoder,
+    )
+    assert json.loads(encoded) == {"l": 1.5, "c": [1.0, 2.0], "f": 2.0}
+
+
+def test_json_dump_converts_like_json_dumps(tmp_path):
+    path = tmp_path / "data.json"
+    with open(path, "w") as fobj:
+        json.dump({"x": np.array([1.0, np.nan])}, fobj, cls=ExtendedJSONEncoder)
+    assert json.loads(path.read_text()) == {"x": [1.0, None]}
+
+
+def test_what_django_encodes_is_still_encoded():
+    value = {
+        "uuid": uuid.UUID("12345678-1234-5678-1234-567812345678"),
+        "decimal": decimal.Decimal("1.10"),
+        "duration": datetime.timedelta(seconds=90),
+        "date": datetime.date(2026, 12, 20),
+    }
+    assert json.loads(json.dumps(value, cls=ExtendedJSONEncoder)) == {
+        "uuid": "12345678-1234-5678-1234-567812345678",
+        "decimal": "1.10",
+        "duration": "P0DT00H01M30S",
+        "date": "2026-12-20",
+    }
+
+
+def test_an_unknown_object_is_refused():
+    with pytest.raises(TypeError):
+        json.dumps({"x": object()}, cls=ExtendedJSONEncoder)
