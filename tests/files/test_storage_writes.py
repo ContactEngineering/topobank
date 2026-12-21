@@ -828,34 +828,30 @@ def test_a_foreign_key_named_by_its_column_is_written_with_the_file(folder):
     assert manifest.read() == b'{"v": 2}'
 
 
-@pytest.mark.django_db
-def test_deleting_a_manifest_locks_what_references_it_first(folder):
-    """The order in which deleting the row that references it takes the two
-    (a container, whose `post_delete` deletes its archive)."""
-    from django.test.utils import CaptureQueriesContext
-
-    folder.save_json("a.json", {"v": 1})
-    manifest = Manifest.objects.get(folder=folder, filename="a.json")
-    with CaptureQueriesContext(connection) as queries:
-        manifest.delete()
-    locks = [
-        q["sql"] for q in queries.captured_queries if "FOR " in q["sql"].upper()
-    ]
-    tables = [
-        relation.related_model._meta.db_table
-        for relation in Manifest._meta.related_objects
-    ]
-    assert tables, "nothing references a manifest"
-    assert len(locks) == len(tables) + 1
-    for table, sql in zip(tables, locks):
-        assert f'FROM "{table}"' in sql and "FOR NO KEY UPDATE" in sql
-    assert f'FROM "{Manifest._meta.db_table}"' in locks[-1]
+def _waits_without_holding(delete, held, free):
+    """`delete`, run on another connection while this one holds the row
+    `held`, waits for it without holding the row `free`."""
+    with transaction.atomic():
+        held.__class__._base_manager.select_for_update().get(pk=held.pk)
+        thread, errors = _in_thread(delete)
+        try:
+            _wait_for_a_lock_wait(thread)
+            try:
+                free.__class__._base_manager.select_for_update(nowait=True).get(
+                    pk=free.pk
+                )
+            except DatabaseError:
+                pytest.fail(f"{free!r} is held while waiting for {held!r}")
+        finally:
+            # Ends the wait of the thread, also when the test fails
+            transaction.set_rollback(True)
+    thread.join(timeout=30)
+    assert not errors, errors
 
 
-@pytest.mark.django_db(transaction=True)
-def test_deleting_a_manifest_and_what_references_it_do_not_deadlock(folder):
-    """A container is deleted, and with it its archive, while the archive
-    is deleted: the second waits for the first, instead of each for the other."""
+@pytest.fixture
+def archive(folder):
+    """A ZIP container and the manifest of its archive."""
     from topobank.manager.zip_model import ZipContainer
 
     folder.save_json("a.zip", {"v": 1})
@@ -864,23 +860,129 @@ def test_deleting_a_manifest_and_what_references_it_do_not_deadlock(folder):
         permissions=PermissionSet.objects.create(), manifest=manifest
     )
     Manifest.objects.filter(pk=manifest.pk).update(permissions=container.permissions)
+    return container, manifest
 
-    def delete_manifest():
-        Manifest.objects.get(pk=manifest.pk).delete()
 
+@pytest.mark.django_db(transaction=True)
+def test_deleting_a_container_takes_its_archive_before_the_container(archive):
+    """As deleting the archive does, which then clears the container's
+    reference: the two wait for each other in turn, and cannot deadlock."""
+    container, manifest = archive
+    _waits_without_holding(
+        lambda: container.__class__.objects.get(pk=container.pk).delete(),
+        held=manifest,
+        free=container,
+    )
+    assert not Manifest.objects.filter(pk=manifest.pk).exists()
+    assert not container.__class__.objects.filter(pk=container.pk).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_deleting_an_archive_takes_it_before_its_container(archive):
+    container, manifest = archive
     with transaction.atomic():
-        # The container's deletion holds the container...
-        ZipContainer.objects.select_for_update().get(pk=container.pk)
-        thread, errors = _in_thread(delete_manifest)
-        try:
-            # ...and the manifest's waits for it, without holding the manifest
-            _wait_for_a_lock_wait(thread)
-            Manifest.objects.select_for_update(nowait=True).get(pk=manifest.pk)
-            container.delete()
-        except BaseException:
-            transaction.set_rollback(True)
-            raise
+        Manifest.objects.get(pk=manifest.pk).delete()
+        # What is locked now is what a deletion holds as it clears the reference
+        thread, errors = _in_thread(
+            lambda: container.__class__.objects.get(pk=container.pk).delete()
+        )
+        _wait_for_a_lock_wait(thread)
     thread.join(timeout=30)
     assert not errors, errors
+    assert not container.__class__.objects.filter(pk=container.pk).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_deleting_a_data_file_takes_it_before_its_measurement():
+    """The order in which confirming its upload takes them, which updates
+    the manifest and then starts the processing of the measurement."""
+    from topobank.testing.factories import Topography1DFactory
+
+    topography = Topography1DFactory()
+    manifest = topography.datafile
+    _waits_without_holding(
+        lambda: Manifest.objects.get(pk=manifest.pk).delete(),
+        held=manifest,
+        free=topography,
+    )
     assert not Manifest.objects.filter(pk=manifest.pk).exists()
-    assert not ZipContainer.objects.filter(pk=container.pk).exists()
+    assert topography.__class__.objects.get(pk=topography.pk).datafile_id is None
+
+
+@pytest.mark.django_db
+def test_a_save_that_leaves_the_file_deferred_does_not_load_it(folder):
+    folder.save_json("a.json", {"v": 1})
+    pk = Manifest.objects.get(folder=folder, filename="a.json").pk
+    manifest = Manifest.objects.only("note").get(pk=pk)
+    manifest.note = "edited"
+    manifest.save()
+    assert "file" in manifest.get_deferred_fields()
+    assert Manifest.objects.get(pk=pk).note == "edited"
+
+
+@pytest.mark.django_db
+def test_a_file_saved_on_a_partly_loaded_manifest_writes_what_is_loaded(folder):
+    folder.save_json("a.json", {"v": 1})
+    pk = Manifest.objects.get(folder=folder, filename="a.json").pk
+    manifest = Manifest.objects.only("filename", "file").get(pk=pk)
+    # Changed since it was loaded, in a column it did not load
+    permissions = PermissionSet.objects.create()
+    Manifest.objects.filter(pk=pk).update(permissions=permissions, note="kept")
+    manifest.file = ContentFile(b'{"v": 2}', name="a.json")
+    manifest.save()
+    manifest = Manifest.objects.get(pk=pk)
+    assert manifest.permissions_id == permissions.pk
+    assert manifest.note == "kept"
+    assert manifest.read() == b'{"v": 2}'
+
+
+def _stores_nothing(mocker):
+    return mocker.patch.object(
+        default_storage.__class__, "_save", side_effect=AssertionError("stored")
+    )
+
+
+@pytest.mark.django_db
+def test_an_unsaved_related_object_fails_the_save_before_the_file_is_stored(
+    folder, mocker
+):
+    folder.save_json("a.json", {"v": 1})
+    manifest = Manifest.objects.get(folder=folder, filename="a.json")
+    manifest.permissions = PermissionSet()
+    manifest.file = ContentFile(b'{"v": 2}', name="a.json")
+    _stores_nothing(mocker)
+    with pytest.raises(ValueError, match="unsaved related object"):
+        manifest.save()
+    assert Manifest.objects.get(pk=manifest.pk).permissions_id == folder.permissions.pk
+
+
+@pytest.mark.django_db
+def test_an_unknown_update_field_fails_the_save_before_the_file_is_stored(
+    folder, mocker
+):
+    folder.save_json("a.json", {"v": 1})
+    manifest = Manifest.objects.get(folder=folder, filename="a.json")
+    old_name = manifest.file.name
+    manifest.file = ContentFile(b'{"v": 2}', name="a.json")
+    _stores_nothing(mocker)
+    with pytest.raises(ValueError, match="notes"):
+        manifest.save(update_fields=["file", "notes"])
+    assert Manifest.objects.get(pk=manifest.pk).file.name == old_name
+
+
+@pytest.mark.django_db
+def test_update_fields_with_a_file_never_insert(folder, mocker):
+    def new(**kwargs):
+        return Manifest(
+            filename="a.txt", folder=folder, permissions=folder.permissions,
+            kind="raw", file=ContentFile(b"abc", name="a.txt"), **kwargs,
+        )
+
+    _stores_nothing(mocker)
+    with pytest.raises(ValueError, match="no primary key"):
+        new().save(update_fields=["file"])
+    with pytest.raises(DatabaseError, match="did not affect any rows"):
+        new(id=987654).save(update_fields=["file"])
+    with pytest.raises(ValueError, match="both insert and updating"):
+        new().save(force_insert=True, update_fields=["file"])
+    assert not Manifest.objects.filter(folder=folder).exists()

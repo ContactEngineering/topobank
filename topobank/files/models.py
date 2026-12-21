@@ -14,7 +14,7 @@ from django.conf import settings
 from django.core.exceptions import SuspiciousFileOperation
 from django.core.files.base import ContentFile, File
 from django.core.files.storage import default_storage
-from django.db import models, router, transaction
+from django.db import DatabaseError, models, router, transaction
 from django.db.models import Q, Value
 from django.db.models.functions import Coalesce
 from django.dispatch import Signal
@@ -67,6 +67,24 @@ def _delete_from_storage(names):
             default_storage.delete(name)
         except Exception as exc:
             _log.warning("Could not delete replaced file %s: %s", name, exc)
+
+
+def lock_manifests(pks, using=None):
+    """Lock the manifests `pks` (ids, or a query of them) for a deletion.
+
+    For what references a manifest and deletes it once its own row is
+    deleted (a ZIP container, in `post_delete`): called from its
+    `pre_delete`, it takes the manifest before the row, the order in which
+    deleting the manifest itself takes them (`pre_delete_manifest`, then the
+    update that clears the reference), so that the two cannot deadlock.
+    """
+    list(
+        Manifest.objects.using(using)
+        .select_for_update()
+        .filter(pk__in=pks)
+        .order_by("pk")
+        .values_list("pk", flat=True)
+    )
 
 
 #: Sent by `Manifest.confirm_upload` when it confirms an upload that had not
@@ -131,11 +149,13 @@ class ManifestSet(PermissionMixin, models.Model):
         # The entry is published with its file or not at all: a write that
         # fails leaves no manifest without a file in the folder (nor the
         # metadata of a write that did not happen on one that has a file)
-        with transaction.atomic():
+        # The database of the folder, which need not be the default one
+        using = router.db_for_write(Manifest, instance=self)
+        with transaction.atomic(using=using):
             # Of two first writes of a file, the one whose insert loses waits
             # for the other and then replaces its file (`get_or_create` takes
             # the entry that exists by then)
-            manifest, _ = Manifest.objects.get_or_create(
+            manifest, _ = Manifest.objects.using(using).get_or_create(
                 folder=self,
                 filename=filename,
                 defaults={"permissions": self.permissions, "kind": kind},
@@ -148,6 +168,7 @@ class ManifestSet(PermissionMixin, models.Model):
                 fobj,
                 _size_in_bytes(fobj),
                 also={"permissions": self.permissions, "kind": kind},
+                using=using,
             )
 
     def save_json(self, filename: str, data):
@@ -517,7 +538,10 @@ class Manifest(PermissionMixin, models.Model):
         adding = self._state.adding or self.pk is None
         update_fields = kwargs.get("update_fields")
         if (
-            self.file
+            # A deferred file is not loaded to look: the save writes what is
+            # loaded, and would write back a key that was replaced since
+            "file" not in self.get_deferred_fields()
+            and self.file
             and not self.file._committed
             and (update_fields is None or "file" in update_fields)
         ):
@@ -565,6 +589,22 @@ class Manifest(PermissionMixin, models.Model):
         state_adding = self._state.adding
         using = kwargs.get("using") or router.db_for_write(Manifest, instance=self)
         update_fields = kwargs.pop("update_fields", None)
+        # What `Model.save` checks, before anything is stored
+        self._prepare_related_fields_for_save(operation_name="save")
+        if update_fields is not None:
+            unknown = set(update_fields) - self._meta._non_pk_concrete_field_names
+            if unknown:
+                raise ValueError(
+                    "The following fields do not exist in this model, are m2m "
+                    "fields, primary keys, or are non-concrete fields: "
+                    + ", ".join(sorted(unknown))
+                )
+        # `update_fields` updates, as `force_update` does: no row is inserted
+        update_only = update_fields is not None or bool(kwargs.get("force_update"))
+        if update_only and kwargs.get("force_insert"):
+            raise ValueError("Cannot force both insert and updating in model saving.")
+        if update_only and pk is None:
+            raise ValueError("Cannot force an update in save() with no primary key.")
         content = file.file if hasattr(file, "file") else file
         name = os.path.basename(file.name or "") or None
         self.file = None
@@ -582,6 +622,8 @@ class Manifest(PermissionMixin, models.Model):
                     and Manifest.objects.using(using).filter(pk=pk).exists()
                 )
             )
+            if insert and update_only:
+                raise DatabaseError("Forced update did not affect any rows.")
             if insert:
                 if pk is not None:
                     # Not an update of a row that turned up meanwhile
@@ -606,16 +648,20 @@ class Manifest(PermissionMixin, models.Model):
             raise
 
     def _values_of(self, fields=None):
-        """The columns of `fields` (all if None) as this instance has them,
-        for an update that writes them with the file; not the file, nor
-        `updated_at`, which that update sets."""
+        """The columns of `fields` (all that are loaded if None, as a save
+        writes them) as this instance has them, for an update that writes them
+        with the file; not the file, nor `updated_at`, which that update
+        sets."""
+        deferred = self.get_deferred_fields()
         return {
             field.attname: getattr(self, field.attname)
             for field in self._meta.concrete_fields
             if not field.primary_key
             and field.name not in ("file", "updated_at")
             and (
-                fields is None or field.name in fields or field.attname in fields
+                field.attname not in deferred
+                if fields is None
+                else field.name in fields or field.attname in fields
             )
         }
 
