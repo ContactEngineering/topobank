@@ -1,3 +1,5 @@
+import os
+
 from django.contrib import admin
 from django.db import transaction
 from django.utils import timezone
@@ -39,21 +41,29 @@ class FileManifestAdmin(admin.ModelAdmin):
         # The file the row references, rather than the one the form put on
         # the instance
         obj.file = Manifest.objects.values_list("file", flat=True).get(pk=obj.pk)
+        if uploaded:
+            # Under a key of its own, with the file it displaces deleted once
+            # committed, and the fields the form changed written with it, in
+            # the update that publishes it: no lock is held while the file is
+            # stored (see `Manifest.save_file`). Under the name of the upload:
+            # the filename may be a display name, which storage need not take
+            obj.save_file(
+                uploaded,
+                size_bytes=getattr(uploaded, "size", None),
+                filename=os.path.basename(getattr(uploaded, "name", "") or "") or None,
+                update_fields=fields,
+            )
+            return
         with transaction.atomic():
             if fields:
                 obj.save(update_fields=[*fields, "updated_at"])
-            if uploaded:
-                # Under a key of its own, with the file it displaces deleted
-                # once committed (see `Manifest.save_file`)
-                obj.save_file(uploaded, size_bytes=getattr(uploaded, "size", None))
-            else:
-                # Cleared: the manifest has no file, nor a size. The object
-                # stays in storage, as a cleared `FileField` leaves it.
-                Manifest.objects.filter(pk=obj.pk).update(
-                    file="", size_bytes=None, updated_at=timezone.now()
-                )
-                obj.file = None
-                obj.size_bytes = None
+            # Cleared: the manifest has no file, nor a size. The object stays
+            # in storage, as a cleared `FileField` leaves it.
+            Manifest.objects.filter(pk=obj.pk).update(
+                file="", size_bytes=None, updated_at=timezone.now()
+            )
+            obj.file = None
+            obj.size_bytes = None
 
 
 @admin.register(ManifestSet)

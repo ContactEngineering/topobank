@@ -14,7 +14,7 @@ from django.conf import settings
 from django.core.exceptions import SuspiciousFileOperation
 from django.core.files.base import ContentFile, File
 from django.core.files.storage import default_storage
-from django.db import models, transaction
+from django.db import models, router, transaction
 from django.db.models import Q, Value
 from django.db.models.functions import Coalesce
 from django.dispatch import Signal
@@ -550,37 +550,35 @@ class Manifest(PermissionMixin, models.Model):
     def _save_with_file(self, file, adding, *args, **kwargs):
         """Save the manifest with the file assigned to it, which is not stored
         yet: under a key of its own (`_store_replacing`), never under the plain
-        key, which is the direct upload's. The row is saved first (a new one
-        needs its id for the key), without the file, and the file is stored in
-        the same transaction, so that the manifest is published with it. It is
-        confirmed as the caller set it. Should saving fail, the instance is as
-        it was: unsaved if it was new, and with the file still to store."""
+        key, which is the direct upload's, and under the file's own name, as
+        before keys of their own (the filename may be a display name, as the
+        importer's is the measurement's, which storage need not take).
+
+        A new row is inserted first (the key needs its id), without the file,
+        and the file stored in the same transaction, so that the manifest is
+        published with it. An existing row is written with the file, in the
+        update of the locked row that publishes it, so that no lock is held
+        while the file is stored. It is confirmed as the caller set it. Should
+        saving fail, the instance is as it was: unsaved if it was new, and with
+        the file still to store."""
         pk = self.pk
+        using = kwargs.get("using") or router.db_for_write(Manifest, instance=self)
         update_fields = kwargs.pop("update_fields", None)
+        content = file.file if hasattr(file, "file") else file
+        name = os.path.basename(file.name or "") or None
         self.file = None
         try:
-            with transaction.atomic(using=kwargs.get("using")):
-                if adding:
+            if adding:
+                with transaction.atomic(using=using):
                     super().save(*args, **kwargs)
-                else:
-                    if update_fields is None:
-                        update_fields = [
-                            field.name
-                            for field in self._meta.concrete_fields
-                            if not field.primary_key
-                        ]
-                    # The file is written with its key, under the row's lock
-                    update_fields = [name for name in update_fields if name != "file"]
-                    if update_fields:
-                        super().save(*args, update_fields=update_fields, **kwargs)
+                    self._store_replacing(
+                        content, _size_in_bytes(file), confirm=False,
+                        filename=name, using=using,
+                    )
+            else:
                 self._store_replacing(
-                    file.file if hasattr(file, "file") else file,
-                    _size_in_bytes(file),
-                    confirm=False,
-                    # A new manifest's file keeps its own name, as before keys
-                    # of their own: the filename may be a display name (the
-                    # importer's is the measurement's), not one storage takes
-                    filename=os.path.basename(file.name or "") if adding else None,
+                    content, _size_in_bytes(file), confirm=False,
+                    also=self._values_of(update_fields), filename=name, using=using,
                 )
         except BaseException:
             if adding:
@@ -589,16 +587,36 @@ class Manifest(PermissionMixin, models.Model):
             self.file = file
             raise
 
-    def save_file(self, fobj, size_bytes=None):
+    def _values_of(self, fields=None):
+        """The columns of `fields` (all if None) as this instance has them,
+        for an update that writes them with the file; not the file, nor
+        `updated_at`, which that update sets."""
+        return {
+            field.attname: getattr(self, field.attname)
+            for field in self._meta.concrete_fields
+            if not field.primary_key
+            and field.name not in ("file", "updated_at")
+            and (fields is None or field.name in fields)
+        }
+
+    def save_file(self, fobj, size_bytes=None, filename=None, update_fields=()):
         """Store `fobj` as this manifest's file, replacing the file it has.
 
         The manifest is confirmed with it: a file stored by the application
         itself is as confirmed as an upload that was found in storage. Pass
-        `size_bytes` where the caller knows it, so that storage need not be asked.
+        `size_bytes` where the caller knows it, so that storage need not be asked,
+        and `filename` to store it under another name than the manifest's.
+        `update_fields` of the instance are written with the file, in the
+        update that publishes it.
         """
         if size_bytes is None:
             size_bytes = _size_in_bytes(fobj)
-        self._store_replacing(fobj, size_bytes)
+        self._store_replacing(
+            fobj,
+            size_bytes,
+            filename=filename,
+            also=self._values_of(update_fields) if update_fields else None,
+        )
 
     def _with_content_type(self, fobj):
         """`fobj`, told its content type if it is an attachment: a storage
@@ -614,12 +632,14 @@ class Manifest(PermissionMixin, models.Model):
         return fobj
 
     def _store_replacing(
-        self, fobj, size_bytes, confirm=True, also=None, filename=None
+        self, fobj, size_bytes, confirm=True, also=None, filename=None, using=None
     ):
         """Store `fobj` as the file, and delete the file it replaces.
 
-        `confirm` confirms the manifest with the file; `also` are further
-        columns written with it, in the same update.
+        `confirm` confirms the manifest with the file (else `confirmed_at` is
+        not written, so that a stale instance cannot undo a confirmation);
+        `also` are further columns written with it, in the same update;
+        `filename` is the name to store it under, if not the manifest's.
 
         The file is written first, under a key no other write uses: the name
         of the file in a directory of its own (`_replacement_name`), so that
@@ -648,33 +668,38 @@ class Manifest(PermissionMixin, models.Model):
         self.file.save(self._replacement_name(filename), fobj, save=False)
         name = self.file.name
         now = timezone.now()
-        confirmed_at = now if confirm else self.confirmed_at
+        using = using or router.db_for_write(Manifest, instance=self)
+        values = {
+            **(also or {}),
+            "file": name,
+            "updated_at": now,
+        }
+        if confirm:
+            values["confirmed_at"] = now
         # Whether leaving the block below commits: once a commit is attempted,
         # a failure does not tell whether the row references the object
-        commits = not transaction.get_connection().in_atomic_block
+        commits = not transaction.get_connection(using).in_atomic_block
         committing = False
         try:
             if size_bytes is None:
                 # What storage holds, for a size the content did not tell
                 size_bytes = self.file.size
-            with transaction.atomic():
+            values["size_bytes"] = size_bytes
+            with transaction.atomic(using=using):
                 # The file to delete is the one the row references when the new
                 # one takes its place: a concurrent writer may have replaced the
                 # one this instance was loaded with, and deleted it
                 current = (
-                    Manifest.objects.select_for_update()
+                    Manifest.objects.using(using)
+                    .select_for_update()
                     .values_list("file", flat=True)
                     .get(pk=self.pk)
                 )
-                Manifest.objects.filter(pk=self.pk).update(
-                    file=name,
-                    confirmed_at=confirmed_at,
-                    size_bytes=size_bytes,
-                    updated_at=now,
-                    **(also or {}),
-                )
+                Manifest.objects.using(using).filter(pk=self.pk).update(**values)
                 if current and current != name:
-                    transaction.on_commit(lambda: _delete_from_storage({current}))
+                    transaction.on_commit(
+                        lambda: _delete_from_storage({current}), using=using
+                    )
                 committing = commits
         except BaseException:
             if committing:
@@ -692,7 +717,8 @@ class Manifest(PermissionMixin, models.Model):
             # The instance keeps the file it had
             self.file.name = previous
             raise
-        self.confirmed_at = confirmed_at
+        if confirm:
+            self.confirmed_at = now
         self.updated_at = now
         self.size_bytes = size_bytes
 

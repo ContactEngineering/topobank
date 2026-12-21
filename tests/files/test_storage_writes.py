@@ -14,6 +14,7 @@ from django.contrib.admin.sites import site
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.db import DatabaseError, connection, transaction
+from django.utils import timezone
 
 from topobank.files.models import Manifest, ManifestSet
 
@@ -652,3 +653,115 @@ def test_a_failed_first_save_leaves_the_instance_as_it_was(folder, mocker):
     mocker.stop(save)
     manifest.save()
     assert Manifest.objects.get(pk=manifest.pk).read() == b"abc"
+
+
+def _holds_no_lock_while_it_uploads(manifest, mocker, write):
+    started, release = threading.Event(), threading.Event()
+    _slow_storage(mocker, started, release)
+    thread, errors = _in_thread(write)
+    try:
+        assert started.wait(timeout=30)
+        with transaction.atomic():
+            try:
+                Manifest.objects.select_for_update(nowait=True).get(pk=manifest.pk)
+            except DatabaseError:
+                pytest.fail("the manifest is locked while its file is uploaded")
+    finally:
+        release.set()
+        thread.join(timeout=30)
+    assert not errors, errors
+
+
+@pytest.mark.django_db(transaction=True)
+def test_saving_an_assigned_file_holds_no_lock_while_it_uploads(folder, mocker):
+    folder.save_json("a.json", {"v": 1})
+    manifest = Manifest.objects.get(folder=folder, filename="a.json")
+
+    def write():
+        writer = Manifest.objects.get(pk=manifest.pk)
+        writer.note = "replaced"
+        writer.file = ContentFile(b'{"v": 2}', name="a.json")
+        writer.save()
+
+    _holds_no_lock_while_it_uploads(manifest, mocker, write)
+    manifest = Manifest.objects.get(pk=manifest.pk)
+    assert json.loads(manifest.read()) == {"v": 2}
+    assert manifest.note == "replaced"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_an_admin_replacement_holds_no_lock_while_it_uploads(
+    folder, mocker, rf, admin_user
+):
+    folder.save_json("a.json", {"v": 1})
+    manifest = Manifest.objects.get(folder=folder, filename="a.json")
+
+    def write():
+        request = rf.post("/")
+        request.user = admin_user
+        writer = Manifest.objects.get(pk=manifest.pk)
+        writer.note = "replaced"
+        uploaded = ContentFile(b'{"v": 2}', name="a.json")
+        site._registry[Manifest].save_model(
+            request,
+            writer,
+            SimpleNamespace(
+                changed_data=["file", "note"], cleaned_data={"file": uploaded}
+            ),
+            change=True,
+        )
+
+    _holds_no_lock_while_it_uploads(manifest, mocker, write)
+    manifest = Manifest.objects.get(pk=manifest.pk)
+    assert json.loads(manifest.read()) == {"v": 2}
+    assert manifest.note == "replaced"
+
+
+def _manifest_named_for_display(folder):
+    from django.core.files.base import File
+
+    return Manifest.objects.create(
+        filename="Sample 1/",
+        folder=folder,
+        permissions=folder.permissions,
+        kind="raw",
+        file=File(io.BytesIO(b"abc"), name="measurement.txt"),
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_file_assigned_to_a_manifest_is_stored_under_its_own_name(folder):
+    manifest = _manifest_named_for_display(folder)
+    manifest.file = ContentFile(b"def", name="data/other.txt")
+    manifest.save()
+    manifest = Manifest.objects.get(pk=manifest.pk)
+    assert manifest.filename == "Sample 1/"
+    assert manifest.file.name.endswith("/other.txt")
+    assert manifest.read() == b"def"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_an_admin_replacement_is_stored_under_the_name_of_the_upload(
+    folder, rf, admin_user
+):
+    manifest = _manifest_named_for_display(folder)
+    _admin_save(manifest, rf, admin_user, ContentFile(b"def", name="other.txt"))
+    manifest = Manifest.objects.get(pk=manifest.pk)
+    assert manifest.filename == "Sample 1/"
+    assert manifest.file.name.endswith("/other.txt")
+    assert manifest.read() == b"def"
+
+
+@pytest.mark.django_db
+def test_a_stale_instance_does_not_undo_a_confirmation(folder):
+    manifest = Manifest.objects.create(
+        filename="a.txt", folder=folder, permissions=folder.permissions, kind="raw"
+    )
+    stale = Manifest.objects.get(pk=manifest.pk)
+    assert stale.confirmed_at is None
+    Manifest.objects.filter(pk=manifest.pk).update(confirmed_at=timezone.now())
+    stale.file = ContentFile(b"abc", name="a.txt")
+    stale.save(update_fields=["file"])
+    manifest = Manifest.objects.get(pk=manifest.pk)
+    assert manifest.confirmed_at is not None
+    assert manifest.read() == b"abc"
