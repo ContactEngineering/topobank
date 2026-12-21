@@ -345,32 +345,31 @@ def test_a_full_save_waits_for_a_reorder_of_its_dataset():
 
 @pytest.mark.django_db(transaction=True)
 def test_a_move_that_commits_during_a_full_save_is_taken_back_to_the_end(mocker):
-    """A move commits after a full save read the row and before it writes:
-    the save writes the dataset it was loaded in back, which moves the
-    measurement there again, so that it is appended to it rather than keeping
-    the place it got in the other dataset."""
+    """A move commits after the measurement was loaded and before its full
+    save takes the locks under which it reads the row: the save writes the
+    dataset it was loaded in back, which moves the measurement there again,
+    so that it is appended to it rather than keeping the place it got in the
+    other dataset. (No move can commit between that read and the write: the
+    row and both datasets are locked by then.)"""
     source = SurfaceFactory()
     measurement = Topography1DFactory(surface=source, name="saved")
     Topography1DFactory(surface=source, name="other")
     target = SurfaceFactory(created_by=source.created_by)
     saving = Topography.objects.get(pk=measurement.pk)
 
-    manager_class = type(Topography.all_objects)
-    get = manager_class.get
+    lock = Topography._lock_with_dataset
     moved = []
 
-    def get_then_move(manager, *args, **kwargs):
-        result = get(manager, *args, **kwargs)
-        if not moved and kwargs.get("pk") == measurement.pk:
-            # The move, committed by another writer once the save has read
-            # the row
+    def move_then_lock(self, *also):
+        if not moved and self.pk == measurement.pk:
+            # The move, committed by another writer before the save locks
             moved.append(True)
             Topography.all_objects.filter(pk=measurement.pk).update(
                 surface=target, position=0
             )
-        return result
+        return lock(self, *also)
 
-    mocker.patch.object(manager_class, "get", get_then_move)
+    mocker.patch.object(Topography, "_lock_with_dataset", move_then_lock)
     saving.save()
 
     assert moved

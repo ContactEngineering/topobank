@@ -1,5 +1,6 @@
 import json
 import traceback
+from contextlib import contextmanager
 from datetime import timedelta
 from typing import Any, Dict
 
@@ -12,14 +13,15 @@ from django.utils import timezone
 from muTimer import Timer
 from SurfaceTopography.Support import doi
 
+from ..files.models import Manifest
 from ..manager.models import Surface, Tag, Topography
 from ..supplib.db import advisory_lock
 from ..supplib.dict import store_split_dict
 from ..taskapp.celeryapp import app
 from ..taskapp.memory import track_memory_usage
-from ..taskapp.models import Configuration
+from ..taskapp.models import Configuration, TaskRun
 from ..taskapp.tasks import ProgressRecorder
-from ..taskapp.utils import get_package_version
+from ..taskapp.utils import get_package_version, hard_time_limit
 from .sizing import check_memory_budget
 from .workflows import WorkflowDefinition
 
@@ -365,6 +367,85 @@ def _read_dependencies(analysis):
     return deps
 
 
+def _is_current_run(analysis):
+    """Whether the row of *analysis* still belongs to the run in progress; locks
+    the row until the end of the surrounding transaction. Logs a superseded run.
+
+    For the run in progress, takes the deprecation mark from the locked row: a
+    subject deleted while the run computed marks the result deprecated
+    (`analysis.signals`), and the full save that follows must not overwrite
+    the mark with the value this instance loaded before."""
+    row = analysis._lock_row("deprecation_time")
+    if analysis.is_current_task_run(row):
+        if row is not None:
+            analysis.deprecation_time = row["deprecation_time"]
+        return True
+    _log.warning(
+        "%s/%s: Not recording the result: the workflow was submitted again "
+        "meanwhile.",
+        analysis.pk,
+        analysis._task_run.task_id,
+    )
+    return False
+
+
+@contextmanager
+def _writing_to(analysis, staging):
+    """Point `analysis.folder` at the run's own `staging` folder while the
+    implementation computes, and back at the published folder afterwards.
+
+    Implementations write their files (series, archives) to `analysis.folder`
+    as they compute, before the run knows whether it still owns the row. A
+    superseded run would otherwise overwrite the files of the newer run with
+    output computed for older data. They are published by `_publish`, under
+    the same lock as the result, only by the run that still owns the row."""
+    published = analysis.folder
+    analysis.folder = staging
+    try:
+        yield
+    finally:
+        analysis.folder = published
+
+
+def _publish(staging, folder):
+    """Move the files a run wrote to `staging` into `folder`, replacing the
+    files of the same names there.
+
+    The two sets of files change places, and nothing is deleted: only rows are
+    updated, so a transaction that fails afterwards leaves `folder` with the
+    files it had, in storage too. The replaced files are deleted with
+    `staging` (`_discard`, or the custodian if the run is killed first), which
+    the caller does once the transaction is committed."""
+    staged = list(staging.files.values_list("pk", "filename"))
+    if not staged:
+        return
+    replaced = list(
+        Manifest.objects.filter(
+            folder=folder, filename__in=[name for _, name in staged]
+        ).values_list("pk", flat=True)
+    )
+    # Through no folder, since a folder has one file of a name
+    Manifest.objects.filter(pk__in=replaced).update(folder=None)
+    Manifest.objects.filter(pk__in=[pk for pk, _ in staged]).update(
+        folder=folder, permissions=folder.permissions
+    )
+    Manifest.objects.filter(pk__in=replaced).update(folder=staging)
+
+
+def _discard(staging):
+    """Delete the staging folder of a run, with what is left in it: everything
+    a superseded or failed run wrote, and the files it replaced once it is
+    published. A folder
+    that cannot be deleted here, like that of a run killed before it got here,
+    is left to the custodian (`WorkflowResultStaging`)."""
+    from .models import WorkflowResultStaging
+
+    try:
+        WorkflowResultStaging.discard(staging)
+    except Exception as exc:
+        _log.warning("Could not discard staging folder %s: %s", staging.pk, exc)
+
+
 def _update_unless_superseded(analysis, **fields):
     """Write *fields* to the row of *analysis* only if its state and task id are
     still the ones this run read. Returns whether the row was updated.
@@ -419,7 +500,7 @@ def execute_workflow(
         Queue to re-queue on while waiting, when the request does not carry
         one: schedule_workflow runs this task with ``.apply()``. (Default: None)
     """
-    from .models import RESULT_FILE_BASENAME, WorkflowResult
+    from .models import RESULT_FILE_BASENAME, WorkflowResult, WorkflowResultStaging
 
     #
     # Get analysis instance from database
@@ -654,24 +735,44 @@ def execute_workflow(
     analysis.task_id = self.request.id
     analysis.task_start_time = task_start_time
     analysis.configuration = configuration
+    # This run, so that it records its result only while the row is still its
+    # own (see `is_current_task_run`): a resubmission meanwhile gives the row a
+    # new task id, and records the data versions the new run is computed for
+    analysis._task_run = TaskRun(str(self.request.id), task_start_time)
 
     # All dependencies succeeded (checked above, from the same read)
     finished_dependencies = {key: dep for key, _, dep in dependencies}
 
     def save_result(result, task_state, peak_memory=None, dois=set(), timer=None):
-        analysis.task_state = task_state
-        # Only store result if the implementation returned one. An
-        # implementation that returns none may have written the file itself:
-        # its copy is filled when it is first read (`result`).
-        content = None
-        if result is not None:
-            content = store_split_dict(analysis.folder, RESULT_FILE_BASENAME, result)
-        analysis.store_result_data(content)
-        analysis.task_memory = peak_memory
-        analysis.dois = list(dois)
-        if timer is not None:
-            analysis.task_timer = timer.to_dict()
-        analysis.save()
+        # The row stays locked from the check to the save, so a superseded run
+        # writes neither the result file nor the row: its output, computed for
+        # older data, would otherwise pass for the new run's
+        with transaction.atomic():
+            if not _is_current_run(analysis):
+                return
+            # Only store result if the implementation returned one. An
+            # implementation that returns none may have written the file itself:
+            # its copy is filled when it is first read (`result`).
+            #
+            # Written to the staging folder like the implementation's files,
+            # and published with them: storing a file replaces the one of the
+            # same name for good, which no rollback restores.
+            content = None
+            if result is not None:
+                content = store_split_dict(
+                    analysis.folder if staging is None else staging,
+                    RESULT_FILE_BASENAME,
+                    result,
+                )
+            if staging is not None:
+                _publish(staging, analysis.folder)
+            analysis.task_state = task_state
+            analysis.store_result_data(content)
+            analysis.task_memory = peak_memory
+            analysis.dois = list(dois)
+            if timer is not None:
+                analysis.task_timer = timer.to_dict()
+            analysis.save()
 
         if peak_memory is not None:
             _log.debug(
@@ -710,6 +811,9 @@ def execute_workflow(
     # finally, so an interrupted block — e.g. a SoftTimeLimitExceeded mid
     # LOO fold — still leaves its partial duration behind).
     timer = Timer()
+    # The folder the implementation writes to while it computes (see
+    # `_writing_to`), created once the budget check has passed
+    staging = None
     try:
         # Refuse an analysis that cannot fit before allocating anything. The
         # alternative is the OOM killer removing this process mid-computation,
@@ -742,10 +846,16 @@ def execute_workflow(
                 },
             )
 
+        # Recorded with the run that owns it: a worker killed while computing
+        # never reaches the `finally` below, and the custodian finds the
+        # folder through the record
+        staging = WorkflowResultStaging.create(
+            analysis, task_id=self.request.id, time_limit=hard_time_limit(self)
+        )
         # Peak-memory tracking: cheap RSS high-water mark by default;
         # precise (but ~35x slower on numeric workloads) tracemalloc only
         # when TOPOBANK_TRACK_MEMORY_USAGE is enabled. See taskapp/memory.py.
-        with track_memory_usage() as memory_usage:
+        with track_memory_usage() as memory_usage, _writing_to(analysis, staging):
             result = evaluate_function(
                 dois=dois,
                 progress_recorder=ProgressRecorder(self, on_progress=on_progress),
@@ -773,7 +883,9 @@ def execute_workflow(
         timer_dict = timer.to_dict()
         if timer_dict.get("timers"):
             analysis.task_timer = timer_dict
-        analysis.save()
+        with transaction.atomic():
+            if _is_current_run(analysis):
+                analysis.save()
         # Propagate the failure to the parent when this ran as a dependency.
         #
         # The parent waits for its dependencies via a Celery chord whose callback
@@ -788,6 +900,8 @@ def execute_workflow(
             _fail_parent_on_dependency_failure(parent_id, analysis, self.request.id)
         raise
     finally:
+        if staging is not None:
+            _discard(staging)
         try:
             analysis = WorkflowResult.objects.get(id=analysis_id)
         except WorkflowResult.DoesNotExist:
@@ -796,8 +910,10 @@ def execute_workflow(
             )
             pass
         else:
-            analysis.task_end_time = timezone.now()
-            analysis.save(update_fields=["task_end_time"])
+            # Not on the row of a newer run, which must look freshly submitted
+            if str(analysis.task_id) == str(self.request.id):
+                analysis.task_end_time = timezone.now()
+                analysis.save(update_fields=["task_end_time"])
     _log.debug(f"{analysis_id}/{self.request.id}: Workflow finished normally.")
 
 
@@ -904,14 +1020,14 @@ def prepare_dependency_tasks(
         else:
             raise ValueError(f"Unsupported dependency subject type: {type(subject)}")
 
-        # Deprecated results were computed from data that has changed since;
+        # Outdated results were computed from data that has changed since;
         # reusing one would build the parent on stale data, so it counts as
         # absent and a fresh dependency is created (#1265)
         existing_analysis_qs = WorkflowResult.objects.filter(
+            WorkflowResult.current_q(),
             workflow_name=dependency.function.name,
             subject_hash=subject_hash,
             kwargs=kwargs,
-            deprecation_time__isnull=True,
         ).select_related("subject_topography", "subject_surface", "subject_tag")
         if use_surfaces_path and isinstance(subject, Surface):
             existing_analysis_qs = existing_analysis_qs.prefetch_related("surfaces")

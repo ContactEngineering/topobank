@@ -205,12 +205,25 @@ def get_package_version(pkg_name, version_expr):
     return version
 
 
+def hard_time_limit(celery_task) -> Optional[float]:
+    """Seconds after which the worker kills a run of ``celery_task``, or None
+    if nothing does. Unlike `reclaim_after` this is a limit the worker
+    enforces, so it is the one to use before destroying what a run works on.
+    """
+    # Resolved as the worker does: per message, then per task, then globally
+    limits = getattr(celery_task.request, "timelimit", None) or (None, None)
+    return limits[0] or celery_task.time_limit or celery_task.app.conf.task_time_limit
+
+
 def reclaim_after(celery_task) -> Optional[float]:
     """Seconds after which a run under ``celery_task``'s id may be taken over.
 
     ``TOPOBANK_TASK_RECLAIM_AFTER`` when set; otherwise the task's hard time
     limit, past which the worker has killed the run, so that a redelivery of its
     message is the only way the task still gets done. None means never.
+
+    The setting does not stop a run: one that is taken over may still be
+    computing (see `hard_time_limit`).
     """
     configured = getattr(
         settings,
@@ -219,9 +232,7 @@ def reclaim_after(celery_task) -> Optional[float]:
     )
     if configured is not None:
         return configured
-    # Resolved as the worker does: per message, then per task, then globally
-    limits = getattr(celery_task.request, "timelimit", None) or (None, None)
-    return limits[0] or celery_task.time_limit or celery_task.app.conf.task_time_limit
+    return hard_time_limit(celery_task)
 
 
 def claim_started(model, obj_id, task_id, reclaim_after=None):
@@ -670,6 +681,15 @@ def _store_protected(model, entries, ttl):
         _log.warning("Custodian: could not write the protected-row cache.", exc_info=True)
 
 
+def _lock_for_deletion(model, queryset):
+    """Take the locks a model asks for before rows of it are deleted together
+    (`lock_for_deletion`, e.g. the datasets of measurements, in a fixed
+    order), in the surrounding transaction."""
+    lock = getattr(model, "lock_for_deletion", None)
+    if lock is not None:
+        lock(queryset)
+
+
 def delete_tolerating_restrict(
     queryset, description, *, deadline=None, batch_size=CUSTODIAN_DELETE_BATCH_SIZE
 ):
@@ -721,6 +741,7 @@ def delete_tolerating_restrict(
         # that attempt, also when the caller holds a transaction.
         try:
             with transaction.atomic():
+                _lock_for_deletion(model, queryset.filter(pk__in=batch))
                 _, per_model = queryset.filter(pk__in=batch).delete()
             outcome.deleted += per_model.get(model._meta.label, 0)
             continue

@@ -115,7 +115,6 @@ def _is_missing_file_error(exc) -> bool:
 
 
 pre_refresh_cache = django.dispatch.Signal()
-post_refresh_cache = django.dispatch.Signal()
 # Sent with `surface` when one of its measurements is soft-deleted or restored
 # on its own (not together with the dataset): what the dataset's analyses are
 # computed from has changed.
@@ -769,9 +768,30 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
     deleted_at = models.DateTimeField(null=True)
 
     #
+    # Version of the data
+    #
+
+    # The version of the dataset's data: incremented, in the same transaction,
+    # wherever the data version of one of its measurements is (see
+    # `Topography.data_version`) and where a measurement is added, removed or
+    # restored (see `bump_data_version`). An analysis records the version it
+    # was computed for and is out of date once that is not this one.
+    data_version = models.PositiveIntegerField(default=1, editable=False)
+
+    # When `data_version` was incremented last; null if never. The custodian
+    # deletes an outdated analysis once its subject's data changed longer ago
+    # than `TOPOBANK_ANALYSIS_DELETE_DELAY`.
+    data_changed_at = models.DateTimeField(null=True, blank=True, editable=False)
+
+    #
     # Attachments
     #
     attachments = models.ForeignKey(ManifestSet, on_delete=models.SET_NULL, null=True)
+
+    # Columns a `save()` without `update_fields` leaves alone on an existing
+    # row: incremented in the database only (see `bump_data_version`), so that
+    # an instance loaded before cannot write a stale version back
+    _OWNED_ELSEWHERE = frozenset(("data_version", "data_changed_at"))
 
     def __str__(self):
         s = f"Dataset '{self.name}'"
@@ -791,6 +811,34 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
 
     def num_topographies(self):
         return self.topography_set.count()
+
+    @staticmethod
+    def lock_for_deletion(queryset):
+        """Lock the datasets in `queryset`, in order of id, in the surrounding
+        transaction, before they are deleted together with their measurements
+        (see `Topography.lock_for_deletion`)."""
+        list(
+            Surface.all_objects.select_for_update()
+            .filter(pk__in=queryset.values("pk"))
+            .order_by("pk")
+            .values_list("pk", flat=True)
+        )
+
+    @staticmethod
+    def bump_data_version(*surface_ids):
+        """Increment the data version of the datasets `surface_ids` (None is
+        skipped), which outdates the analyses computed for the version before.
+
+        Called where a measurement's data version is incremented, and where a
+        measurement is added to a dataset, removed from it (deleted or marked
+        for deletion) or restored: in the transaction that makes the change.
+        Incremented in the database, so that concurrent changes each count.
+        """
+        ids = {pk for pk in surface_ids if pk is not None}
+        if ids:
+            Surface.all_objects.filter(pk__in=ids).update(
+                data_version=F("data_version") + 1, data_changed_at=timezone.now()
+            )
 
     def next_measurement_position(self):
         """The position of a measurement appended to this dataset."""
@@ -856,6 +904,18 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
 
     def save(self, *args, **kwargs):
         created = self.pk is None
+        update_fields = kwargs.get("update_fields", None)
+        if update_fields is None and not created and not kwargs.get("force_insert"):
+            # A full save of an existing row writes every column but those of
+            # `_OWNED_ELSEWHERE`; an insert still writes everything
+            deferred = self.get_deferred_fields()
+            kwargs["update_fields"] = update_fields = [
+                field.name
+                for field in self._meta.concrete_fields
+                if not field.primary_key
+                and field.name not in self._OWNED_ELSEWHERE
+                and field.attname not in deferred
+            ]
         if created:
             if self.permissions is None:
                 # Create a new permission set for this dataset
@@ -874,6 +934,9 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
             self.attachments = ManifestSet.objects.create(
                 permissions=self.permissions, read_only=False
             )
+            if update_fields is not None and "attachments" not in update_fields:
+                # Any iterable is accepted for `update_fields`
+                kwargs["update_fields"] = [*update_fields, "attachments"]
         super().save(*args, **kwargs)
 
     @transaction.atomic
@@ -942,6 +1005,8 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
         )
         self.deleted_at = None
         self.deleted_by = None
+        # The data version stays: the data of a deleted dataset cannot change,
+        # so that the analyses restored with it are as current as before
         self.save(update_fields=["deleted_at", "deleted_by"])
         # The search document includes the measurements, which were hidden.
         # Built from the row as locked, not from this instance, whose name or
@@ -1109,6 +1174,11 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
         to the point where it is actually needed.
         """
         return TopobankLazySurfaceContainer(self, **kwargs)
+
+
+class _MovedWhileLocking(Exception):
+    """The measurement moved to another dataset while `_lock_with_dataset`
+    was locking it."""
 
 
 class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
@@ -1424,19 +1494,20 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     # determines; null until the data file has been inspected
     kind = models.TextField(null=True, blank=True, editable=False)
 
-    # Whether the data of the measurement may have changed without this having
-    # been announced (`post_refresh_cache`, which outdates its analyses): set
-    # where a user changes what the data is computed from (`save`), and for a new
-    # measurement; cleared where a recorded inspection announces it. Processing
-    # a measurement again whose data is unchanged, e.g. for the files of a new
-    # processing step, then leaves its analyses alone (see `_record_inspection`).
-    data_changed = models.BooleanField(default=True, editable=False)
-
     # The version of the measurement's data: incremented where a user changes
-    # what the data is computed from (`save`). What is computed from the data
-    # records the version it was computed for, and is out of date once that is
-    # not this one.
+    # what the data is computed from (`save`), and where a run finds that the
+    # data changed (`_record_inspection`): the inspection read other values
+    # than before, or the squeezed datafile `read` serves is another one.
+    # Processing a measurement again whose data is unchanged, e.g. for the
+    # files of a new processing step, leaves it alone. What is computed from the
+    # data (derived files, analyses) records the version it was computed for,
+    # and is out of date once that is not this one. Its dataset's version
+    # (`Surface.data_version`) is incremented with it.
     data_version = models.PositiveIntegerField(default=1, editable=False)
+
+    # When `data_version` was incremented last; null if never (see
+    # `Surface.data_changed_at`)
+    data_changed_at = models.DateTimeField(null=True, blank=True, editable=False)
 
     # The version of the data the derived files (`derived`: squeezed datafile,
     # thumbnail, deep zoom images, ...) were computed for, as the run that wrote
@@ -1497,6 +1568,22 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         ("detected_data_history", "data_processing_steps")
     )
 
+    # The fields an inspection computes from the data as its parameters give
+    # it: they change with an edit of those, which is a new version of the data
+    # by itself, so that finding other values of them is no further change
+    # (see `_record`). Data read otherwise shows in the fields read or in the
+    # squeezed datafile.
+    _COMPUTED_INSPECTED_FIELDS = frozenset(
+        (
+            "bandwidth_lower",
+            "bandwidth_upper",
+            "short_reliability_cutoff",
+            "undefined_data_fraction",
+            "has_undefined_data",
+            "detrend_parameters",
+        )
+    )
+
     # Fields owned by the task machinery, which `refresh_cache` never writes
     _TASK_FIELDS = frozenset(TaskStateModel.TASK_FIELDS)
 
@@ -1505,15 +1592,15 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     # derived-file references, which `refresh_cache` writes. Both are written
     # with explicit `update_fields` by their owners, so an instance loaded
     # before a dispatch or a refresh cannot write a stale claim or a reference
-    # to a deleted file back over them. So are `data_changed` and
-    # `data_version`, which `save` writes only to set and increment them,
+    # to a deleted file back over them. So are `data_version` and
+    # `data_changed_at`, which `save` writes only to increment the version,
     # `derived_version`, which only processing writes, and `position`, which
     # only `Surface.set_measurement_order` and `save` change. The other cache columns are not
     # protected: a stale full save may still revert what a refresh computed.
     _OWNED_ELSEWHERE = (
         _TASK_FIELDS
         | frozenset(_DERIVED_FIELDS)
-        | {"data_changed", "data_version", "derived_version", "position"}
+        | {"data_version", "data_changed_at", "derived_version", "position"}
     )
 
     # The columns `_attach_derived` sets: the derived-file references, and the
@@ -1522,15 +1609,6 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         *(f"{name}_id" for name in _DERIVED_FIELDS),
         "derived_version",
     )
-
-    # Whether the inspection recorded last on this instance changed the data of
-    # the measurement, so that it is to be announced (`post_refresh_cache`)
-    _inspection_changed_data = True
-
-    # Whether an announcement of this instance failed: what the inspection
-    # found is recorded as that of a failed one, which then keeps the note that
-    # the change is yet to be announced (see `refresh_cache`)
-    _announcement_owed = False
 
     #
     # Methods
@@ -1615,78 +1693,110 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             if update_fields is not None and 'datafile' not in update_fields:
                 update_fields.append('datafile')
 
-        # Reset to no refresh
-        refresh_dependent_data = False
+        # Compared with the row and saved in one transaction
+        with transaction.atomic():
+            # Reset to no refresh
+            refresh_dependent_data = False
+            # The datasets whose data version this save increments: the one a new
+            # measurement is added to, both of one that moves, and the one of one
+            # whose data changes
+            changed_surfaces = [self.surface_id] if created else []
+            # The dataset the row belongs to after this save
+            saved_surface_id = self.surface_id
 
-        # Strategies to detect changes in significant fields:
-        # https://stackoverflow.com/questions/1355150/when-saving-how-can-you-check-if-a-field-has-changed
-        try:
-            # Do not check for None in self.id as this breaks should we switch to UUIDs
-            old_obj = Topography.all_objects.get(pk=self.pk)
-        except self.DoesNotExist:
-            pass  # Do nothing, we have just created a new topography
-        else:
-            if _log.isEnabledFor(logging.DEBUG) and update_fields is not None:
-                # Values of the columns this save leaves alone that differ
-                # from the row's: stale, or set on the instance and dropped
-                dropped = [
+            # Strategies to detect changes in significant fields:
+            # https://stackoverflow.com/questions/1355150/when-saving-how-can-you-check-if-a-field-has-changed
+            # Django accepts the foreign key under its field or column name
+            writes_surface = update_fields is None or not {
+                "surface",
+                "surface_id",
+            }.isdisjoint(update_fields)
+            if not created:
+                # The row is read under lock, with its dataset and the one it may
+                # move to locked first (see `_lock_with_dataset`): a concurrent
+                # move or edit cannot change it between this read and the save.
+                # A save that does not write the foreign key locks the row's
+                # dataset only: a stale `self.surface_id` is no dataset it changes.
+                self._lock_with_dataset(self.surface_id if writes_surface else None)
+            try:
+                # Do not check for None in self.id as this breaks should we switch to UUIDs
+                old_obj = Topography.all_objects.get(pk=self.pk)
+            except self.DoesNotExist:
+                pass  # Do nothing, we have just created a new topography
+            else:
+                if _log.isEnabledFor(logging.DEBUG) and update_fields is not None:
+                    # Values of the columns this save leaves alone that differ
+                    # from the row's: stale, or set on the instance and dropped
+                    dropped = [
+                        name
+                        for name in sorted(self._OWNED_ELSEWHERE)
+                        if name not in update_fields
+                        and self._meta.get_field(name).attname not in deferred
+                        and getattr(self, self._meta.get_field(name).attname)
+                        != getattr(old_obj, self._meta.get_field(name).attname)
+                    ]
+                    if dropped:
+                        _log.debug(
+                            f"Saving topography {self.id} leaves {', '.join(dropped)} "
+                            "as the row has them; the instance's values are not written."
+                        )
+
+                # Check which fields actually changed
+                changed_fields = [
                     name
-                    for name in sorted(self._OWNED_ELSEWHERE)
-                    if name not in update_fields
-                    and self._meta.get_field(name).attname not in deferred
-                    and getattr(self, self._meta.get_field(name).attname)
-                    != getattr(old_obj, self._meta.get_field(name).attname)
+                    for name in self._significant_fields
+                    if (update_fields is None or name in update_fields)
+                    and getattr(self, name) != getattr(old_obj, name)
                 ]
-                if dropped:
+
+                # `instrument_parameters` is special as it can contain non-significant
+                # entries
+                if update_fields is None or "instrument_parameters" in update_fields:
+                    if InstrumentParametersModel(
+                        **self.instrument_parameters
+                    ) != InstrumentParametersModel(**old_obj.instrument_parameters):
+                        changed_fields += ["instrument_parameters"]
+
+                # We need to refresh if any of the significant fields changed during this save
+                refresh_dependent_data = any(changed_fields)
+
+                if not writes_surface:
+                    # A partial save keeps the row's dataset, which may differ from
+                    # a stale `self.surface_id`
+                    saved_surface_id = old_obj.surface_id
+                if writes_surface and self.surface_id != old_obj.surface_id:
+                    # Moved to another dataset: one has lost a measurement, the
+                    # other gained one
+                    changed_surfaces += [old_obj.surface_id, self.surface_id]
+                    # ...and it goes to the end of the destination
+                    self.position = Surface.next_measurement_position(self.surface)
+                    if "position" not in update_fields:
+                        update_fields.append("position")
+
+                if refresh_dependent_data:
                     _log.debug(
-                        f"Saving topography {self.id} leaves {', '.join(dropped)} "
-                        "as the row has them; the instance's values are not written."
+                        f"The following significant fields of topography {self.id} changed: "
                     )
-
-            # Check which fields actually changed
-            changed_fields = [
-                name
-                for name in self._significant_fields
-                if (update_fields is None or name in update_fields)
-                and getattr(self, name) != getattr(old_obj, name)
-            ]
-
-            # `instrument_parameters` is special as it can contain non-significant
-            # entries
-            if update_fields is None or "instrument_parameters" in update_fields:
-                if InstrumentParametersModel(
-                    **self.instrument_parameters
-                ) != InstrumentParametersModel(**old_obj.instrument_parameters):
-                    changed_fields += ["instrument_parameters"]
-
-            # We need to refresh if any of the significant fields changed during this save
-            refresh_dependent_data = any(changed_fields)
+                    for name in changed_fields:
+                        _log.debug(
+                            f"{name}: was '{getattr(old_obj, name)}', is now '{getattr(self, name)}'"
+                        )
 
             if refresh_dependent_data:
-                _log.debug(
-                    f"The following significant fields of topography {self.id} changed: "
-                )
-                for name in changed_fields:
-                    _log.debug(
-                        f"{name}: was '{getattr(old_obj, name)}', is now '{getattr(self, name)}'"
-                    )
+                # What the data is computed from changed: the data is of a new
+                # version, which outdates what was computed from the old one (the
+                # analyses of the measurement and of its dataset): `read` takes the
+                # raw file until a run has written the derived files anew.
+                # Incremented in the database, so that concurrent edits each count.
+                self.data_version = F("data_version") + 1
+                self.data_changed_at = timezone.now()
+                if update_fields is not None:
+                    for name in ("data_version", "data_changed_at"):
+                        if name not in update_fields:
+                            update_fields.append(name)
+                changed_surfaces.append(saved_surface_id)
 
-        if refresh_dependent_data:
-            # What the data is computed from changed: the inspection this save
-            # dispatches, or one that is queued already, announces it
-            self.data_changed = True
-            if update_fields is not None and "data_changed" not in update_fields:
-                update_fields.append("data_changed")
-            # ...and the data is of a new version, which outdates what was
-            # computed from the old one: `read` takes the raw file until a run
-            # has written the derived files anew. Incremented in the database,
-            # so that concurrent edits each count.
-            self.data_version = F("data_version") + 1
-            if update_fields is not None and "data_version" not in update_fields:
-                update_fields.append("data_version")
-
-        if created and self.position is None:
-            with transaction.atomic():
+            if created and self.position is None:
                 # A new measurement goes to the end of its dataset: the place is
                 # taken under the dataset's lock, which reorders and other
                 # inserts hold too, and kept through the insert
@@ -1694,31 +1804,10 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                     pk=self.surface_id
                 ).first()
                 self.position = Surface.next_measurement_position(self.surface)
-                super().save(*args, **kwargs)
-        elif not created and not {"surface", "surface_id"}.isdisjoint(update_fields):
-            # Django accepts the foreign key under its field or column name.
-            # A save that writes the dataset (every full save does) may move
-            # the measurement, which only the row as locked can tell: a move
-            # may have committed since this save read it. The dataset the row
-            # is in and the one written are locked, in order of id, then the
-            # measurement's row, as everywhere else, so that a reorder of
-            # either cannot interleave with a move (one of the source that
-            # read this measurement would otherwise write its old place over
-            # the new one)
-            with transaction.atomic():
-                current = self._lock_with_dataset(self.surface_id)
-                if current is not None and current.pk != self.surface_id:
-                    # Moved: it goes to the end of the destination
-                    self.position = Surface.next_measurement_position(self.surface)
-                    if "position" not in update_fields:
-                        update_fields.append("position")
-                super().save(*args, **kwargs)
-        else:
-            # A save that writes neither has no transaction of its own: the
-            # dataset's search vector, updated after the save (`signals`),
-            # would be locked while the measurement's row is, the reverse of
-            # the order reorders take
+
+            # The dataset's version changes with the measurement's
             super().save(*args, **kwargs)
+            Surface.bump_data_version(*changed_surfaces)
         if refresh_dependent_data:
             self.refresh_from_db(fields=["data_version"])
 
@@ -1732,13 +1821,45 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             if not run_task(self) and self.task_state == TaskStateModel.STARTED:
                 run_task(self, force=True)
 
+    @staticmethod
+    def lock_for_deletion(queryset):
+        """Lock the datasets of the measurements in `queryset`, in order of
+        id, in the surrounding transaction, before they are deleted together:
+        deleting each locks its dataset first (see `_lock_with_dataset`), and
+        taking them in a batch's own order could deadlock with a move holding
+        one dataset and waiting for another.
+
+        A measurement may move while the locks are taken. Its datasets are
+        read again under the locks; should one lie outside them, the attempt
+        is rolled back to a savepoint, which releases its locks, and taken
+        again for the datasets the measurements are in now."""
+        while True:
+            ids = set(queryset.values_list("surface_id", flat=True))
+            try:
+                with transaction.atomic():
+                    list(
+                        Surface.all_objects.select_for_update()
+                        .filter(pk__in=ids)
+                        .order_by("pk")
+                        .values_list("pk", flat=True)
+                    )
+                    now = set(queryset.values_list("surface_id", flat=True))
+                    if not now <= ids:
+                        # A measurement moved to a dataset not locked here
+                        raise _MovedWhileLocking
+            except _MovedWhileLocking:
+                continue
+            return
+
     def _lock_with_dataset(self, *also):
         """Lock the dataset this measurement belongs to as the row has it, and
         the datasets `also`, in order of id, then this measurement's row, in
         the surrounding transaction. Datasets are locked before measurements
-        everywhere (`Surface.lazy_delete`, `restore`), so that these locks
-        cannot deadlock. Should the measurement move before its row is locked,
-        the locks are taken again for its new dataset.
+        everywhere (`Surface.lazy_delete`, `restore`, and the task machinery
+        through `_lock_row`), so that these locks cannot deadlock. Should the
+        measurement move before its row is locked, the attempt is rolled back
+        to a savepoint, which releases its locks, and the locks are taken again
+        for the new dataset.
 
         Returns the dataset as locked, or None if the measurement is gone.
         """
@@ -1770,6 +1891,16 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 return surfaces[surface_id]
             transaction.savepoint_rollback(attempt)
 
+    def _lock_row(self, *fields):
+        # The dataset is locked before the measurement (see
+        # `_lock_with_dataset`), also where the task machinery locks the row:
+        # what it records may increment the dataset's version
+        # (`_record_inspection`, `_attach_written`) or save the measurement
+        # (`_save_task_result`), which locks the dataset as well
+        if self._lock_with_dataset() is None:
+            return None
+        return super()._lock_row(*fields)
+
     @transaction.atomic
     def lazy_delete(self, deleted_by=None):
         """Mark this measurement for deletion.
@@ -1797,6 +1928,8 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         self.deleted_at = timezone.now()
         self.deleted_by = deleted_by
         self.save(update_fields=["deleted_at", "deleted_by"])
+        # The dataset has lost a measurement: a new version of its data (see
+        # `outdate_surface_analyses`), in this transaction
         measurements_changed.send(sender=Topography, surface=surface)
         # From the dataset as locked, not the one cached on this instance
         surface.update_search_vector()
@@ -2194,6 +2327,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         copy.derived = None
         # Data of its own, which nothing has been computed for yet
         copy.data_version = 1
+        copy.data_changed_at = None
         copy.derived_version = 0
         copy.kind = None
 
@@ -2308,29 +2442,45 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         if known (see `_derived_version_after`).
         """
         derived_ids = list(self._DERIVED_COLUMNS)
-        previous = {attname: getattr(self, attname) for attname in derived_ids}
+        previous = {
+            attname: getattr(self, attname)
+            for attname in (*derived_ids, "data_version", "data_changed_at")
+        }
         row = None
         superseded = False
         try:
             with transaction.atomic():
                 if self.pk is not None:
-                    row = self._lock_row(*derived_ids)
+                    row = self._lock_row(*derived_ids, "data_version", "surface_id")
                     superseded = row is None or not self.is_current_task_run(row)
                 if not superseded:
                     result = InspectionResult(
                         derived={name: entry}, data_version=data_version
                     )
+                    # Another squeezed datafile is other data, as for a full
+                    # run (see `_record_inspection`): of another version of its
+                    # step, written or failed, or written after it had failed.
+                    # Read before `_record_steps` records the step anew.
+                    replaced, written, failed_before = self._squeezed_replaced(result)
+                    changed_data = replaced or (written and failed_before)
                     retired = self._attach_derived(result, row)
                     if self.pk is not None:
-                        models.Model.save(
-                            self,
-                            update_fields=[*self._DERIVED_FIELDS, "derived_version"],
-                        )
+                        fields = [*self._DERIVED_FIELDS, "derived_version"]
+                        if changed_data:
+                            # The other derived files stay of the version
+                            # before, so `derived_version` lags and `read`
+                            # takes the raw file until a full run
+                            self.data_version = row["data_version"] + 1
+                            self.data_changed_at = timezone.now()
+                            fields += ["data_version", "data_changed_at"]
+                        models.Model.save(self, update_fields=fields)
+                        if changed_data:
+                            Surface.bump_data_version(row["surface_id"])
                         self._record_steps(result)
         except BaseException:
             # The manifests it was attached as are gone with the rollback
-            for attname, pk in previous.items():
-                setattr(self, attname, pk)
+            for attname, value in previous.items():
+                setattr(self, attname, value)
             if writer is not None:
                 writer.delete()
             raise
@@ -2621,24 +2771,12 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 # referenced by nothing
                 storage.delete(result.written_keys())
         try:
-            # The result and the signal that announces the change are one
-            # transaction, as in `record_report`: a receiver that fails (the
-            # analyses of the measurement not invalidated) rolls the recording
-            # back, and with it the note that the change is yet to be
-            # announced (`data_changed`)
             derived = {
                 attname: getattr(self, attname) for attname in self._DERIVED_COLUMNS
             }
             try:
                 with transaction.atomic():
                     saved = self._record_report(report, folder)
-                    if saved and self._inspection_changed_data:
-                        self._announcement_owed = True
-                        _log.debug(
-                            f"Sending `post_refresh_cache` signal from {self}..."
-                        )
-                        post_refresh_cache.send(sender=Topography, instance=self)
-                        self._announcement_owed = False
             except BaseException:
                 # Back to the derived files the database still has
                 for attname, pk in derived.items():
@@ -2649,14 +2787,12 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 # folder to hold the run's report
                 storage.delete(result.written_keys())
         except Exception:
-            # Whether recording or announcing failed, the files the run wrote
-            # are referenced by nothing and must go. What it found is still
-            # recorded, without them.
+            # If recording failed, the files the run wrote are referenced by
+            # nothing and must go. What it found is still recorded, without
+            # them.
             storage.delete(result.written_keys())
             self._record_partial(result, folder)
             raise
-        finally:
-            self._announcement_owed = False
 
     def processing_request(self, folder, task_id=None):
         """The request to process this measurement's data file, writing into
@@ -2809,16 +2945,19 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         changed = []
         # Whether the inspection found something else than the one before. A
         # value found for the first time says nothing: a measurement inspected
-        # before the field existed gets it without its data having changed, and
-        # a new measurement is announced anyway (`data_changed`).
+        # before the field existed gets it without its data having changed.
         altered = False
-        # Whether it found other values of what the data is computed from: a
-        # new version of the data, unless the result brings files computed
-        # from them
+        # Whether it found other values of what the data is computed from,
+        # including ones found for the first time: a new version of the data
         data_altered = False
+        # The values the instance had before, which a recording that fails
+        # restores: compared with them, what the run found is found again
+        # when it is recorded without its files (`_record_partial`)
+        before = {}
         for name, value in result.fields.items():
             field = self._meta.get_field(name)
             loaded = _snapshot(getattr(self, field.attname))
+            before[field.attname] = getattr(self, field.attname)
             setattr(self, field.attname, _inspected_value(field, value))
             found = getattr(self, field.attname)
             if name not in self._EDITABLE_INSPECTED_FIELDS or found != loaded:
@@ -2826,13 +2965,17 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             if (
                 loaded is not None
                 and name not in self._DESCRIPTIVE_INSPECTED_FIELDS
+                and name not in self._COMPUTED_INSPECTED_FIELDS
                 and not _same_value(field, found, loaded)
             ):
                 altered = True
             if name in self._DATA_FIELDS and not _same_value(field, found, loaded):
                 data_altered = True
 
-        previous = {attname: getattr(self, attname) for attname in self._DERIVED_COLUMNS}
+        previous = {
+            attname: getattr(self, attname)
+            for attname in (*self._DERIVED_COLUMNS, "data_version", "data_changed_at")
+        }
         try:
             return self._record_inspection(
                 result,
@@ -2845,9 +2988,12 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             )
         except BaseException:
             # Back to the derived files the database still has: the ones this
-            # result was attached as are gone with the rollback
+            # result was attached as are gone with the rollback; and to the
+            # values the inspection found
             for attname, pk in previous.items():
                 setattr(self, attname, pk)
+            for attname, value in before.items():
+                setattr(self, attname, value)
             raise
 
     def _squeezed_replaced(self, result):
@@ -2888,21 +3034,21 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     ):
         """Record `result` under the row lock (see `apply_inspection`).
 
-        Sets `_inspection_changed_data`, which tells the caller whether to
-        announce the change (`post_refresh_cache`): the data changed if a user
-        changed what it is computed from since the last announcement
-        (`data_changed`), if the inspection found something else than the one
-        before (`altered`), or if the squeezed datafile is of another version
-        of its step. Announcing clears `data_changed`. A `failed` inspection
-        announces nothing; if what it found is something else than before, the
-        announcement is left to the next one that succeeds. So it is if another
-        version of the squeezed step failed to write its file.
+        Increments the data version (`data_version`, and with it the dataset's)
+        where the run finds that the data changed: where the inspection found
+        something else than the one before (`altered`; `data_altered` where the
+        derived files were not computed from it), and, for a run that did not
+        fail, where the squeezed datafile `read` serves is another one: of
+        another version of its step (written, or failed to be, which leaves
+        `read` the raw file), or written after the step had failed. Derived
+        files this run wrote for the version before are of the new one. A
+        user's edit incremented the version already (`save`). The run that
+        writes a measurement's first derived files increments the dataset's
+        version only.
         """
         if self.pk is None:
             # A measurement inspected before it was ever saved: nothing can have
             # changed concurrently and nothing references the old files.
-            self._inspection_changed_data = not failed
-            self.data_changed = failed
             self._adopt_detected_data_history(self.data_history)
             with transaction.atomic():
                 retired = self._attach_derived(result, row=None)
@@ -2917,10 +3063,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             + ([*self._DERIVED_FIELDS, "derived_version"] if result.derived else [])
             + [f.name for f in self._meta.concrete_fields if getattr(f, "auto_now", False)]
         )
-        self._inspection_changed_data = False
         with transaction.atomic():
             row = self._lock_row(
-                "data_changed", "data_version", "data_history", *self._DERIVED_COLUMNS
+                "data_version", "data_history", "surface_id", *self._DERIVED_COLUMNS
             )
             if row is None:
                 _log.warning(
@@ -2942,12 +3087,38 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             if self._adopt_detected_data_history(row["data_history"]):
                 fields.append("data_history")
             retired = self._attach_derived(result, row)
-            if data_altered and (failed or not result.derived):
-                # Values found that the derived files kept were not computed
-                # from (a failed run, or one that found the metadata
-                # incomplete): the data is of a new version, which they are not
+            # Whether the data changed: values found that are not those found
+            # before; values of what the data is computed from that the
+            # derived files kept were not computed from (a failed run, or one
+            # that found the metadata incomplete), including ones found for the
+            # first time; and another squeezed datafile
+            changed_data = altered or (
+                data_altered and (failed or not result.derived)
+            )
+            if not failed:
+                replaced, written, failed_before = self._squeezed_replaced(result)
+                changed_data = changed_data or replaced or (written and failed_before)
+            if changed_data:
+                # The data is of a new version. Derived files this run wrote
+                # for the version before were computed from what it found, and
+                # so are of the new one; those of another run (kept by a failed
+                # run, or one that found the metadata incomplete) are not.
+                carried = (
+                    not failed
+                    and bool(result.derived)
+                    and self.derived_version == row["data_version"]
+                )
                 self.data_version = row["data_version"] + 1
-                fields.append("data_version")
+                self.data_changed_at = timezone.now()
+                fields += ["data_version", "data_changed_at"]
+                if carried:
+                    self.derived_version = self.data_version
+                Surface.bump_data_version(row["surface_id"])
+            elif not failed and result.derived and row["derived_id"] is None:
+                # The first derived files: the measurement is processed, and
+                # what its dataset's analyses computed before may have done
+                # without it
+                Surface.bump_data_version(row["surface_id"])
             missing = missing_derived_files(result)
             if missing:
                 # A measurement with complete metadata is expected to have these;
@@ -2960,27 +3131,8 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                     self.id,
                     ", ".join(missing),
                 )
-            if failed:
-                announce = False
-                pending = row["data_changed"] or altered or self._announcement_owed
-            else:
-                replaced, written, failed_before = self._squeezed_replaced(result)
-                announce = row["data_changed"] or altered or (replaced and written)
-                # Another version of the squeezed step that failed: the change
-                # comes with the file, which a later run writes. A step that
-                # fails again leaves a change noted before for that run: the
-                # version it failed with first is no longer recorded, so a note
-                # that waits for the file cannot be told from any other, and
-                # all are kept (and announced again with the file).
-                pending = not written and (
-                    replaced or (failed_before and row["data_changed"])
-                )
-            self.data_changed = pending
-            if pending != row["data_changed"]:
-                fields.append("data_changed")
             self._save_inspection(update_fields=fields)
             self._record_steps(result)
-            self._inspection_changed_data = announce
             if retired_to is not None:
                 # The caller deletes them (see `record_report`)
                 retired_to.extend(retired)
@@ -3050,11 +3202,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         `clean_up`, which runs `Topography.clean_up_run` with it. By default
         that is queued as a Celery task (`tasks.clean_up_processing_run`).
 
-        The end of the run, its result and the signal that announces the change
-        (`post_refresh_cache`) are one transaction: a receiver that fails (the
-        analyses of the measurement not invalidated) fails the recording, which
-        is rolled back, the run stays in progress, and the caller can deliver
-        the report again. Returns whether the end of the run was recorded here.
+        The result and the new data version where the run found the data
+        changed (see `_record_inspection`) are recorded together, in a
+        savepoint: a statement of it that the database refuses records nothing
+        of the result, and fails the run. Returns whether the end of the run
+        was recorded here.
         See `TOPOBANK_PROCESSING_BACKEND` and `topobank.manager.backends`.
         """
         report, unreadable = _decode_report(report)
@@ -3119,17 +3271,6 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 transaction.on_commit(
                     lambda: (clean_up or _queue_clean_up_run)(work_left)
                 )
-            if failed is None and any(settled) and self._inspection_changed_data:
-                # The result is recorded and the data of the measurement has
-                # changed (see `_record_inspection`), as `refresh_cache`
-                # announces for a run of its own; like it, not for a failed
-                # run, even one whose partial result is, nor for a run whose
-                # end could not be recorded. Sent within the
-                # transaction that records the end of the run, so that a
-                # receiver that fails rolls it back for the result to be
-                # delivered again (and leaves the caller's own transaction
-                # usable, this being a savepoint within it).
-                post_refresh_cache.send(sender=Topography, instance=self)
         if failed is not None:
             raise failed
         return ended

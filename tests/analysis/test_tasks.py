@@ -334,3 +334,147 @@ def test_rerun_by_second_parent_attributes_to_that_parent(two_topos, test_workfl
     assert all(kw["parent_id"] == parent_b.id for _, kw in dep_runs)
     for dep in dep_rows:
         assert dep.metadata["parent_workflow_result_id"] == parent_a.id
+
+
+@pytest.mark.django_db
+def test_the_run_in_progress_keeps_a_deprecation_marked_while_it_ran():
+    """A dataset deleted for good while a result over it computes marks the
+    result deprecated (`pre_delete_surface`); the full save that records the
+    run's result must not write back the mark the worker loaded before."""
+    from django.db import transaction
+    from django.utils import timezone
+
+    from topobank.analysis.tasks import _is_current_run
+    from topobank.taskapp.models import TaskRun
+
+    analysis = TopographyAnalysisFactory(
+        task_state=WorkflowResult.STARTED, task_start_time=timezone.now()
+    )
+    analysis.refresh_from_db()
+    analysis._task_run = TaskRun(str(analysis.task_id), analysis.task_start_time)
+    assert analysis.deprecation_time is None
+
+    deprecated = timezone.now()
+    WorkflowResult.objects.filter(pk=analysis.pk).update(deprecation_time=deprecated)
+
+    with transaction.atomic():
+        assert _is_current_run(analysis)
+        analysis.task_state = WorkflowResult.SUCCESS
+        analysis.save()
+
+    analysis.refresh_from_db()
+    assert analysis.task_state == WorkflowResult.SUCCESS
+    assert analysis.deprecation_time == deprecated
+
+
+@pytest.mark.django_db
+def test_the_files_an_implementation_writes_are_published_with_the_result(
+    two_topos, test_workflow
+):
+    from topobank.files.models import ManifestSet
+
+    topo = Topography.objects.first()
+    analysis = _pending_analysis(topo, "topobank.testing.test")
+    nb_folders = ManifestSet.objects.count()
+
+    execute_workflow.apply(args=(analysis.id,))
+
+    analysis.refresh_from_db()
+    assert analysis.task_state == WorkflowResult.SUCCESS
+    names = set(analysis.folder.files.values_list("filename", flat=True))
+    assert {"test.txt", "series-0.json", "series-1.json"} <= names
+    # The run's staging folder is gone
+    assert ManifestSet.objects.count() == nb_folders
+
+
+@pytest.mark.django_db
+def test_a_superseded_run_publishes_none_of_the_files_it_wrote(
+    two_topos, test_workflow, mocker
+):
+    """A run that no longer owns the row (submitted again meanwhile) must not
+    put the files its implementation wrote, for older data, in the folder."""
+    from django.core.files.base import ContentFile
+
+    from topobank.analysis import tasks
+    from topobank.files.models import Manifest, ManifestSet
+
+    topo = Topography.objects.first()
+    analysis = _pending_analysis(topo, "topobank.testing.test")
+    analysis.folder.save_file("series-0.json", "der", ContentFile(b'{"new": 1}'))
+    nb_folders = ManifestSet.objects.count()
+    nb_manifests = Manifest.objects.count()
+    mocker.patch.object(tasks, "_is_current_run", return_value=False)
+
+    execute_workflow.apply(args=(analysis.id,))
+
+    analysis.refresh_from_db()
+    assert set(analysis.folder.files.values_list("filename", flat=True)) == {
+        "series-0.json"
+    }
+    assert analysis.folder.read_json("series-0.json") == {"new": 1}
+    assert ManifestSet.objects.count() == nb_folders
+    assert Manifest.objects.count() == nb_manifests
+
+
+@pytest.mark.django_db
+def test_publishing_replaces_the_files_of_the_run_before(two_topos, test_workflow):
+    """The files a run writes, the result file among them, replace those of
+    the same names; the replaced ones are deleted, in storage too."""
+    from django.core.files.base import ContentFile
+
+    from topobank.analysis.models import RESULT_FILE_BASENAME
+    from topobank.files.models import Manifest
+
+    topo = Topography.objects.first()
+    analysis = _pending_analysis(topo, "topobank.testing.test")
+    result_name = f"{RESULT_FILE_BASENAME}.json"
+    for name in ("series-0.json", result_name):
+        analysis.folder.save_file(name, "der", ContentFile(b'{"old": 1}'))
+    old = {m.pk: m.file for m in analysis.folder.files.all()}
+
+    execute_workflow.apply(args=(analysis.id,))
+
+    analysis.refresh_from_db()
+    assert analysis.task_state == WorkflowResult.SUCCESS
+    assert analysis.folder.read_json("series-0.json") != {"old": 1}
+    assert analysis.folder.read_json(result_name) != {"old": 1}
+    assert not Manifest.objects.filter(pk__in=old).exists()
+    for file in old.values():
+        assert not file.storage.exists(file.name)
+
+
+@pytest.mark.django_db
+def test_a_run_that_fails_to_record_its_result_keeps_the_files_before(
+    two_topos, test_workflow, mocker
+):
+    """Publishing deletes nothing before the result is recorded: if recording
+    it fails, the folder keeps the files it had, in storage too."""
+    from django.core.files.base import ContentFile
+
+    from topobank.analysis.models import RESULT_FILE_BASENAME
+    from topobank.files.models import Manifest, ManifestSet
+
+    topo = Topography.objects.first()
+    analysis = _pending_analysis(topo, "topobank.testing.test")
+    result_name = f"{RESULT_FILE_BASENAME}.json"
+    for name in ("series-0.json", result_name):
+        analysis.folder.save_file(name, "der", ContentFile(b'{"old": 1}'))
+    nb_folders = ManifestSet.objects.count()
+    nb_manifests = Manifest.objects.count()
+    mocker.patch.object(
+        WorkflowResult, "store_result_data", side_effect=RuntimeError("no")
+    )
+
+    execute_workflow.apply(args=(analysis.id,))
+
+    analysis.refresh_from_db()
+    assert analysis.task_state == WorkflowResult.FAILURE
+    assert set(analysis.folder.files.values_list("filename", flat=True)) == {
+        "series-0.json",
+        result_name,
+    }
+    assert analysis.folder.read_json("series-0.json") == {"old": 1}
+    assert analysis.folder.read_json(result_name) == {"old": 1}
+    # Nothing of the failed run is left
+    assert ManifestSet.objects.count() == nb_folders
+    assert Manifest.objects.count() == nb_manifests
