@@ -213,6 +213,30 @@ def assert_dicts_equal(a, b, key=None, ignore_keys=set(), rtol=1e-07, atol=0):
 ###############################################################################
 
 
+def without_mock_permission_lookups(context):
+    """
+    The SQL of the queries that `context` (a `CaptureQueriesContext`) captured,
+    less the lookups of `get_for_user` of the test permission backend
+    (`topobank.testing.mock_auth`).
+
+    That backend queries on every call: a fixed number of queries per
+    permission set, i.e. per dataset. A real backend can answer from a
+    prefetched `permissions__user_permissions`. Tests that pin the number of
+    queries of a list of datasets count what is left after this.
+    """
+    lookups = (
+        '"auth_group"',
+        '"authorization_organizationpermission"',
+        '"username" = \'anonymous\'',
+        '"authorization_userpermission"."parent_id" = ',
+    )
+    return [
+        q["sql"]
+        for q in context.captured_queries
+        if not any(lookup in q["sql"] for lookup in lookups)
+    ]
+
+
 @dataclass(frozen=True)
 class FakeTopographyModel:
     """This model is used to create a Topography for  being passed to analysis functions."""
