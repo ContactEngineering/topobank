@@ -139,3 +139,32 @@ def test_what_django_encodes_is_still_encoded():
 def test_an_unknown_object_is_refused():
     with pytest.raises(TypeError):
         json.dumps({"x": object()}, cls=ExtendedJSONEncoder)
+
+
+def test_keys_that_are_not_text_do_not_collide():
+    value = {True: 1, "True": 2, None: 3, "None": 4}
+    assert json.loads(json.dumps(value, cls=ExtendedJSONEncoder)) == {
+        "true": 1,
+        "True": 2,
+        "null": 3,
+        "None": 4,
+    }
+
+
+def test_an_array_holding_another_object_is_encoded():
+    assert json.dumps(xarray.DataArray(None), cls=ExtendedJSONEncoder) == "null"
+
+
+def test_a_default_callback_is_used():
+    encoded = json.dumps(
+        {"x": object()}, cls=ExtendedJSONEncoder, default=lambda _: "custom"
+    )
+    assert json.loads(encoded) == {"x": "custom"}
+
+
+def test_a_subclass_default_is_used():
+    class Encoder(ExtendedJSONEncoder):
+        def default(self, obj):
+            return "subclass"
+
+    assert json.loads(json.dumps({"x": object()}, cls=Encoder)) == {"x": "subclass"}

@@ -13,6 +13,7 @@ infinity, and cannot tell those apart.
 
 import base64
 import datetime
+import json
 import math
 import numbers
 
@@ -21,8 +22,10 @@ def to_json(value, default=str):
     """`value` as JSON can hold it: arrays as lists, NumPy and other numbers as
     numbers (a number that is not finite as None, complex numbers as
     `[real, imag]`), dates as ISO strings, bytes as text if they are UTF-8 and
-    as `{"base64": ...}` otherwise. Keys become text; tuples and sets become
-    lists.
+    as `{"base64": ...}` otherwise. Keys become text, the text `json.dumps`
+    writes for them (None, True and False as "null", "true" and "false", so
+    that they do not collide with the keys "None", "True" and "False"); tuples
+    and sets become lists.
 
     `default` is called with a value that is none of these and returns what to
     put in its place: its text by default. It may raise, as a JSON encoder's
@@ -31,7 +34,7 @@ def to_json(value, default=str):
     if value is None or isinstance(value, (bool, str)):
         return value
     if isinstance(value, dict):
-        return {str(key): to_json(item, default) for key, item in value.items()}
+        return {_key(key): to_json(item, default) for key, item in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
         return [to_json(item, default) for item in value]
     if isinstance(value, (datetime.date, datetime.time)):
@@ -58,3 +61,10 @@ def to_json(value, default=str):
         if type(converted) is not type(value):
             return to_json(converted, default)
     return default(value)
+
+
+def _key(key):
+    """`key` as the text `json.dumps` writes for it."""
+    if key is None or isinstance(key, bool):
+        return json.dumps(key)
+    return str(key)

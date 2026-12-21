@@ -28,6 +28,9 @@ class ExtendedJSONEncoder(DjangoJSONEncoder):
         if hasattr(obj, "__array__"):  # xarray, say
             array = np.asarray(obj)
             # An object that is its own array's only element would come back
-            if not (array.ndim == 0 and array.dtype.kind == "O"):
+            if not (
+                array.ndim == 0 and array.dtype.kind == "O" and array.item() is obj
+            ):
                 return to_json(array, self._convert)
-        return to_json(DjangoJSONEncoder.default(self, obj), self._convert)
+        # `self.default`, which a `default=` callback or a subclass replaces
+        return to_json(self.default(obj), self._convert)

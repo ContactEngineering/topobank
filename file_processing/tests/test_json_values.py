@@ -3,7 +3,6 @@
 import json
 
 import pytest
-
 from topobank_file_processing.json_values import to_json
 
 
@@ -81,3 +80,18 @@ def test_a_default_decides_on_values_that_are_none_of_these():
 
     with pytest.raises(TypeError):
         to_json({"a": object()}, default=refuse)
+
+
+def test_keys_are_written_as_json_dumps_writes_them():
+    """None, True and False must not collide with the keys "None", "True" and
+    "False"."""
+    value = {None: 1, "None": 2, True: 3, "True": 4, False: 5, 6: 7}
+    assert to_json(value) == {
+        "null": 1,
+        "None": 2,
+        "true": 3,
+        "True": 4,
+        "false": 5,
+        "6": 7,
+    }
+    assert json.loads(json.dumps(to_json(value))) == json.loads(json.dumps(value))
