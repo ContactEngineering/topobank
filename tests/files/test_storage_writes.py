@@ -195,6 +195,8 @@ def test_the_size_of_text_is_counted_in_bytes(folder):
     folder.save_file("a.txt", "der", ContentFile("µm"))
     manifest = Manifest.objects.get(folder=folder, filename="a.txt")
     assert manifest.size_bytes == len("µm".encode("utf-8")) == 3
+    with default_storage.open(manifest.file.name, "rb") as f:
+        assert f.read() == "µm".encode("utf-8")
 
 
 @pytest.mark.django_db(transaction=True)

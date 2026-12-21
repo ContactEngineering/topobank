@@ -30,6 +30,17 @@ from .utils import confined_key, file_storage_path, is_folder_filename, is_stora
 _log = logging.getLogger(__name__)
 
 
+def _as_bytes(fobj):
+    """`fobj`, with text encoded as UTF-8: storage stores bytes, and S3 storage
+    would send the characters of a text stream with the checksum of its bytes,
+    which the object store rejects as soon as one is not ASCII."""
+    stream = getattr(fobj, "file", fobj)
+    if not isinstance(stream, io.TextIOBase):
+        return fobj
+    stream.seek(0)
+    return ContentFile(stream.read().encode("utf-8"))
+
+
 def _size_in_bytes(fobj):
     """The size of `fobj` in bytes, if it can tell without being read, else
     None (and storage is asked once the file is stored). A text stream
@@ -586,6 +597,9 @@ class Manifest(PermissionMixin, models.Model):
         that fails once the object is stored removes it again, and leaves the
         instance with the file it had.
         """
+        encoded = _as_bytes(fobj)
+        if encoded is not fobj:
+            fobj, size_bytes = encoded, encoded.size
         fobj = self._with_content_type(fobj)
         previous = self.file.name if self.file else None
         # Never under the plain key (`generate_storage_path`), which is the
