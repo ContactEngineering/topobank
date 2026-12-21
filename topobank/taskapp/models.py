@@ -87,6 +87,13 @@ class TaskStateModel(models.Model):
     # original (now-stale) task_start_time.
     IN_FLIGHT_STATES = (PENDING, PENDING_DEPENDENCIES, STARTED)
 
+    # Whether a claim still ``PENDING`` past the hard time limit of
+    # `task_dispatch` can no longer run, so that the custodian may record it as
+    # failed (``custodian.fail_expired_claims``). True for rows dispatched with
+    # `run_task`, whose message `claim_started` refuses once the claim expired.
+    # A model dispatched by other tasks, which run late messages, sets it False.
+    PENDING_CLAIMS_EXPIRE = True
+
     # Fields `pending_state_values` sets when a task is submitted. `run_task`
     # (see `taskapp.utils`) writes them to the database itself; a caller only
     # needs to save them after `set_pending_state(autosave=False)`.

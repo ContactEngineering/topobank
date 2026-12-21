@@ -249,6 +249,12 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         related_name="+",
     )
 
+    # Dispatched by `schedule_workflow`, not `run_task`: a message that waited
+    # in a backlogged queue for hours still runs, so a pending row is only
+    # declared lost after `TOPOBANK_ANALYSIS_PENDING_HORIZON` (see
+    # `analysis.custodian`).
+    PENDING_CLAIMS_EXPIRE = False
+
     class Meta(TaskStateModel.Meta):
         indexes = [
             # Index on task_start_time for ordering recent results
