@@ -13,7 +13,7 @@ from django.apps import apps
 from django.contrib.admin.sites import site
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
-from django.db import DatabaseError, connection, transaction
+from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.utils import timezone
 
 from topobank.files.models import Manifest, ManifestSet
@@ -765,3 +765,122 @@ def test_a_stale_instance_does_not_undo_a_confirmation(folder):
     manifest = Manifest.objects.get(pk=manifest.pk)
     assert manifest.confirmed_at is not None
     assert manifest.read() == b"abc"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_force_insert_of_a_manifest_that_exists_fails_and_keeps_its_file(folder):
+    folder.save_json("a.json", {"v": 1})
+    manifest = Manifest.objects.get(folder=folder, filename="a.json")
+    old_name = manifest.file.name
+    stored = set(default_storage.listdir(folder_path := _directory(old_name))[0])
+    manifest.file = ContentFile(b'{"v": 2}', name="a.json")
+    with pytest.raises(IntegrityError):
+        manifest.save(force_insert=True)
+    assert not manifest._state.adding
+    assert not manifest.file._committed
+    manifest = Manifest.objects.get(pk=manifest.pk)
+    assert manifest.file.name == old_name
+    assert manifest.read() == b'{"v": 1}'
+    # Nothing is left behind of what was not inserted
+    assert set(default_storage.listdir(folder_path)[0]) == stored
+
+
+def _directory(name):
+    """The directory of the directory a file with a key of its own is in."""
+    return name.rsplit("/", 2)[0]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_new_instance_with_the_id_of_a_manifest_replaces_its_file(folder):
+    folder.save_json("a.json", {"v": 1})
+    existing = Manifest.objects.get(folder=folder, filename="a.json")
+    old_name = existing.file.name
+    manifest = Manifest(
+        id=existing.pk,
+        filename="b.json",
+        folder=folder,
+        permissions=folder.permissions,
+        kind="raw",
+        created_at=existing.created_at,
+        file=ContentFile(b'{"v": 2}', name="b.json"),
+    )
+    manifest.save()
+    assert not manifest._state.adding
+    assert Manifest.objects.filter(folder=folder).count() == 1
+    manifest = Manifest.objects.get(pk=existing.pk)
+    assert manifest.filename == "b.json"
+    assert manifest.file.name != old_name
+    assert manifest.read() == b'{"v": 2}'
+    # The file it had is deleted, not left behind without a reference
+    assert not default_storage.exists(old_name)
+
+
+@pytest.mark.django_db
+def test_a_foreign_key_named_by_its_column_is_written_with_the_file(folder):
+    folder.save_json("a.json", {"v": 1})
+    manifest = Manifest.objects.get(folder=folder, filename="a.json")
+    permissions = PermissionSet.objects.create()
+    manifest.permissions_id = permissions.pk
+    manifest.file = ContentFile(b'{"v": 2}', name="a.json")
+    manifest.save(update_fields=["file", "permissions_id"])
+    manifest = Manifest.objects.get(pk=manifest.pk)
+    assert manifest.permissions_id == permissions.pk
+    assert manifest.read() == b'{"v": 2}'
+
+
+@pytest.mark.django_db
+def test_deleting_a_manifest_locks_what_references_it_first(folder):
+    """The order in which deleting the row that references it takes the two
+    (a container, whose `post_delete` deletes its archive)."""
+    from django.test.utils import CaptureQueriesContext
+
+    folder.save_json("a.json", {"v": 1})
+    manifest = Manifest.objects.get(folder=folder, filename="a.json")
+    with CaptureQueriesContext(connection) as queries:
+        manifest.delete()
+    locks = [
+        q["sql"] for q in queries.captured_queries if "FOR " in q["sql"].upper()
+    ]
+    tables = [
+        relation.related_model._meta.db_table
+        for relation in Manifest._meta.related_objects
+    ]
+    assert tables, "nothing references a manifest"
+    assert len(locks) == len(tables) + 1
+    for table, sql in zip(tables, locks):
+        assert f'FROM "{table}"' in sql and "FOR NO KEY UPDATE" in sql
+    assert f'FROM "{Manifest._meta.db_table}"' in locks[-1]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_deleting_a_manifest_and_what_references_it_do_not_deadlock(folder):
+    """A container is deleted, and with it its archive, while the archive
+    is deleted: the second waits for the first, instead of each for the other."""
+    from topobank.manager.zip_model import ZipContainer
+
+    folder.save_json("a.zip", {"v": 1})
+    manifest = Manifest.objects.get(folder=folder, filename="a.zip")
+    container = ZipContainer.objects.create(
+        permissions=PermissionSet.objects.create(), manifest=manifest
+    )
+    Manifest.objects.filter(pk=manifest.pk).update(permissions=container.permissions)
+
+    def delete_manifest():
+        Manifest.objects.get(pk=manifest.pk).delete()
+
+    with transaction.atomic():
+        # The container's deletion holds the container...
+        ZipContainer.objects.select_for_update().get(pk=container.pk)
+        thread, errors = _in_thread(delete_manifest)
+        try:
+            # ...and the manifest's waits for it, without holding the manifest
+            _wait_for_a_lock_wait(thread)
+            Manifest.objects.select_for_update(nowait=True).get(pk=manifest.pk)
+            container.delete()
+        except BaseException:
+            transaction.set_rollback(True)
+            raise
+    thread.join(timeout=30)
+    assert not errors, errors
+    assert not Manifest.objects.filter(pk=manifest.pk).exists()
+    assert not ZipContainer.objects.filter(pk=container.pk).exists()

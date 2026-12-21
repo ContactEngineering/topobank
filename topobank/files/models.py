@@ -562,13 +562,30 @@ class Manifest(PermissionMixin, models.Model):
         saving fail, the instance is as it was: unsaved if it was new, and with
         the file still to store."""
         pk = self.pk
+        state_adding = self._state.adding
         using = kwargs.get("using") or router.db_for_write(Manifest, instance=self)
         update_fields = kwargs.pop("update_fields", None)
         content = file.file if hasattr(file, "file") else file
         name = os.path.basename(file.name or "") or None
         self.file = None
         try:
-            if adding:
+            # A row is inserted if asked to (`force_insert`, which fails on a
+            # row that exists, as it does without a file), or if the instance
+            # is new and no row has its id. A new instance with the id of a row
+            # updates that row, as Django has it, and replaces its file: saved
+            # without the file first, the row would lose the reference to the
+            # file to delete.
+            insert = bool(kwargs.get("force_insert")) or (
+                adding
+                and not (
+                    pk is not None
+                    and Manifest.objects.using(using).filter(pk=pk).exists()
+                )
+            )
+            if insert:
+                if pk is not None:
+                    # Not an update of a row that turned up meanwhile
+                    kwargs["force_insert"] = kwargs.get("force_insert") or True
                 with transaction.atomic(using=using):
                     super().save(*args, **kwargs)
                     self._store_replacing(
@@ -580,10 +597,11 @@ class Manifest(PermissionMixin, models.Model):
                     content, _size_in_bytes(file), confirm=False,
                     also=self._values_of(update_fields), filename=name, using=using,
                 )
+                self._state.adding = False
+                self._state.db = using
         except BaseException:
-            if adding:
-                self.pk = pk
-                self._state.adding = True
+            self.pk = pk
+            self._state.adding = state_adding
             self.file = file
             raise
 
@@ -596,7 +614,9 @@ class Manifest(PermissionMixin, models.Model):
             for field in self._meta.concrete_fields
             if not field.primary_key
             and field.name not in ("file", "updated_at")
-            and (fields is None or field.name in fields)
+            and (
+                fields is None or field.name in fields or field.attname in fields
+            )
         }
 
     def save_file(self, fobj, size_bytes=None, filename=None, update_fields=()):
