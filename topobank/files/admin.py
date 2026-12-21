@@ -17,7 +17,11 @@ class FileManifestAdmin(admin.ModelAdmin):
 
     def save_model(self, request, obj, form, change):
         if not change:
-            # A new manifest: no file of another can be clobbered
+            # A new manifest: no file of another can be clobbered. One added
+            # with a file is confirmed with it, as `confirmed_at` is not edited
+            # here and `confirm_upload` takes only a direct upload
+            if obj.file:
+                obj.confirmed_at = timezone.now()
             super().save_model(request, obj, form, change)
             return
         # Only what the form changed: the file loaded with the form may have

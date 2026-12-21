@@ -513,3 +513,142 @@ def test_a_failed_size_lookup_removes_what_was_stored(folder, mocker):
     assert stored and not default_storage.exists(stored[0])
     assert manifest.file.name == old_name
     assert Manifest.objects.get(pk=manifest.pk).file.name == old_name
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_file_assigned_to_a_manifest_is_stored_under_a_key_of_its_own(folder):
+    folder.save_json("a.json", {"v": 1})
+    manifest = Manifest.objects.get(folder=folder, filename="a.json")
+    old_name = manifest.file.name
+    manifest.file = ContentFile(b'{"v": 2}', name="a.json")
+    manifest.save()
+    manifest = Manifest.objects.get(pk=manifest.pk)
+    assert manifest.file.name not in (old_name, manifest.generate_storage_path())
+    assert manifest.read() == b'{"v": 2}'
+    assert manifest.size_bytes == len(b'{"v": 2}')
+    assert not default_storage.exists(old_name)
+
+
+@pytest.mark.django_db
+def test_a_manifest_inserted_with_its_id_stores_its_file_under_a_key_of_its_own(
+    folder,
+):
+    manifest = Manifest(
+        id=987654,
+        filename="a.txt",
+        folder=folder,
+        permissions=folder.permissions,
+        kind="raw",
+        file=ContentFile(b"abc", name="a.txt"),
+    )
+    manifest.save()
+    manifest = Manifest.objects.get(pk=987654)
+    assert manifest.file.name != manifest.generate_storage_path()
+    assert manifest.read() == b"abc"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_an_object_whose_commit_may_have_gone_through_is_kept(folder, mocker):
+    """When the connection is lost before the commit is acknowledged, the row
+    may reference the new object, which therefore stays in storage."""
+    from django.db import OperationalError
+
+    folder.save_json("a.json", {"v": 1})
+    manifest = Manifest.objects.get(folder=folder, filename="a.json")
+    commit = connection.commit
+
+    def commit_and_lose_the_connection():
+        commit()
+        raise OperationalError("connection lost")
+
+    mocker.patch.object(connection, "commit", side_effect=commit_and_lose_the_connection)
+    with pytest.raises(OperationalError):
+        manifest.save_file(ContentFile(b'{"v": 2}'))
+    mocker.stopall()
+    manifest = Manifest.objects.get(pk=manifest.pk)
+    assert manifest.read() == b'{"v": 2}'
+
+
+@pytest.mark.django_db
+def test_a_manifest_added_in_the_admin_with_a_file_is_valid(folder, rf, admin_user):
+    request = rf.post("/")
+    request.user = admin_user
+    manifest = Manifest(
+        filename="a.txt",
+        folder=folder,
+        permissions=folder.permissions,
+        kind="att",
+        file=ContentFile(b"abc", name="a.txt"),
+    )
+    site._registry[Manifest].save_model(
+        request, manifest, SimpleNamespace(changed_data=["file"]), change=False
+    )
+    assert [m.filename for m in folder.get_valid_files()] == ["a.txt"]
+
+
+class _Pipe(io.RawIOBase):
+    """A readable stream that cannot seek."""
+
+    def __init__(self, data):
+        self._data = io.BytesIO(data)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        return self._data.readinto(buffer)
+
+
+@pytest.mark.django_db
+def test_text_that_cannot_rewind_is_stored(folder):
+    from django.core.files.base import File
+
+    stream = io.TextIOWrapper(
+        io.BufferedReader(_Pipe("µm".encode("utf-8"))), encoding="utf-8"
+    )
+    assert not stream.seekable()
+    folder.save_file("a.txt", "der", File(stream))
+    manifest = Manifest.objects.get(folder=folder, filename="a.txt")
+    assert manifest.read() == "µm".encode("utf-8")
+    assert manifest.size_bytes == 3
+
+
+@pytest.mark.django_db
+def test_a_new_manifest_stores_its_file_under_the_name_of_the_file(folder):
+    """The importer names the manifest after the measurement: a display name,
+    which need not be one storage takes."""
+    from django.core.files.base import File
+
+    manifest = Manifest.objects.create(
+        filename="Sample 1/",
+        folder=folder,
+        permissions=folder.permissions,
+        kind="raw",
+        file=File(io.BytesIO(b"abc"), name="data/measurement.txt"),
+    )
+    manifest = Manifest.objects.get(pk=manifest.pk)
+    assert manifest.filename == "Sample 1/"
+    assert manifest.file.name.endswith("/measurement.txt")
+    assert manifest.read() == b"abc"
+
+
+@pytest.mark.django_db
+def test_a_failed_first_save_leaves_the_instance_as_it_was(folder, mocker):
+    manifest = Manifest(
+        filename="a.txt",
+        folder=folder,
+        permissions=folder.permissions,
+        kind="raw",
+        file=ContentFile(b"abc", name="a.txt"),
+    )
+    save = mocker.patch.object(
+        default_storage.__class__, "_save", side_effect=OSError("storage is down")
+    )
+    with pytest.raises(OSError):
+        manifest.save()
+    assert manifest.pk is None
+    assert manifest._state.adding
+    assert not manifest.file._committed
+    mocker.stop(save)
+    manifest.save()
+    assert Manifest.objects.get(pk=manifest.pk).read() == b"abc"

@@ -37,7 +37,11 @@ def _as_bytes(fobj):
     stream = getattr(fobj, "file", fobj)
     if not isinstance(stream, io.TextIOBase):
         return fobj
-    stream.seek(0)
+    try:
+        stream.seek(0)
+    except (AttributeError, OSError, ValueError):
+        # A stream that cannot rewind (a pipe) is read from where it is
+        pass
     return ContentFile(stream.read().encode("utf-8"))
 
 
@@ -509,28 +513,20 @@ class Manifest(PermissionMixin, models.Model):
             return file.read(*args, **kwargs)
 
     def save(self, *args, **kwargs):
-        created = self.pk is not None  # True on creation of the manifest
-        file = None
-        if not created and self.file and not self.file._committed:
-            # A new manifest with a file to store: the storage path needs the
-            # id, so the row is inserted first, and the file stored under a key
-            # of its own (`_store_replacing`) in the same transaction, so that
-            # the manifest is published with its file. It is confirmed as the
-            # caller set it.
-            file = self.file
-            self.file = None
-            with transaction.atomic():
-                super().save(*args, **kwargs)
-                self._store_replacing(
-                    file.file if hasattr(file, "file") else file,
-                    _size_in_bytes(file),
-                    confirm=False,
-                )
+        # A copy (`deepcopy`) is inserted with the state of the row it copies
+        adding = self._state.adding or self.pk is None
+        update_fields = kwargs.get("update_fields")
+        if (
+            self.file
+            and not self.file._committed
+            and (update_fields is None or "file" in update_fields)
+        ):
+            self._save_with_file(self.file, adding, *args, **kwargs)
             return
         super().save(*args, **kwargs)
         # We have no file but a file name; make sure no file with the same name already
         # exists at the targeted storage location
-        if not created and not self.file and self.filename:
+        if adding and not self.file and self.filename:
             # We just created this manifest and no file was passed on creation
             try:
                 storage_path = self.generate_storage_path()
@@ -550,6 +546,48 @@ class Manifest(PermissionMixin, models.Model):
                         f"at the storage path {storage_path}. Set "
                         f"DELETE_EXISTING_FILES to True to ignore this error."
                     )
+
+    def _save_with_file(self, file, adding, *args, **kwargs):
+        """Save the manifest with the file assigned to it, which is not stored
+        yet: under a key of its own (`_store_replacing`), never under the plain
+        key, which is the direct upload's. The row is saved first (a new one
+        needs its id for the key), without the file, and the file is stored in
+        the same transaction, so that the manifest is published with it. It is
+        confirmed as the caller set it. Should saving fail, the instance is as
+        it was: unsaved if it was new, and with the file still to store."""
+        pk = self.pk
+        update_fields = kwargs.pop("update_fields", None)
+        self.file = None
+        try:
+            with transaction.atomic(using=kwargs.get("using")):
+                if adding:
+                    super().save(*args, **kwargs)
+                else:
+                    if update_fields is None:
+                        update_fields = [
+                            field.name
+                            for field in self._meta.concrete_fields
+                            if not field.primary_key
+                        ]
+                    # The file is written with its key, under the row's lock
+                    update_fields = [name for name in update_fields if name != "file"]
+                    if update_fields:
+                        super().save(*args, update_fields=update_fields, **kwargs)
+                self._store_replacing(
+                    file.file if hasattr(file, "file") else file,
+                    _size_in_bytes(file),
+                    confirm=False,
+                    # A new manifest's file keeps its own name, as before keys
+                    # of their own: the filename may be a display name (the
+                    # importer's is the measurement's), not one storage takes
+                    filename=os.path.basename(file.name or "") if adding else None,
+                )
+        except BaseException:
+            if adding:
+                self.pk = pk
+                self._state.adding = True
+            self.file = file
+            raise
 
     def save_file(self, fobj, size_bytes=None):
         """Store `fobj` as this manifest's file, replacing the file it has.
@@ -575,7 +613,9 @@ class Manifest(PermissionMixin, models.Model):
         fobj.content_type = self.content_type or storage_content_type(self.filename)
         return fobj
 
-    def _store_replacing(self, fobj, size_bytes, confirm=True, also=None):
+    def _store_replacing(
+        self, fobj, size_bytes, confirm=True, also=None, filename=None
+    ):
         """Store `fobj` as the file, and delete the file it replaces.
 
         `confirm` confirms the manifest with the file; `also` are further
@@ -605,10 +645,14 @@ class Manifest(PermissionMixin, models.Model):
         # Never under the plain key (`generate_storage_path`), which is the
         # direct upload's: `confirm_upload` would take an object a rolled-back
         # write left there for the upload, and serve its bytes
-        self.file.save(self._replacement_name(), fobj, save=False)
+        self.file.save(self._replacement_name(filename), fobj, save=False)
         name = self.file.name
         now = timezone.now()
         confirmed_at = now if confirm else self.confirmed_at
+        # Whether leaving the block below commits: once a commit is attempted,
+        # a failure does not tell whether the row references the object
+        commits = not transaction.get_connection().in_atomic_block
+        committing = False
         try:
             if size_bytes is None:
                 # What storage holds, for a size the content did not tell
@@ -631,23 +675,33 @@ class Manifest(PermissionMixin, models.Model):
                 )
                 if current and current != name:
                     transaction.on_commit(lambda: _delete_from_storage({current}))
+                committing = commits
         except BaseException:
-            # Not published (also when the manifest was deleted while the file
-            # was stored): nothing references the object, and the instance
-            # keeps the file it had
-            _delete_from_storage({name})
+            if committing:
+                # The commit may have gone through (the connection was lost
+                # before it was acknowledged): the object stays, as the row
+                # may reference it
+                _log.warning(
+                    "Storing %s for manifest %s: outcome of the commit unknown, "
+                    "the object is kept", name, self.pk,
+                )
+            else:
+                # Not published (also when the manifest was deleted while the
+                # file was stored): nothing references the object
+                _delete_from_storage({name})
+            # The instance keeps the file it had
             self.file.name = previous
             raise
         self.confirmed_at = confirmed_at
         self.updated_at = now
         self.size_bytes = size_bytes
 
-    def _replacement_name(self):
+    def _replacement_name(self, filename=None):
         """The name under which a file the application stores for this manifest
-        is stored: its filename in a directory no other write uses. Only the
-        storage key changes; the filename of the manifest, and the name a
-        download gets, stay."""
-        return f"{secrets.token_hex(8)}/{self.filename}"
+        is stored: its filename (or `filename`) in a directory no other write
+        uses. Only the storage key changes; the filename of the manifest
+        stays."""
+        return f"{secrets.token_hex(8)}/{filename or self.filename}"
 
     def deepcopy(self, permissions=None):
         copy = Manifest.objects.get(pk=self.pk)
