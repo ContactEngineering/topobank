@@ -134,6 +134,16 @@ def test_info_text_asks_for_citation_of_dois():
 
 
 @pytest.mark.django_db
+def test_info_text_cites_known_papers_in_full():
+    analysis = TopographyAnalysisFactory(dois=["10.1088/2051-672X/aa51f8"])
+    info = result_info_text(analysis)
+    assert (
+        "- T. D. B. Jacobs, T. Junge, L. Pastewka, Surf. Topogr.: Metrol. Prop. 5, "
+        "013001 (2017), https://doi.org/10.1088/2051-672X/aa51f8\n"
+    ) in info
+
+
+@pytest.mark.django_db
 def test_info_text_without_configuration():
     analysis = TopographyAnalysisFactory(configuration=None)
     assert "Please recalculate" in result_info_text(analysis)

@@ -17,6 +17,8 @@ import zipfile
 
 from django.utils.text import slugify
 
+from .references import cite
+
 _log = logging.getLogger(__name__)
 
 #: Directories inside a result folder that hold display-only artifacts and are
@@ -129,7 +131,7 @@ def result_info_text(result) -> str:
     if result.dois:
         s += "\nIF YOU USE THIS DATA IN A PUBLICATION, PLEASE CITE THE FOLLOWING PAPERS:\n"
         for doi in result.dois:
-            s += f"- {doi}\n"
+            s += f"- {cite(doi)}\n"
 
     return s
 
