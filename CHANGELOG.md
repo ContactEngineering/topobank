@@ -16,6 +16,12 @@ trailing period.
 
 <!-- towncrier release notes start -->
 
+# 1.77.1 (2026-12-22)
+
+- PERF: The migration that gives results of old analyses a folder lists their
+  files in parallel and resumes if interrupted; with many such results it took
+  hours (#1517)
+
 # 1.77.0 (2026-12-22)
 
 - API: The result of a workflow is kept, queryable, in
