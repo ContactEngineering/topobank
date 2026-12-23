@@ -164,7 +164,8 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
     # `folder`, which the result names. Written with the file; null while there
     # is no result, if the file is larger than `RESULT_DATA_MAX_BYTES`, and for
     # results from before this field until they are first read (see `result`).
-    # `NaN` and `Infinity` are stored as the strings of the same name.
+    # `NaN` and `Infinity`, which result files written before non-finite
+    # numbers were written as null hold, are stored as the strings of the same name.
     result_data = models.JSONField(null=True, blank=True)
 
     # Size of the result file in bytes, if known. A result without `result_data`
@@ -478,8 +479,9 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         `result_data`, if it is small enough, and its size in `result_size`.
         Does not save. Returns whether it is kept.
 
-        The database stores standard JSON only, while a result file may hold
-        `NaN` or `Infinity`: those are kept as strings, which `result` turns
+        The database stores standard JSON only, while an older result file
+        may hold `NaN` or `Infinity` (a newer one has null in their place):
+        those are kept as strings, which `result` turns
         back into floats. A result file from before the key `file` has its
         `__external__` keys renamed.
         """
