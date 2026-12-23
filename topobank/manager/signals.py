@@ -6,7 +6,7 @@ from django.dispatch import receiver
 from notifications.models import Notification
 
 from ..authorization import get_permission_model
-from ..files.models import Manifest, upload_confirmed
+from ..files.models import Manifest, lock_manifests, upload_confirmed
 from .models import Surface, Topography
 from .zip_model import ZipContainer
 
@@ -103,6 +103,19 @@ def update_search_vector_on_topography_tags_change(
 ):
     if action in ("post_add", "post_remove", "post_clear") and not reverse:
         _update_parent_search_vector(instance)
+
+
+@receiver(pre_delete, sender=ZipContainer)
+def pre_delete_zip_container(sender, instance, using, **kwargs):
+    """Lock the archive before the container's row is deleted: the order in
+    which deleting the archive takes the two (see `lock_manifests`). The
+    archive the row references, which a stale instance need not know."""
+    lock_manifests(
+        ZipContainer._base_manager.using(using)
+        .filter(pk=instance.pk)
+        .values("manifest_id"),
+        using,
+    )
 
 
 @receiver(post_delete, sender=ZipContainer)

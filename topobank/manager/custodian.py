@@ -1,10 +1,11 @@
 import logging
 
 from django.conf import settings
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from topobank.files.models import Manifest
+from topobank.files.models import Manifest, lock_manifests
 
 from ..taskapp.celeryapp import app
 from ..taskapp.utils import custodian_deadline, delete_tolerating_restrict
@@ -34,7 +35,11 @@ def periodic_cleanup():
         _log.info(
             f"Custodian: Deleting {q.count()} temporary ZIP containers."
         )
-        q.delete()
+        with transaction.atomic():
+            # The archives of all of them first, in one order (see
+            # `lock_manifests`)
+            lock_manifests(q.values("manifest_id"))
+            q.delete()
 
     # An upload that arrived but whose notification was lost is confirmed and
     # processed rather than deleted with the uploads that never arrived
@@ -55,11 +60,16 @@ def periodic_cleanup():
         pk__in=[manifest.pk for manifest in swept.missing],
         confirmed_at__isnull=True,
     )
-    if q.count() > 0:
-        _log.info(
-            f"Custodian: Deleting {q.count()} unlinked Manifests."
+    with transaction.atomic():
+        # Locked, and only those that are still without a file then: an upload
+        # confirmed since the sweep looked keeps its manifest, and its file,
+        # which deleting the manifest removes
+        pks = list(
+            q.select_for_update().order_by("pk").values_list("pk", flat=True)
         )
-        q.delete()
+        if pks:
+            _log.info(f"Custodian: Deleting {len(pks)} unlinked Manifests.")
+            Manifest.objects.filter(pk__in=pks).delete()
 
     # The purges share one time budget; whatever they do not reach is picked
     # up by the next run. A downstream RESTRICT or PROTECT (e.g. sds-api's

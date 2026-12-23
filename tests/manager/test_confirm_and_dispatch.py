@@ -329,7 +329,10 @@ def test_a_confirmed_manifest_that_lost_its_file_is_confirmed_again(broker):
     topo = Topography1DFactory()
     manifest = Manifest.objects.get(pk=topo.datafile_id)
     confirmed_at = manifest.confirmed_at
-    path = manifest.file.name
+    # Where a direct upload is, and `confirm_upload` looks for it (the
+    # factory stores the file as the application does, under a key of its own)
+    path = manifest.generate_storage_path()
+    default_storage.save(path, ContentFile(manifest.read()))
     Manifest.objects.filter(pk=manifest.pk).update(file=None)
     manifest.refresh_from_db()
 
@@ -341,9 +344,13 @@ def test_a_confirmed_manifest_that_lost_its_file_is_confirmed_again(broker):
 
 
 @pytest.mark.django_db(transaction=True)
-def test_a_failed_replacement_leaves_no_reference_to_the_deleted_file(broker):
+def test_a_failed_replacement_leaves_the_old_file(broker):
+    """The replacement is stored before the old file is touched: when storing
+    fails, the manifest still has its file, and the file is still there."""
     topo = Topography1DFactory()
     manifest = Manifest.objects.get(pk=topo.datafile_id)
+    old_name = manifest.file.name
+    old_contents = manifest.read()
 
     with mock.patch.object(
         type(manifest.file), "save", side_effect=OSError("storage unavailable")
@@ -352,10 +359,9 @@ def test_a_failed_replacement_leaves_no_reference_to_the_deleted_file(broker):
             manifest.save_file(ContentFile(b"new contents"))
 
     stored = Manifest.objects.get(pk=manifest.pk)
-    assert not stored.file
-    assert not stored.exists()
-    with pytest.raises(OSError):
-        stored.read()
+    assert stored.file.name == old_name
+    assert stored.exists()
+    assert stored.read() == old_contents
 
 
 @pytest.mark.django_db(transaction=True)
