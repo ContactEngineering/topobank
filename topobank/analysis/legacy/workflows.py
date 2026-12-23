@@ -375,6 +375,37 @@ class WorkflowImplementation:
         """
         return get_outputs_schema(getattr(cls, "Outputs", None))
 
+    @classmethod
+    def download_layout(cls, result, filenames):
+        """
+        How the files of `result` appear in a downloaded archive (see
+        `topobank.analysis.export_zip`).
+
+        A workflow overrides this to present its files differently from how
+        they are stored, e.g. to rename or renumber them, without touching
+        storage.
+
+        Parameters
+        ----------
+        result : topobank.analysis.models.WorkflowResult
+            The result being bundled.
+        filenames : list of str
+            The names of the files of `result` that go into the archive,
+            relative to its folder.
+
+        Returns
+        -------
+        dict
+            Maps a stored filename to `(archive filename, content)`: `content`
+            is None to copy the stored file, or bytes to write instead of it.
+            Files not in the mapping are copied under their stored names. The
+            default changes nothing. Archive filenames are relative paths
+            within the result's directory (no ``..``, no leading ``/``), and
+            no two files may share one; a layout that does not keep to this,
+            or raises, is ignored and the files are bundled as stored.
+        """
+        return {}
+
     def get_implementation(self, model_class):
         """Returns the implementation function for a specific subject model"""
         try:

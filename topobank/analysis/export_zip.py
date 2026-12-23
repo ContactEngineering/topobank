@@ -14,6 +14,7 @@ import logging
 import os.path
 import shutil
 import zipfile
+from collections.abc import Mapping
 
 from django.utils.text import slugify
 
@@ -24,6 +25,9 @@ _log = logging.getLogger(__name__)
 #: web viewer from data that is also present in the archived NetCDF files;
 #: including them would add thousands of small files per result.
 EXCLUDED_DIRECTORIES = ["dzi"]
+
+#: The description of a result the exporter writes into its directory
+INFO_FILENAME = "info.txt"
 
 README = """\
 Contents of this ZIP archive
@@ -174,6 +178,84 @@ def _is_excluded(filename: str) -> bool:
     return any(part in EXCLUDED_DIRECTORIES for part in filename.split("/")[:-1])
 
 
+def _is_safe_archive_name(name) -> bool:
+    """Whether `name` is a relative path that stays in the result's directory."""
+    # `zipfile` cuts a name at a NUL, which would let it collide unseen
+    if not isinstance(name, str) or not name or "\\" in name or "\x00" in name:
+        return False
+    parts = name.split("/")
+    return not name.startswith("/") and all(
+        part not in ("", ".", "..") for part in parts
+    )
+
+
+def _validated_layout(layout, filenames) -> dict:
+    """`layout` as `_download_layout` returns it: entries for `filenames` only,
+    each `(archive filename, content)`. Raises `ValueError` where the layout
+    does not keep to `WorkflowImplementation.download_layout`."""
+    if layout is None:
+        return {}
+    if not isinstance(layout, Mapping):
+        raise ValueError(f"The layout is a {type(layout).__name__}, not a mapping.")
+    stored = set(filenames)
+    validated = {}
+    for filename, entry in layout.items():
+        if filename not in stored:
+            # Not a file of this archive: nothing to lay out
+            continue
+        if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+            raise ValueError(
+                f"The layout of '{filename}' is not an (archive filename, "
+                "content) pair."
+            )
+        name, content = entry
+        if not _is_safe_archive_name(name):
+            raise ValueError(
+                f"The archive filename {name!r} of '{filename}' is not a "
+                "relative path within the result's directory."
+            )
+        if content is not None and not isinstance(content, (bytes, bytearray)):
+            raise ValueError(
+                f"The content of '{filename}' is a {type(content).__name__}, "
+                "not bytes or None."
+            )
+        validated[filename] = (name, content)
+    if not validated:
+        return validated
+    # No two files under one name, where one would hide the other, and none
+    # under the name of the description the exporter writes itself
+    names = [validated.get(filename, (filename,))[0] for filename in filenames]
+    names.append(INFO_FILENAME)
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise ValueError(
+            f"The layout puts several files under {', '.join(duplicates)}."
+        )
+    return validated
+
+
+def _download_layout(result, filenames) -> dict:
+    """The workflow's layout of the files of `result` in the archive (see
+    `WorkflowImplementation.download_layout`), validated. A workflow whose
+    layout fails, or does not keep to that contract, has its files bundled as
+    stored rather than failing the archive."""
+    implementation = result.implementation
+    if implementation is None:
+        return {}
+    try:
+        return _validated_layout(
+            implementation.download_layout(result, filenames), filenames
+        )
+    except Exception:
+        _log.warning(
+            "Cannot lay out the files of workflow result %s for download; "
+            "bundling them as stored.",
+            result.id,
+            exc_info=True,
+        )
+        return {}
+
+
 def export_results_zip(fobj, results, progress_recorder=None):
     """
     Write a ZIP archive containing the result files of the given workflow
@@ -223,7 +305,10 @@ def export_results_zip(fobj, results, progress_recorder=None):
     with zipfile.ZipFile(fobj, mode="w", compression=zipfile.ZIP_DEFLATED) as zip_file:
         for directory_name, result, manifests in bundles:
             zip_file.writestr(
-                os.path.join(directory_name, "info.txt"), result_info_text(result)
+                os.path.join(directory_name, INFO_FILENAME), result_info_text(result)
+            )
+            layout = _download_layout(
+                result, [manifest.filename for manifest in manifests]
             )
 
             for manifest in manifests:
@@ -232,10 +317,17 @@ def export_results_zip(fobj, results, progress_recorder=None):
                     progress_recorder.set_progress(
                         step, nb_steps, message=f"Bundling '{result.subject.name}'"
                     )
+                filename, content = layout.get(
+                    manifest.filename, (manifest.filename, None)
+                )
+                if content is not None:
+                    # The workflow presents this file differently from storage
+                    zip_file.writestr(os.path.join(directory_name, filename), content)
+                    continue
                 try:
                     with manifest.open(mode="rb") as source:
                         with zip_file.open(
-                            os.path.join(directory_name, manifest.filename), mode="w"
+                            os.path.join(directory_name, filename), mode="w"
                         ) as destination:
                             shutil.copyfileobj(source, destination)
                 except (OSError, ValueError) as exc:
@@ -248,7 +340,7 @@ def export_results_zip(fobj, results, progress_recorder=None):
                         exc,
                     )
                     zip_file.writestr(
-                        os.path.join(directory_name, f"{manifest.filename}-error.txt"),
+                        os.path.join(directory_name, f"{filename}-error.txt"),
                         f"Cannot store file {manifest.filename} in this archive, "
                         f"reason: {exc}\n",
                     )
