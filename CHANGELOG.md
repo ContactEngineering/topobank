@@ -16,6 +16,10 @@ trailing period.
 
 <!-- towncrier release notes start -->
 
+# 1.77.2 (23Dec26)
+
+- CI: New commits are checked for passwords, keys and tokens (#1519)
+
 # 1.77.1 (2026-12-22)
 
 - PERF: The migration that gives results of old analyses a folder lists their
