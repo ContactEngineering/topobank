@@ -13,7 +13,13 @@ from unittest import mock
 import pytest
 import yaml
 from django.core.files.base import ContentFile
-from django.db import DatabaseError, OperationalError, connection, connections
+from django.db import (
+    DatabaseError,
+    OperationalError,
+    connection,
+    connections,
+    transaction,
+)
 from notifications.models import Notification
 from topobank_file_processing.files import SQUEEZED_FILENAME
 
@@ -23,6 +29,7 @@ from topobank.manager.export_zip import export_container_zip
 from topobank.manager import import_zip
 from topobank.manager.import_zip import import_container_zip, load_container_metadata
 from topobank.manager.models import Surface, Tag, Topography
+from topobank.manager.storage import delete_keys
 from topobank.testing.factories import (
     PropertyFactory,
     SurfaceFactory,
@@ -901,6 +908,45 @@ def test_a_failure_while_storing_leaves_no_files_in_storage():
     assert not Surface.objects.filter(description__contains="Imported").exists()
     # The attachment was stored, so the test checks what it means to
     assert stored
+    assert _listing(storage) - before == set()
+
+
+@pytest.mark.django_db
+def test_stored_keys_lists_every_file_the_import_stores():
+    # The measurement's data file and both attachments, as storage names them
+    filename = _container_with_attachments(
+        [("a.txt", b"a" * 100)], topo_attachments=[("b.txt", b"b" * 100)]
+    )
+    stored, storage, patch = _stored_names()
+    stored_keys = []
+    try:
+        with patch, zipfile.ZipFile(filename, mode="r") as zf:
+            import_container_zip(zf, UserFactory(), stored_keys=stored_keys)
+    finally:
+        os.remove(filename)
+    assert len(stored) == 3
+    assert sorted(stored_keys) == sorted(stored)
+
+
+@pytest.mark.django_db
+def test_stored_keys_let_a_caller_remove_the_files_when_it_rolls_back():
+    # A caller whose own transaction goes on after the import, and fails: the
+    # rows are rolled back, and with the keys it can remove their files without
+    # asking the database, which may no longer answer
+    filename = _container_with_attachments([("a.txt", b"a" * 100)])
+    storage = Manifest._meta.get_field("file").storage
+    before = _listing(storage)
+    stored_keys = []
+    try:
+        with pytest.raises(RuntimeError, match="after the import"):
+            with transaction.atomic(), zipfile.ZipFile(filename, mode="r") as zf:
+                import_container_zip(zf, UserFactory(), stored_keys=stored_keys)
+                raise RuntimeError("the caller fails after the import")
+    finally:
+        os.remove(filename)
+    assert not Surface.objects.filter(description__contains="Imported").exists()
+    assert len(stored_keys) == 2
+    delete_keys(storage, stored_keys)
     assert _listing(storage) - before == set()
 
 
