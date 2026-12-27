@@ -24,7 +24,13 @@ from ..authorization.mixins import PermissionMixin
 from ..authorization.models import AuthorizedManager
 from ..supplib.json import ExtendedJSONEncoder
 from .missing import missing_file_guard
-from .utils import confined_key, file_storage_path, is_folder_filename, is_storage_key
+from .utils import (
+    USER_UPLOAD_KINDS,
+    confined_key,
+    file_storage_path,
+    is_folder_filename,
+    is_storage_key,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -329,6 +335,11 @@ class Manifest(PermissionMixin, models.Model):
         read it back, so `confirmed_at` is never overwritten. The caller that
         confirms sends `upload_confirmed` in the same transaction.
 
+        A file a user uploaded that is larger than the ceiling for its kind
+        (`upload.max_upload_bytes`) is not confirmed but deleted: an upload that
+        storage itself could not hold to the ceiling, such as a presigned PUT,
+        is held to it here.
+
         Returns whether the manifest has a file. Unlike `exists`, which only
         checks the manifest, this looks in storage. Storage that cannot be asked
         (unreachable, or refusing) leaves the upload unconfirmed, as a missing
@@ -376,6 +387,28 @@ class Manifest(PermissionMixin, models.Model):
                 exc,
             )
             return False
+        if self.kind in USER_UPLOAD_KINDS:
+            from .upload import max_upload_bytes
+
+            max_bytes = max_upload_bytes(self.kind)
+            if size_bytes > max_bytes:
+                _log.warning(
+                    "Upload for manifest %s at '%s' has %d bytes, more than the "
+                    "%d allowed; deleting it instead of confirming it.",
+                    self.id,
+                    storage_path,
+                    size_bytes,
+                    max_bytes,
+                )
+                try:
+                    default_storage.delete(storage_path)
+                except Exception as exc:
+                    _log.warning(
+                        "Could not delete the oversized upload at '%s': %s",
+                        storage_path,
+                        exc,
+                    )
+                return False
         _log.debug("...found file, updating manifest.")
         now = timezone.now()
         previous = (self.file, self.size_bytes, self.confirmed_at)
