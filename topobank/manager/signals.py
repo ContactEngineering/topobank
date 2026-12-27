@@ -121,12 +121,16 @@ def update_search_vector_on_topography_tags_change(
     sender, instance, action, reverse, **kwargs
 ):
     if action in ("post_add", "post_remove", "post_clear") and not reverse:
-        _update_parent_search_vector(instance)
-        # So does tagging one. The tags are stored by the measurement's id,
-        # so the dataset is the one the row is in
-        Surface.measurements_modified(
-            _stored_surface_id(instance) or instance.surface_id
-        )
+        # The tags are stored by the measurement's id, so the dataset they
+        # are searched in, and that tagging modifies, is the one the row is
+        # in. Only that one is written: an instance loaded before a move
+        # still carries the dataset it left, and locking that one first and
+        # then this one could deadlock with a move the other way
+        surface_id = _stored_surface_id(instance) or instance.surface_id
+        surface = Surface.all_objects.filter(pk=surface_id).first()
+        if surface is not None:
+            surface.update_search_vector()
+            Surface.measurements_modified(surface_id)
 
 
 @receiver(post_delete, sender=ZipContainer)
