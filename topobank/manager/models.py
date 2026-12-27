@@ -2320,6 +2320,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
 
         `data_version` is the version of the data the files were computed for,
         if known (see `_derived_version_after`).
+
+        Returns whether the files were swapped in: False where they were
+        deleted because the measurement is gone or was dispatched again.
         """
         derived_ids = list(self._DERIVED_COLUMNS)
         previous = {attname: getattr(self, attname) for attname in derived_ids}
@@ -2362,8 +2365,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                     setattr(self, attname, row[attname])
             if writer is not None:
                 writer.delete()
-            return
+            return False
         transaction.on_commit(lambda: _delete_all(retired))
+        return True
 
     def _derived(self, name):
         """The derived manifest or folder in field `name`, or None.
@@ -2422,8 +2426,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             # Not for this kind of measurement
             return False
         # A failure to save is no failure to generate: the previous file stays
-        self._attach_written(name, writer, entry, data_version=data_version)
-        return True
+        return self._attach_written(name, writer, entry, data_version=data_version)
 
     def make_thumbnail(self, none_on_error=True, st_topo=None):
         """Renew the thumbnail.
@@ -2454,8 +2457,10 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         Returns
         -------
         bool
-            Whether a pyramid was written: not for a kind of measurement the
-            step does not apply to, or in a deployment that does not run it.
+            Whether a pyramid was written and is the measurement's now: not for
+            a kind of measurement the step does not apply to, in a deployment
+            that does not run it, or where the measurement was deleted or
+            dispatched for processing meanwhile.
 
         Raises
         ------

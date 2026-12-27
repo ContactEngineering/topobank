@@ -11,13 +11,8 @@ from topobank.manager.reprocessing import configured_steps
 STEP = "pyramid"
 
 
-def measurements_without_pyramid(published=False, surfaces=None, force=False):
-    """The measurements the pyramid step applies to that have no height pyramid
-    of its current version, or all it applies to with `force`.
-
-    A measurement has one if the step is recorded as having written it and the
-    file is in its derived folder: a file that was lost counts as missing,
-    whatever the record says.
+def _maps(published=False, surfaces=None):
+    """The measurements the pyramid step applies to, and the step's version.
 
     Only measurements with complete metadata count, as for
     `reprocessing.outdated_topographies`. With `published`, only those of
@@ -40,14 +35,6 @@ def measurements_without_pyramid(published=False, surfaces=None, force=False):
         size_x__isnull=False,
         unit__isnull=False,
     )
-    if not force:
-        written = ProcessingStepRecord.objects.filter(
-            topography=OuterRef("pk"), name=STEP, version=version, succeeded=True
-        )
-        stored = Manifest.objects.filter(
-            folder_id=OuterRef("derived_id"), filename=PYRAMID_FILENAME
-        )
-        queryset = queryset.exclude(Exists(written) & Exists(stored))
     if surfaces:
         queryset = queryset.filter(surface_id__in=surfaces)
     if published:
@@ -57,7 +44,45 @@ def measurements_without_pyramid(published=False, surfaces=None, force=False):
             raise CommandError(
                 "--published needs the publication plugin, which is not installed."
             ) from exc
+    return queryset, version
+
+
+def measurements_without_pyramid(published=False, surfaces=None, force=False):
+    """The measurements the pyramid step applies to that have no height pyramid
+    of its current version, or all it applies to with `force`.
+
+    A measurement has one if the step is recorded as having written it and its
+    derived folder lists the file: a file that is no longer listed counts as
+    missing, whatever the record says. Whether a listed file is still in
+    storage is for `measurements_with_lost_pyramid` to tell.
+    """
+    queryset, version = _maps(published=published, surfaces=surfaces)
+    if not force:
+        written = ProcessingStepRecord.objects.filter(
+            topography=OuterRef("pk"), name=STEP, version=version, succeeded=True
+        )
+        stored = Manifest.objects.filter(
+            folder_id=OuterRef("derived_id"), filename=PYRAMID_FILENAME
+        )
+        queryset = queryset.exclude(Exists(written) & Exists(stored))
     return queryset
+
+
+def measurements_with_lost_pyramid(published=False, surfaces=None):
+    """The ids of the measurements whose derived folder lists a pyramid that
+    is not in storage. Asks storage about each file, which takes a request per
+    measurement on an object store."""
+    queryset, _ = _maps(published=published, surfaces=surfaces)
+    manifests = Manifest.objects.filter(
+        folder_id__in=queryset.values("derived_id"), filename=PYRAMID_FILENAME
+    )
+    topographies = dict(queryset.values_list("derived_id", "pk"))
+    lost = []
+    for manifest in manifests.iterator():
+        name = manifest.file.name if manifest.file else None
+        if not name or not manifest.file.storage.exists(name):
+            lost.append(topographies[manifest.folder_id])
+    return sorted(lost)
 
 
 class Command(BaseCommand):
@@ -97,6 +122,12 @@ class Command(BaseCommand):
             help="Write at most this many pyramids.",
         )
         parser.add_argument(
+            "--check-storage",
+            action="store_true",
+            help="Also write the pyramid where the file is recorded but no "
+            "longer in storage. Asks storage about every pyramid.",
+        )
+        parser.add_argument(
             "--force",
             action="store_true",
             help="Also write the pyramid of measurements that have a current one.",
@@ -110,24 +141,35 @@ class Command(BaseCommand):
         dry_run=False,
         limit=None,
         force=False,
+        check_storage=False,
         **options,
     ):
         queryset = measurements_without_pyramid(
             published=published, surfaces=surfaces, force=force
-        ).order_by("pk")
-        total = queryset.count()
+        )
+        # The ids first: writing a pyramid takes the measurement out of the query
+        pks = set(queryset.values_list("pk", flat=True))
+        total = len(pks)
         self.stdout.write(
             f"{total} measurement(s) "
             + ("to write the pyramid of." if force else "have no current pyramid.")
         )
+        if check_storage and not force:
+            lost = set(
+                measurements_with_lost_pyramid(published=published, surfaces=surfaces)
+            )
+            self.stdout.write(
+                f"{len(lost - pks)} more have a pyramid that is not in storage."
+            )
+            pks |= lost
         if dry_run:
             return
+        pks = sorted(pks)
         if limit is not None:
-            queryset = queryset[:limit]
+            pks = pks[:limit]
         written = skipped = 0
         failed = []
-        # The ids first: writing a pyramid takes the measurement out of the query
-        for pk in list(queryset.values_list("pk", flat=True)):
+        for pk in pks:
             topography = Topography.objects.filter(pk=pk).first()
             if topography is None:
                 # Deleted meanwhile
@@ -143,7 +185,8 @@ class Command(BaseCommand):
                     f"Measurement {pk} ({topography.name}) of dataset "
                     f"{topography.surface_id}: {exc}"
                 )
-        summary = f"Wrote {written} pyramid(s); {skipped} not applicable; {len(failed)} failed."
+        # Skipped: deleted or dispatched for processing meanwhile
+        summary = f"Wrote {written} pyramid(s); {skipped} skipped; {len(failed)} failed."
         if failed:
             self.stdout.write(self.style.WARNING(summary))
             self.stdout.write("Failed: " + ", ".join(str(pk) for pk in failed))

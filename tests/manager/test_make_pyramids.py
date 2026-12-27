@@ -65,7 +65,7 @@ def test_writes_the_pyramid_and_keeps_the_other_files():
     out, err = _run()
 
     assert "1 measurement(s) have no current pyramid" in out
-    assert "Wrote 1 pyramid(s); 0 not applicable; 0 failed." in out
+    assert "Wrote 1 pyramid(s); 0 skipped; 0 failed." in out
     assert err == ""
     assert _derived(topo, PYRAMID) is not None
     assert _derived(topo, SQUEEZED_FILENAME).file.name == squeezed
@@ -106,6 +106,43 @@ def test_a_pyramid_that_was_lost_is_written_again():
 
     assert "Wrote 1 pyramid(s)" in out
     assert _derived(topo, PYRAMID) is not None
+
+
+@pytest.mark.django_db
+def test_a_pyramid_that_is_gone_from_storage_is_found_on_request():
+    """The step is recorded as done and the folder lists the file, but storage
+    does not have it."""
+    topo = Topography2DFactory()
+    kept = Topography2DFactory()
+    untouched = _derived(kept, PYRAMID).file.name
+    manifest = _derived(topo, PYRAMID)
+    manifest.file.storage.delete(manifest.file.name)
+
+    out, _ = _run()
+    assert "Wrote 0 pyramid(s)" in out
+
+    out, _ = _run("--check-storage", "--dry-run")
+    assert "0 measurement(s) have no current pyramid" in out
+    assert "1 more have a pyramid that is not in storage" in out
+
+    out, _ = _run("--check-storage")
+    assert "Wrote 1 pyramid(s)" in out
+    written = _derived(topo, PYRAMID)
+    assert written.file.storage.exists(written.file.name)
+    assert _derived(kept, PYRAMID).file.name == untouched
+
+
+@pytest.mark.django_db
+def test_a_pyramid_that_is_discarded_does_not_count_as_written():
+    """Processing was dispatched again while the pyramid was written."""
+    topo = _without_pyramid()
+
+    with mock.patch.object(Topography, "is_current_task_run", return_value=False):
+        assert _fresh(topo).make_pyramid() is False
+        out, _ = _run()
+
+    assert "Wrote 0 pyramid(s); 1 skipped; 0 failed." in out
+    assert _derived(topo, PYRAMID) is None
 
 
 @pytest.mark.django_db
@@ -177,7 +214,7 @@ def test_a_failure_is_reported_and_the_others_go_on():
     with mock.patch.object(Topography, "_write_derived", fail_for_one):
         out, err = _run()
 
-    assert "Wrote 1 pyramid(s); 0 not applicable; 1 failed." in out
+    assert "Wrote 1 pyramid(s); 0 skipped; 1 failed." in out
     assert f"Failed: {broken.pk}" in out
     assert f"Measurement {broken.pk}" in err and "no heights" in err
     assert _derived(fine, PYRAMID) is not None
