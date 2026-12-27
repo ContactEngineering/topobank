@@ -528,6 +528,73 @@ def test_a_returned_result_that_is_not_recorded_leaves_no_files(
     assert Manifest.objects.count() == nb_manifests
 
 
+@pytest.mark.django_db
+def test_a_failure_to_save_a_result_does_not_record_the_result(
+    two_topos, test_workflow, mocker
+):
+    """If saving a successful run fails, the failure is recorded without the
+    returned result, whose files are deleted."""
+    analysis = _pending_analysis(Topography.objects.first(), "topobank.testing.test")
+    before = {"name": "Before"}
+    WorkflowResult.objects.filter(pk=analysis.pk).update(
+        result_data=before, result_size=18
+    )
+    mocker.patch.object(
+        test_workflow.implementation,
+        "topography_implementation",
+        lambda self, analysis: {"name": "Returned", "series": []},
+    )
+    save = WorkflowResult.save
+
+    def failing_save(self, *args, **kwargs):
+        if self.task_state == WorkflowResult.SUCCESS:
+            raise RuntimeError("no")
+        return save(self, *args, **kwargs)
+
+    mocker.patch.object(WorkflowResult, "save", failing_save)
+
+    execute_workflow.apply(args=(analysis.id,))
+
+    analysis.refresh_from_db()
+    assert analysis.task_state == WorkflowResult.FAILURE
+    assert analysis.task_error == "no"
+    assert analysis.result_data == before
+    assert analysis.result_size == 18
+
+
+@pytest.mark.django_db
+def test_a_run_superseded_as_it_ends_does_not_end_the_new_run(
+    two_topos, test_workflow, mocker
+):
+    """A resubmission can take the row over right before the end time is
+    written: the row of the new run must not get it."""
+    from topobank.analysis import tasks
+
+    analysis = _pending_analysis(Topography.objects.first(), "topobank.testing.test")
+    new_task_id = uuid.uuid4()
+    discard = tasks._discard
+    clock = mocker.patch.object(tasks, "timezone", wraps=timezone)
+
+    def resubmitted():
+        WorkflowResult.objects.filter(pk=analysis.pk).update(
+            task_state=WorkflowResult.PENDING, task_id=new_task_id, task_end_time=None
+        )
+        return timezone.now()
+
+    def ending(staging):
+        discard(staging)
+        clock.now.side_effect = resubmitted
+
+    mocker.patch.object(tasks, "_discard", ending)
+
+    execute_workflow.apply(args=(analysis.id,))
+
+    analysis.refresh_from_db()
+    assert analysis.task_id == new_task_id
+    assert analysis.task_state == WorkflowResult.PENDING
+    assert analysis.task_end_time is None
+
+
 # ---------------------------------------------------------------------------
 # The deadline of a run (when its worker has killed it at the latest)
 # ---------------------------------------------------------------------------

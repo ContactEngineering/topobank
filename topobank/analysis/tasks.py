@@ -778,17 +778,25 @@ def execute_workflow(
         # The row stays locked from the check to the save, so a superseded run
         # publishes no file and does not write the row: its output, computed for
         # older data, would otherwise pass for the new run's
-        with transaction.atomic():
-            if not _is_current_run(analysis):
-                return
-            _publish(staging, analysis.folder)
-            analysis.task_state = task_state
-            analysis.store_result_data(content)
-            analysis.task_memory = peak_memory
-            analysis.dois = list(dois)
-            if timer is not None:
-                analysis.task_timer = timer.to_dict()
-            analysis.save()
+        recorded = analysis.result_data, analysis.result_size
+        try:
+            with transaction.atomic():
+                if not _is_current_run(analysis):
+                    return
+                _publish(staging, analysis.folder)
+                analysis.task_state = task_state
+                analysis.store_result_data(content)
+                analysis.task_memory = peak_memory
+                analysis.dois = list(dois)
+                if timer is not None:
+                    analysis.task_timer = timer.to_dict()
+                analysis.save()
+        except Exception:
+            # Rolled back, and the files of this result will be deleted: the
+            # failure must not be saved with the result that names them
+            analysis.result_data, analysis.result_size = recorded
+            analysis._result_cache = None
+            raise
 
         if peak_memory is not None:
             _log.debug(
@@ -918,18 +926,11 @@ def execute_workflow(
     finally:
         if staging is not None:
             _discard(staging)
-        try:
-            analysis = WorkflowResult.objects.get(id=analysis_id)
-        except WorkflowResult.DoesNotExist:
-            _log.debug(
-                f"{analysis_id}/{self.request.id}: Analysis {analysis_id} does not exist."
-            )
-            pass
-        else:
-            # Not on the row of a newer run, which must look freshly submitted
-            if str(analysis.task_id) == str(self.request.id):
-                analysis.task_end_time = timezone.now()
-                analysis.save(update_fields=["task_end_time"])
+        # Not on the row of a newer run, which must look freshly submitted. In
+        # one statement, since a resubmission can take the row over at any time
+        WorkflowResult.objects.filter(
+            pk=analysis_id, task_id=self.request.id
+        ).update(task_end_time=timezone.now())
     _log.debug(f"{analysis_id}/{self.request.id}: Workflow finished normally.")
 
 
