@@ -2466,14 +2466,17 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         ------
         PyramidGenerationException
         """
-        if self.task_state in (self.PENDING, self.STARTED):
-            # Being processed: that writes the pyramid, for the data as it is then
-            return False
         if self._task_run is not None:
-            # Within a run of this measurement, which guards its own writes
+            # Within a run of this measurement, which guards its own writes. The
+            # run has the measurement started, so this comes before the check of
+            # the state below.
             return self._rerun_step(
                 "pyramid", st_topo, False, PyramidGenerationException, "height pyramid"
             )
+        if self.task_state in (self.PENDING, self.STARTED):
+            # Being processed by another: that writes the pyramid, for the data
+            # as it is then
+            return False
         # Outside a run nothing tells whether the measurement was dispatched
         # meanwhile. Stand in for one with the dispatch this instance was loaded
         # with: files written from what it held are not swapped in over those

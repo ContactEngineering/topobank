@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.utils import timezone
 from topobank_file_processing.files import SQUEEZED_FILENAME
 
 from topobank.files.models import Manifest
@@ -20,6 +21,7 @@ from topobank.manager.models import (
     PyramidGenerationException,
     Topography,
 )
+from topobank.taskapp.models import TaskRun
 from topobank.testing.factories import (
     SurfaceFactory,
     Topography1DFactory,
@@ -165,6 +167,23 @@ def test_a_measurement_that_is_being_processed_is_left_to_that():
 
     assert _fresh(topo).make_pyramid() is False
     assert _derived(topo, PYRAMID) is None
+
+
+@pytest.mark.django_db
+def test_the_run_that_has_the_measurement_writes_its_pyramid():
+    """A run is started when its worker is called (`run_task`): the state does
+    not keep it from writing the pyramid under its own token."""
+    topo = _without_pyramid()
+    Topography.objects.filter(pk=topo.pk).update(
+        task_state=Topography.STARTED, task_id=uuid4(), task_start_time=timezone.now()
+    )
+    instance = _fresh(topo)
+    run = TaskRun(str(instance.task_id), instance.task_start_time)
+    instance._task_run = run
+
+    assert instance.make_pyramid() is True
+    assert instance._task_run is run
+    assert _derived(topo, PYRAMID) is not None
 
 
 @pytest.mark.django_db
