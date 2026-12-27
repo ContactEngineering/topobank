@@ -19,9 +19,6 @@ TASK_FAILURE = "fa"
 CONTAINER_POLL_INTERVAL = 2  # seconds
 CONTAINER_TIMEOUT = 600  # seconds
 
-# First bytes of a (non-empty) ZIP file
-ZIP_SIGNATURE = b"PK\x03\x04"
-
 
 def _fetch_remote_container(session, async_download_url, timeout=CONTAINER_TIMEOUT,
                             poll_interval=CONTAINER_POLL_INTERVAL, sleep=time.sleep):
@@ -127,7 +124,8 @@ def download_container(url):
     with requests.Session() as session:
         response = session.get(url, headers={'Accept': 'application/json'})
         response.raise_for_status()
-        if response.content.startswith(ZIP_SIGNATURE):
+        # Also an archive with something in front of it, e.g. a self-extracting one
+        if zipfile.is_zipfile(io.BytesIO(response.content)):
             return response.content
         data = response.json()
 

@@ -148,3 +148,13 @@ def test_accepts_the_url_of_a_container(mocker, container_bytes):
     assert download_container(ARCHIVED_URL) == container_bytes
     assert session.gets == [ARCHIVED_URL]
     assert session.posts == []
+
+
+def test_accepts_a_container_with_a_header_in_front(mocker, container_bytes):
+    """A ZIP file need not start with its signature, e.g. a self-extracting one."""
+    content = b"#!/bin/sh\n" + container_bytes
+    session = FakeSession(None, content)
+    mocker.patch("topobank.manager.tasks.requests.Session", return_value=session)
+
+    assert download_container(ARCHIVED_URL) == content
+    assert session.gets == [ARCHIVED_URL]
