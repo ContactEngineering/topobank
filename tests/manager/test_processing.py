@@ -1936,6 +1936,56 @@ def test_deleting_keys_on_s3_returns_a_key_the_storage_does_not_accept(caplog):
     assert "../outside.txt: Attempted access" in caplog.text
 
 
+def _refuses_keys_outside():
+    class Storage(_S3Storage):
+        def _normalize_name(self, name):
+            if name.startswith(".."):
+                raise ValueError(f"Attempted access to '{name}' denied.")
+            return super()._normalize_name(name)
+
+    return Storage
+
+
+def test_deleting_keys_on_s3_returns_mixed_failures_in_the_order_given():
+    # One key the object store refuses to delete, then one the storage does
+    # not accept, which fails before the request is sent; and so again, with
+    # the keys the other way round
+    keys = ["blocked.txt", "../outside.txt", "a.txt", "../other.txt", "denied.txt"]
+    bucket = _Bucket(
+        ["media/blocked.txt", "media/a.txt", "media/denied.txt"],
+        errors=["media/blocked.txt", "media/denied.txt"],
+    )
+
+    failed = delete_keys(_refuses_keys_outside()(bucket), keys)
+
+    assert failed == ["blocked.txt", "../outside.txt", "../other.txt", "denied.txt"]
+    assert bucket.stored == {"media/blocked.txt", "media/denied.txt"}
+
+
+def test_deleting_keys_on_s3_returns_a_failed_request_in_the_order_given():
+    # The request fails as a whole, after a key of its batch failed on its
+    # own, and before one of the next batch does
+    keys = ["a.txt", "../outside.txt", "b.txt"] + [f"{i}.txt" for i in range(997)]
+    keys += ["../other.txt", "c.txt"]
+    bucket = _Bucket([f"media/{key}" for key in keys if not key.startswith("..")])
+    delete_objects = bucket.delete_objects
+
+    def fail_the_first_request(Delete):
+        if not bucket.deletions:
+            bucket.deletions.append([])
+            raise OSError("connection reset")
+        return delete_objects(Delete)
+
+    bucket.delete_objects = fail_the_first_request
+
+    failed = delete_keys(_refuses_keys_outside()(bucket), keys)
+
+    assert failed == keys[:1001]
+    assert bucket.stored == {
+        f"media/{key}" for key in keys[:1000] if not key.startswith("..")
+    }
+
+
 def test_deleting_keys_on_s3_sends_no_request_without_a_key_to_delete():
     class Storage(_S3Storage):
         def _normalize_name(self, name):

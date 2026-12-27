@@ -130,18 +130,23 @@ def delete_keys(storage, keys):
                 _log.warning("Could not delete derived file %s: %s", key, exc)
                 failed.append(key)
         return failed
+    # Positions in `keys` of those not deleted: a key may fail before its
+    # request, with it or in it, and they are returned in the order given
+    failed = set()
     for start in range(0, len(keys), _DELETE_BATCH_SIZE):
         batch, object_keys = [], []
-        for key in keys[start : start + _DELETE_BATCH_SIZE]:
+        for position in range(start, min(start + _DELETE_BATCH_SIZE, len(keys))):
             try:
-                object_key = _object_key(storage, key)
+                object_key = _object_key(storage, keys[position])
             except Exception as exc:
                 # Not a key of this storage (`../a.txt` leaves its location):
                 # a failure of this key alone, the others are still deleted
-                _log.warning("Could not delete derived file %s: %s", key, exc)
-                failed.append(key)
+                _log.warning(
+                    "Could not delete derived file %s: %s", keys[position], exc
+                )
+                failed.add(position)
                 continue
-            batch.append(key)
+            batch.append(position)
             object_keys.append(object_key)
         if not batch:
             continue
@@ -156,10 +161,10 @@ def delete_keys(storage, keys):
             _log.warning(
                 "Could not delete %d derived file(s), e.g. %s: %s",
                 len(batch),
-                batch[0],
+                keys[batch[0]],
                 exc,
             )
-            failed += batch
+            failed.update(batch)
             continue
         not_deleted = set()
         for error in response.get("Errors", []):
@@ -169,7 +174,9 @@ def delete_keys(storage, keys):
                 _storage_key(storage, error.get("Key", "")),
                 error.get("Message"),
             )
-        failed += [
-            key for key, object_key in zip(batch, object_keys) if object_key in not_deleted
-        ]
-    return failed
+        failed.update(
+            position
+            for position, object_key in zip(batch, object_keys)
+            if object_key in not_deleted
+        )
+    return [keys[position] for position in sorted(failed)]
