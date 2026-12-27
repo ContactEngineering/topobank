@@ -106,6 +106,69 @@ def test_moving_a_measurement_modifies_both_datasets(surface, topo):
     assert _modified(destination)
 
 
+@pytest.fixture
+def moved(surface, topo):
+    """A measurement that moved after `stale` was loaded: the instance that was
+    loaded before the move, the dataset it left and the one it is in."""
+    stale = Topography.objects.get(pk=topo.pk)
+    destination = SurfaceFactory(created_by=surface.created_by)
+    topo = Topography.objects.get(pk=topo.pk)
+    topo.surface = destination
+    topo.save()
+    _age(surface, destination)
+    return stale, surface, destination
+
+
+@pytest.mark.django_db
+def test_a_save_that_leaves_the_dataset_alone_modifies_the_one_it_is_in(surface, topo):
+    """Whatever dataset the instance carries."""
+    unrelated = SurfaceFactory(created_by=surface.created_by)
+    _age(surface, unrelated)
+    topo = Topography.objects.get(pk=topo.pk)
+    topo.surface = unrelated
+    topo.name = "Another name"
+    topo.save(update_fields=["name"])
+    assert Topography.objects.get(pk=topo.pk).surface_id == surface.pk
+    assert _modified(surface)
+    assert not _modified(unrelated)
+
+
+@pytest.mark.django_db
+def test_editing_single_fields_of_a_moved_measurement(moved):
+    stale, left, destination = moved
+    stale.name = "Another name"
+    stale.save(update_fields=["name"])
+    assert _modified(destination)
+    assert not _modified(left)
+
+
+@pytest.mark.django_db
+def test_moving_a_measurement_that_moved_meanwhile(moved):
+    """A full save of the stale instance moves it back: out of the dataset the
+    row is in, not the one the instance was loaded with."""
+    stale, left, destination = moved
+    stale.save()
+    assert Topography.objects.get(pk=stale.pk).surface_id == left.pk
+    assert _modified(destination)
+    assert _modified(left)
+
+
+@pytest.mark.django_db
+def test_deleting_a_moved_measurement_modifies_the_dataset_it_is_in(moved):
+    stale, left, destination = moved
+    stale.delete()
+    assert _modified(destination)
+    assert not _modified(left)
+
+
+@pytest.mark.django_db
+def test_tagging_a_moved_measurement_modifies_the_dataset_it_is_in(moved):
+    stale, left, destination = moved
+    stale.tags.add("a-tag")
+    assert _modified(destination)
+    assert not _modified(left)
+
+
 @pytest.mark.django_db
 def test_another_dataset_is_left_alone(surface, topo):
     other = SurfaceFactory()

@@ -34,6 +34,10 @@ def pre_delete_topography(sender, instance, using, **kwargs):
     Surface.all_objects.using(using).select_for_update().filter(
         pk=instance.surface_id
     ).first()
+    # The dataset that loses the measurement is the one the row is in, which an
+    # instance loaded before a move does not know; kept for `post_delete`,
+    # when the row can no longer tell
+    instance._deleted_from_surface_id = _stored_surface_id(instance, using)
     _remove_notifications(instance)
     instance.remove_files()
 
@@ -78,7 +82,20 @@ def update_search_vector_on_topography_save(
 def update_search_vector_on_topography_delete(sender, instance, using, **kwargs):
     _update_parent_search_vector(instance)
     # Removing a measurement modifies its dataset
-    Surface.measurements_modified(instance.surface_id)
+    Surface.measurements_modified(
+        getattr(instance, "_deleted_from_surface_id", None) or instance.surface_id
+    )
+
+
+def _stored_surface_id(topography, using=None):
+    """The id of the dataset the measurement's row is in, or None if the row is
+    gone: an instance loaded before a move still carries the old dataset."""
+    return (
+        Topography.all_objects.using(using)
+        .filter(pk=topography.pk)
+        .values_list("surface_id", flat=True)
+        .first()
+    )
 
 
 def _update_parent_search_vector(topography):
@@ -105,8 +122,11 @@ def update_search_vector_on_topography_tags_change(
 ):
     if action in ("post_add", "post_remove", "post_clear") and not reverse:
         _update_parent_search_vector(instance)
-        # So does tagging one
-        Surface.measurements_modified(instance.surface_id)
+        # So does tagging one. The tags are stored by the measurement's id,
+        # so the dataset is the one the row is in
+        Surface.measurements_modified(
+            _stored_surface_id(instance) or instance.surface_id
+        )
 
 
 @receiver(post_delete, sender=ZipContainer)

@@ -1724,6 +1724,10 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             # the new one)
             with transaction.atomic():
                 current = self._lock_with_dataset(self.surface_id)
+                if current is not None:
+                    # The dataset it leaves, if it moves: as locked, not as
+                    # read above, since when it may have moved
+                    previous_surface_id = current.pk
                 if current is not None and current.pk != self.surface_id:
                     # Moved: it goes to the end of the destination
                     self.position = Surface.next_measurement_position(self.surface)
@@ -1744,8 +1748,13 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         # which write only what is `_OWNED_ELSEWHERE`, nor processing, which
         # does not save through this method: neither is anybody's change.
         # After the save, like the dataset's search vector (`signals`).
-        if created or not set(update_fields) <= self._OWNED_ELSEWHERE:
+        if created or not {"surface", "surface_id"}.isdisjoint(update_fields):
+            # The dataset it is in now and, if it moved, the one it left
             Surface.measurements_modified(self.surface_id, previous_surface_id)
+        elif not set(update_fields) <= self._OWNED_ELSEWHERE:
+            # A save that does not write the dataset leaves the measurement
+            # where the row has it, whatever dataset the instance carries
+            Surface.measurements_modified(previous_surface_id)
 
         # Check if we need to run the update task. This comes after the save, so
         # that a run which has not started yet reads the new values: a run still
