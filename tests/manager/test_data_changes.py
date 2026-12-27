@@ -212,6 +212,22 @@ def test_an_inspection_that_finds_something_else_changes_the_data(analysis_of):
 
 
 @pytest.mark.django_db
+def test_other_undefined_points_change_the_data(analysis_of):
+    """The fraction is that of the raw data, whatever the parameters: another
+    one means that the file is read otherwise, e.g. by a fixed reader."""
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    analysis = analysis_of(topo)
+    Topography.objects.filter(pk=topo.pk).update(undefined_data_fraction=0.25)
+    version, surface_version = _versions(topo)
+
+    _fresh(topo).refresh_cache()
+
+    assert _fresh(topo).undefined_data_fraction == 0
+    assert _versions(topo) == (version + 1, surface_version + 1)
+    assert _outdated(analysis)
+
+
+@pytest.mark.django_db
 def test_a_value_found_for_the_first_time_is_not_a_change():
     """A measurement inspected before a column existed gets its value."""
     topo = Topography2DFactory(size_x=1, size_y=1)

@@ -1577,14 +1577,15 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
     # The fields an inspection computes from the data as its parameters give
     # it: they change with an edit of those, which is a new version of the data
     # by itself, so that finding other values of them is no further change
-    # (see `_record`). Data read otherwise shows in the fields read or in the
-    # squeezed datafile.
+    # (see `_record`). Data read otherwise shows in the fields read, in the
+    # fraction of undefined points, which is that of the raw data whatever the
+    # parameters, or in the squeezed datafile. `has_undefined_data` follows from
+    # that fraction.
     _COMPUTED_INSPECTED_FIELDS = frozenset(
         (
             "bandwidth_lower",
             "bandwidth_upper",
             "short_reliability_cutoff",
-            "undefined_data_fraction",
             "has_undefined_data",
             "detrend_parameters",
         )
