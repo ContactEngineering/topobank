@@ -11,6 +11,8 @@ import uuid
 
 import pytest
 
+# Registers the test workflow implementations
+import topobank.testing.workflows  # noqa: F401
 from topobank.analysis.models import WorkflowResult
 from topobank.testing.factories import TopographyAnalysisFactory
 
@@ -250,6 +252,39 @@ def test_reloading_the_task_state_restores_the_version_of_the_subject(
     assert WorkflowResult.objects.filter(
         WorkflowResult.outdated_q(), pk=analysis.pk
     ).exists()
+
+
+@pytest.mark.django_db
+def test_reloading_the_task_state_leaves_the_row_to_the_run_in_progress(
+    test_workflow,
+):
+    """The task id and times that `set_pending_state(autosave=False)` cleared in
+    memory are reloaded with the task state: a later full save would otherwise
+    clear them on the row, and the run in progress would discard its result."""
+    from django.db import transaction
+    from django.utils import timezone
+
+    from topobank.taskapp.models import TaskRun
+
+    task_id, started = uuid.uuid4(), timezone.now()
+    analysis = TopographyAnalysisFactory(task_state=WorkflowResult.SUCCESS)
+    WorkflowResult.objects.filter(pk=analysis.pk).update(
+        task_state=WorkflowResult.STARTED, task_id=task_id, task_start_time=started
+    )
+    running = WorkflowResult.objects.get(pk=analysis.pk)
+    running._task_run = TaskRun(str(task_id), started)
+    analysis.refresh_from_db()
+
+    analysis.set_pending_state(autosave=False)
+    analysis.refresh_from_db(fields=["task_state"])
+    analysis.save()
+
+    analysis.refresh_from_db()
+    assert analysis.task_state == WorkflowResult.STARTED
+    assert analysis.task_id == task_id
+    assert analysis.task_start_time == started
+    with transaction.atomic():
+        assert running.is_current_task_run(running._lock_row())
 
 
 @pytest.mark.django_db

@@ -545,9 +545,10 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
         """Reload fields from the database. Reloading the task state discards a
         pending state that `set_pending_state(autosave=False)` left unsaved,
         and with it the surface-set versions the next save would write; the
-        other fields that `set_pending_state` reset (`_PENDING_RESULT_FIELDS`)
-        are reloaded with it, so that a later save does not write the new
-        data version onto the result of the old run."""
+        other fields that `set_pending_state` reset (`PENDING_STATE_FIELDS`,
+        `_PENDING_RESULT_FIELDS`) are reloaded with it, so that a later save
+        neither takes the row from a run in progress by clearing its task id,
+        nor writes the new data version onto the result of the old run."""
         fields = kwargs.get("fields", args[1] if len(args) > 1 else None)
         if (
             getattr(self, "_surface_versions_pending", False)
@@ -555,7 +556,9 @@ class WorkflowResult(PermissionMixin, TaskStateModel):
             and "task_state" in fields
         ):
             fields = list(fields) + [
-                name for name in self._PENDING_RESULT_FIELDS if name not in fields
+                name
+                for name in (*self.PENDING_STATE_FIELDS, *self._PENDING_RESULT_FIELDS)
+                if name not in fields
             ]
             if len(args) > 1:
                 args = (args[0], fields, *args[2:])
