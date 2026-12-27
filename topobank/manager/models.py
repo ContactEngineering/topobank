@@ -3163,9 +3163,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                 # The data is of a new version. Derived files this run wrote
                 # for the version before were computed from what it found, and
                 # so are of the new one; those of another run (kept by a failed
-                # run, or one that found the metadata incomplete) are not.
+                # run, one that found the metadata incomplete, or one that ran
+                # single steps, see `_attach_written`) are not.
                 carried = (
                     not failed
+                    and result.complete
                     and bool(result.derived)
                     and self.derived_version == row["data_version"]
                 )

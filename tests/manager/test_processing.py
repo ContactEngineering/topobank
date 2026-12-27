@@ -716,6 +716,35 @@ def test_a_result_delivered_twice_is_recorded_once(broker, backend):
     assert all(default_storage.exists(key) for key in result.written_keys())
 
 
+@pytest.mark.parametrize("complete", [True, False])
+@pytest.mark.django_db(transaction=True)
+def test_files_a_partial_result_keeps_are_not_of_the_new_version(broker, complete):
+    """A squeezed datafile of another version of its step is other data. A
+    result with that step alone keeps the other steps' files, computed from the
+    data before: only a complete result leaves current files."""
+    topo = Topography1DFactory()
+    topo.processing_steps.filter(name=SqueezedStep.name).update(version="0")
+    before = Topography.objects.get(pk=topo.pk)
+    assert before.derived_files_are_current()
+    thumbnail = thumbnail_id(before)
+    result, writer = _inspect(before)
+    # As a run reports it
+    result.data_version = before.data_version
+    if not complete:
+        result.complete = False
+        result.derived = {SqueezedStep.name: result.derived[SqueezedStep.name]}
+        result.run_files = []
+
+    assert Topography.objects.get(pk=topo.pk).apply_inspection(
+        result, prefix=writer.prefix
+    )
+
+    after = Topography.objects.get(pk=topo.pk)
+    assert after.data_version == before.data_version + 1
+    assert (thumbnail_id(after) != thumbnail) is complete
+    assert after.derived_files_are_current() is complete
+
+
 @pytest.mark.django_db(transaction=True)
 def test_a_result_repeating_part_of_the_applied_one_is_refused(broker):
     """Recorded as new, it would adopt a file the current folder holds, which
