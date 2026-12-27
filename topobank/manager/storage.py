@@ -115,8 +115,12 @@ def delete_keys(storage, keys):
 
     On an S3 storage, up to `_DELETE_BATCH_SIZE` keys a request; elsewhere one
     key at a time.
+
+    Returns the keys that could not be deleted, in the order given, so that a
+    caller can keep them and try again; the empty list if all are gone.
     """
     keys = list(keys)
+    failed = []
     bucket = _bucket(storage)
     if bucket is None:
         for key in keys:
@@ -124,13 +128,15 @@ def delete_keys(storage, keys):
                 storage.delete(key)
             except Exception as exc:  # deleting is cleanup; never fail on it
                 _log.warning("Could not delete derived file %s: %s", key, exc)
-        return
+                failed.append(key)
+        return failed
     for start in range(0, len(keys), _DELETE_BATCH_SIZE):
         batch = keys[start : start + _DELETE_BATCH_SIZE]
+        object_keys = [_object_key(storage, key) for key in batch]
         try:
             response = bucket.delete_objects(
                 Delete={
-                    "Objects": [{"Key": _object_key(storage, key)} for key in batch],
+                    "Objects": [{"Key": object_key} for object_key in object_keys],
                     "Quiet": True,
                 }
             )
@@ -141,10 +147,17 @@ def delete_keys(storage, keys):
                 batch[0],
                 exc,
             )
+            failed += batch
             continue
+        not_deleted = set()
         for error in response.get("Errors", []):
+            not_deleted.add(error.get("Key", ""))
             _log.warning(
                 "Could not delete derived file %s: %s",
                 _storage_key(storage, error.get("Key", "")),
                 error.get("Message"),
             )
+        failed += [
+            key for key, object_key in zip(batch, object_keys) if object_key in not_deleted
+        ]
+    return failed

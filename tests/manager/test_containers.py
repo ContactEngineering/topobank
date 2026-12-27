@@ -963,6 +963,52 @@ def test_a_failed_import_keeps_the_files_of_an_earlier_one_on_the_same_list():
 
 
 @pytest.mark.django_db
+def test_a_failed_import_keeps_the_keys_of_the_files_it_could_not_delete():
+    # Storage is out of reach for one of the files when the failed import
+    # cleans up: that file is still there, and so is its key, after the keys
+    # of an earlier import, so that the caller can delete it later
+    storage = Manifest._meta.get_field("file").storage
+    user = UserFactory()
+    stored_keys = []
+    first = _container_with_attachments([("a.txt", b"a" * 100)])
+    second = _container_with_attachments(
+        [("a.txt", b"a" * 100), ("b.txt", b"b" * 100)]
+    )
+    _declare_size(second, _measurement_name(second), 1)
+    asked = []
+
+    def delete_all_but_the_first(storage, keys):
+        keys = list(keys)
+        asked.extend(keys)
+        return keys[:1] + delete_keys(storage, keys[1:])
+
+    try:
+        with zipfile.ZipFile(first, mode="r") as zf:
+            import_container_zip(zf, user, stored_keys=stored_keys)
+        earlier = list(stored_keys)
+        after_first = _listing(storage)
+        with mock.patch(
+            "topobank.manager.import_zip.delete_keys", delete_all_but_the_first
+        ), mock.patch(
+            "topobank.manager.import_zip.check_contents"
+        ), zipfile.ZipFile(second, mode="r") as zf:
+            with pytest.raises(Exception):
+                import_container_zip(zf, user, stored_keys=stored_keys)
+    finally:
+        os.remove(first)
+        os.remove(second)
+    # The second import stored two attachments and asked to delete only those
+    assert len(asked) == 2
+    assert not set(asked) & set(earlier)
+    # The one that could not be deleted is still listed; the other is not
+    assert stored_keys == earlier + asked[:1]
+    assert _listing(storage) - after_first == set(asked[:1])
+    # With its key, the caller deletes it once storage is back
+    assert delete_keys(storage, stored_keys[len(earlier):]) == []
+    assert _listing(storage) == after_first
+
+
+@pytest.mark.django_db
 def test_stored_keys_let_a_caller_remove_the_files_when_it_rolls_back():
     # A caller whose own transaction goes on after the import, and fails: the
     # rows are rolled back, and with the keys it can remove their files without

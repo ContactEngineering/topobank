@@ -614,11 +614,16 @@ def import_container_zip(
         need no such list: a rollback removes them, but not the files. The
         import deletes these files itself if it fails, and takes their keys
         off the list again: keys that were on it before, as of an earlier
-        import, stay and their files are not touched. Pass a list if you
+        import, stay and their files are not touched. A file the storage
+        could not delete (it may be out of reach for a while) is still
+        there, and so is its key on the list: after a failed import the
+        list names, after the keys it held before, the files left to delete,
+        which `delete_keys` can be asked to delete again. Pass a list if you
         call the import inside your own transaction and it goes on after the
         import: should your transaction roll back, the rows are gone, and you
         can delete the files with `topobank.manager.storage.delete_keys`,
-        since the database may no longer be able to tell which they are.
+        since the database may no longer be able to tell which they are; it
+        returns the keys of the files it could not delete.
         Delete them only after a rollback: if the import ran outside a
         transaction, or your commit raised, the rows may exist and need their
         files.
@@ -656,9 +661,11 @@ def import_container_zip(
     error = _run_import(meta, surface_zip, user, tag, surfaces, stored_keys)
     if error is not None:
         # Rolled back by `_run_import`, which caught the error: none of the
-        # rows exist, so their files can go
-        delete_keys(Manifest._meta.get_field("file").storage, stored_keys[mine:])
-        del stored_keys[mine:]
+        # rows exist, so their files can go. A file that could not be deleted
+        # is still there: its key stays on the list, for another attempt
+        stored_keys[mine:] = delete_keys(
+            Manifest._meta.get_field("file").storage, stored_keys[mine:]
+        )
         if isinstance(error, DAMAGED_ARCHIVE_ERRORS):
             raise ValueError(f"The archive is damaged: {error}") from error
         raise error

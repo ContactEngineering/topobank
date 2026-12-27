@@ -1354,8 +1354,25 @@ def test_a_bucket_that_is_not_an_s3_bucket_takes_the_generic_path(tmp_path):
 
     storage = GcsLikeStorage()
     assert list_keys(storage, "folder") == ["folder/a.txt"]
-    delete_keys(storage, ["folder/a.txt"])
+    assert delete_keys(storage, ["folder/a.txt"]) == []
     assert storage.deleted == ["folder/a.txt"]
+
+
+def test_deleting_keys_returns_those_the_storage_could_not_delete(caplog):
+    class Storage:
+        deleted = []
+
+        def delete(self, key):
+            if key.startswith("down/"):
+                raise OSError("storage is not available")
+            self.deleted.append(key)
+
+    storage = Storage()
+    keys = ["down/a.txt", "up/b.txt", "down/c.txt"]
+
+    assert delete_keys(storage, keys) == ["down/a.txt", "down/c.txt"]
+    assert storage.deleted == ["up/b.txt"]
+    assert "down/a.txt: storage is not available" in caplog.text
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1887,11 +1904,35 @@ def test_deleting_keys_on_s3_takes_a_request_per_thousand(caplog):
     keys = [f"run/tiles/{i}.jpg" for i in range(2500)]
     bucket = _Bucket([f"media/{key}" for key in keys], errors=["media/run/tiles/7.jpg"])
 
-    delete_keys(_S3Storage(bucket), keys)
+    failed = delete_keys(_S3Storage(bucket), keys)
 
     assert [len(batch) for batch in bucket.deletions] == [1000, 1000, 500]
     assert bucket.stored == {"media/run/tiles/7.jpg"}
     assert "run/tiles/7.jpg: Access Denied" in caplog.text
+    # Returned as the storage key the caller passed, not as the object key
+    assert failed == ["run/tiles/7.jpg"]
+
+
+def test_deleting_keys_on_s3_returns_the_keys_of_a_request_that_failed(caplog):
+    # The second of three requests does not reach the object store: its keys
+    # are not deleted, those of the other two are
+    keys = [f"run/tiles/{i}.jpg" for i in range(2500)]
+    bucket = _Bucket([f"media/{key}" for key in keys])
+    delete_objects = bucket.delete_objects
+
+    def fail_the_second_request(Delete):
+        if len(bucket.deletions) == 1:
+            bucket.deletions.append([])
+            raise OSError("connection reset")
+        return delete_objects(Delete)
+
+    bucket.delete_objects = fail_the_second_request
+
+    failed = delete_keys(_S3Storage(bucket), keys)
+
+    assert failed == keys[1000:2000]
+    assert bucket.stored == {f"media/{key}" for key in failed}
+    assert "Could not delete 1000 derived file(s)" in caplog.text
 
 
 def test_listing_a_folder_skips_the_names_a_storage_lists_for_empty_segments():
