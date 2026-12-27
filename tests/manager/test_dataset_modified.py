@@ -7,6 +7,7 @@ and leaves the date alone.
 from datetime import datetime, timezone
 
 import pytest
+from django.db.models.signals import pre_save
 
 from topobank.manager.models import Surface, Topography
 from topobank.testing.factories import (
@@ -140,6 +141,35 @@ def test_editing_single_fields_of_a_moved_measurement(moved):
     stale.save(update_fields=["name"])
     assert _modified(destination)
     assert not _modified(left)
+
+
+@pytest.mark.django_db
+def test_editing_single_fields_of_a_measurement_that_moves_during_the_save(
+    surface, topo
+):
+    """A move that commits after the save read the row and before it writes it:
+    the edit is written to the measurement in the dataset it moved to."""
+    destination = SurfaceFactory(created_by=surface.created_by)
+    _age(surface, destination)
+    topo = Topography.objects.get(pk=topo.pk)
+
+    def move(sender, instance, **kwargs):
+        # `pre_save` is sent between the save's read of the row and its
+        # write. An update of the row alone, so that only the save under test
+        # can have modified a dataset
+        Topography.all_objects.filter(pk=instance.pk).update(surface=destination)
+
+    pre_save.connect(move, sender=Topography)
+    try:
+        topo.name = "Another name"
+        topo.save(update_fields=["name"])
+    finally:
+        pre_save.disconnect(move, sender=Topography)
+
+    stored = Topography.objects.get(pk=topo.pk)
+    assert (stored.name, stored.surface_id) == ("Another name", destination.pk)
+    assert _modified(destination)
+    assert not _modified(surface)
 
 
 @pytest.mark.django_db

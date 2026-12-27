@@ -1753,8 +1753,17 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             Surface.measurements_modified(self.surface_id, previous_surface_id)
         elif not set(update_fields) <= self._OWNED_ELSEWHERE:
             # A save that does not write the dataset leaves the measurement
-            # where the row has it, whatever dataset the instance carries
-            Surface.measurements_modified(previous_surface_id)
+            # where the row has it, whatever dataset the instance carries.
+            # Read now that the row is written, not taken from the read before
+            # the save: a move may have committed in between, and the edit is
+            # then in the dataset it moved to. No lock is needed (nor could one
+            # be taken on the dataset after the measurement's row): a move
+            # after this read modifies both of its datasets itself
+            Surface.measurements_modified(
+                Topography.all_objects.filter(pk=self.pk)
+                .values_list("surface_id", flat=True)
+                .first()
+            )
 
         # Check if we need to run the update task. This comes after the save, so
         # that a run which has not started yet reads the new values: a run still
