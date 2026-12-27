@@ -929,6 +929,40 @@ def test_stored_keys_lists_every_file_the_import_stores():
 
 
 @pytest.mark.django_db
+def test_a_failed_import_keeps_the_files_of_an_earlier_one_on_the_same_list():
+    # One list for two imports: the second fails after storing an attachment
+    # and removes its own files, not those of the first, whose rows exist
+    storage = Manifest._meta.get_field("file").storage
+    user = UserFactory()
+    stored_keys = []
+    first = _container_with_attachments([("a.txt", b"a" * 100)])
+    second = _container_with_attachments([("a.txt", b"a" * 100)])
+    _declare_size(second, _measurement_name(second), 1)
+    try:
+        with zipfile.ZipFile(first, mode="r") as zf:
+            (surface,) = import_container_zip(zf, user, stored_keys=stored_keys)
+        earlier = list(stored_keys)
+        assert len(earlier) == 2
+        after_first = _listing(storage)
+        stored, _, patch = _stored_names()
+        with patch, mock.patch(
+            "topobank.manager.import_zip.check_contents"
+        ), zipfile.ZipFile(second, mode="r") as zf:
+            with pytest.raises(Exception):
+                import_container_zip(zf, user, stored_keys=stored_keys)
+    finally:
+        os.remove(first)
+        os.remove(second)
+    # The second import did store something, which is gone again
+    assert stored
+    assert _listing(storage) == after_first
+    assert all(storage.exists(key) for key in earlier)
+    assert Surface.objects.filter(pk=surface.pk).exists()
+    # The list names the files that are there
+    assert stored_keys == earlier
+
+
+@pytest.mark.django_db
 def test_stored_keys_let_a_caller_remove_the_files_when_it_rolls_back():
     # A caller whose own transaction goes on after the import, and fails: the
     # rows are rolled back, and with the keys it can remove their files without

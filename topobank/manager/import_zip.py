@@ -612,7 +612,9 @@ def import_container_zip(
         Filled in place with the storage key (the path in S3 or on disk) of
         each file the import stores, as soon as it is stored. Database rows
         need no such list: a rollback removes them, but not the files. The
-        import deletes these files itself if it fails. Pass a list if you
+        import deletes these files itself if it fails, and takes their keys
+        off the list again: keys that were on it before, as of an earlier
+        import, stay and their files are not touched. Pass a list if you
         call the import inside your own transaction and it goes on after the
         import: should your transaction roll back, the rows are gone, and you
         can delete the files with `topobank.manager.storage.delete_keys`,
@@ -648,11 +650,15 @@ def import_container_zip(
     surfaces = []
     if stored_keys is None:
         stored_keys = []
+    # A caller's list may hold the keys of earlier imports, which are not
+    # this import's to delete
+    mine = len(stored_keys)
     error = _run_import(meta, surface_zip, user, tag, surfaces, stored_keys)
     if error is not None:
         # Rolled back by `_run_import`, which caught the error: none of the
         # rows exist, so their files can go
-        delete_keys(Manifest._meta.get_field("file").storage, stored_keys)
+        delete_keys(Manifest._meta.get_field("file").storage, stored_keys[mine:])
+        del stored_keys[mine:]
         if isinstance(error, DAMAGED_ARCHIVE_ERRORS):
             raise ValueError(f"The archive is damaged: {error}") from error
         raise error
