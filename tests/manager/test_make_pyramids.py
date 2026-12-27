@@ -4,6 +4,7 @@ original data file is gone."""
 
 from io import StringIO
 from unittest import mock
+from uuid import uuid4
 
 import pytest
 from django.core.management import call_command
@@ -133,15 +134,45 @@ def test_a_pyramid_that_is_gone_from_storage_is_found_on_request():
 
 
 @pytest.mark.django_db
-def test_a_pyramid_that_is_discarded_does_not_count_as_written():
-    """Processing was dispatched again while the pyramid was written."""
+def test_a_pyramid_is_discarded_if_processing_was_dispatched_meanwhile():
+    """Not swapped in over the files of the later processing, and not counted
+    as written."""
     topo = _without_pyramid()
+    write = Topography._write_derived
 
-    with mock.patch.object(Topography, "is_current_task_run", return_value=False):
-        assert _fresh(topo).make_pyramid() is False
+    def dispatched_while_writing(self, name, st_topo):
+        written = write(self, name, st_topo)
+        # As a dispatch does: another task id for the row
+        Topography.objects.filter(pk=self.pk).update(task_id=uuid4())
+        return written
+
+    with mock.patch.object(Topography, "_write_derived", dispatched_while_writing):
+        instance = _fresh(topo)
+        assert instance.make_pyramid() is False
+        assert instance._task_run is None
         out, _ = _run()
 
     assert "Wrote 0 pyramid(s); 1 skipped; 0 failed." in out
+    assert _derived(topo, PYRAMID) is None
+    # Without a dispatch in between it is written
+    assert _fresh(topo).make_pyramid() is True
+
+
+@pytest.mark.django_db
+def test_a_measurement_that_is_being_processed_is_left_to_that():
+    topo = _without_pyramid()
+    Topography.objects.filter(pk=topo.pk).update(task_state=Topography.STARTED)
+
+    assert _fresh(topo).make_pyramid() is False
+    assert _derived(topo, PYRAMID) is None
+
+
+@pytest.mark.django_db
+def test_a_negative_limit_is_refused():
+    topo = _without_pyramid()
+
+    with pytest.raises(CommandError, match="--limit"):
+        _run("--limit", "-1")
     assert _derived(topo, PYRAMID) is None
 
 

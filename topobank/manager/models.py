@@ -95,7 +95,7 @@ from ..exceptions import TaskBackendError
 from ..files.missing import missing_file_guard, report_missing_file
 from ..files.models import Manifest, ManifestSet
 from ..settings import defaults
-from ..taskapp.models import TaskStateModel
+from ..taskapp.models import TaskRun, TaskStateModel
 from ..taskapp.utils import in_celery_worker_process, run_task
 from ..utils.timer import Timer
 from .storage import DjangoStorage, delete_keys, list_keys
@@ -2466,9 +2466,25 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         ------
         PyramidGenerationException
         """
-        return self._rerun_step(
-            "pyramid", st_topo, False, PyramidGenerationException, "height pyramid"
-        )
+        if self.task_state in (self.PENDING, self.STARTED):
+            # Being processed: that writes the pyramid, for the data as it is then
+            return False
+        if self._task_run is not None:
+            # Within a run of this measurement, which guards its own writes
+            return self._rerun_step(
+                "pyramid", st_topo, False, PyramidGenerationException, "height pyramid"
+            )
+        # Outside a run nothing tells whether the measurement was dispatched
+        # meanwhile. Stand in for one with the dispatch this instance was loaded
+        # with: files written from what it held are not swapped in over those
+        # of a later processing (`is_current_task_run`).
+        self._task_run = TaskRun(str(self.task_id), self.task_start_time)
+        try:
+            return self._rerun_step(
+                "pyramid", st_topo, False, PyramidGenerationException, "height pyramid"
+            )
+        finally:
+            self._task_run = None
 
     def make_squeezed(self, none_on_error=True, st_topo=None):
         """Renew the squeezed datafile; the result is saved (see

@@ -73,10 +73,14 @@ def measurements_with_lost_pyramid(published=False, surfaces=None):
     is not in storage. Asks storage about each file, which takes a request per
     measurement on an object store."""
     queryset, _ = _maps(published=published, surfaces=surfaces)
-    manifests = Manifest.objects.filter(
-        folder_id__in=queryset.values("derived_id"), filename=PYRAMID_FILENAME
+    # The folders first, and the files of exactly those: a folder that is
+    # replaced meanwhile is not looked up under an id that was not read
+    topographies = dict(
+        queryset.filter(derived_id__isnull=False).values_list("derived_id", "pk")
     )
-    topographies = dict(queryset.values_list("derived_id", "pk"))
+    manifests = Manifest.objects.filter(
+        folder_id__in=list(topographies), filename=PYRAMID_FILENAME
+    )
     lost = []
     for manifest in manifests.iterator():
         name = manifest.file.name if manifest.file else None
@@ -144,6 +148,8 @@ class Command(BaseCommand):
         check_storage=False,
         **options,
     ):
+        if limit is not None and limit < 0:
+            raise CommandError("--limit must not be negative.")
         queryset = measurements_without_pyramid(
             published=published, surfaces=surfaces, force=force
         )
@@ -185,7 +191,7 @@ class Command(BaseCommand):
                     f"Measurement {pk} ({topography.name}) of dataset "
                     f"{topography.surface_id}: {exc}"
                 )
-        # Skipped: deleted or dispatched for processing meanwhile
+        # Skipped: being processed, or deleted or dispatched meanwhile
         summary = f"Wrote {written} pyramid(s); {skipped} skipped; {len(failed)} failed."
         if failed:
             self.stdout.write(self.style.WARNING(summary))
