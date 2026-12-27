@@ -1354,8 +1354,25 @@ def test_a_bucket_that_is_not_an_s3_bucket_takes_the_generic_path(tmp_path):
 
     storage = GcsLikeStorage()
     assert list_keys(storage, "folder") == ["folder/a.txt"]
-    delete_keys(storage, ["folder/a.txt"])
+    assert delete_keys(storage, ["folder/a.txt"]) == []
     assert storage.deleted == ["folder/a.txt"]
+
+
+def test_deleting_keys_returns_those_the_storage_could_not_delete(caplog):
+    class Storage:
+        deleted = []
+
+        def delete(self, key):
+            if key.startswith("down/"):
+                raise OSError("storage is not available")
+            self.deleted.append(key)
+
+    storage = Storage()
+    keys = ["down/a.txt", "up/b.txt", "down/c.txt"]
+
+    assert delete_keys(storage, keys) == ["down/a.txt", "down/c.txt"]
+    assert storage.deleted == ["up/b.txt"]
+    assert "down/a.txt: storage is not available" in caplog.text
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1887,11 +1904,119 @@ def test_deleting_keys_on_s3_takes_a_request_per_thousand(caplog):
     keys = [f"run/tiles/{i}.jpg" for i in range(2500)]
     bucket = _Bucket([f"media/{key}" for key in keys], errors=["media/run/tiles/7.jpg"])
 
-    delete_keys(_S3Storage(bucket), keys)
+    failed = delete_keys(_S3Storage(bucket), keys)
 
     assert [len(batch) for batch in bucket.deletions] == [1000, 1000, 500]
     assert bucket.stored == {"media/run/tiles/7.jpg"}
     assert "run/tiles/7.jpg: Access Denied" in caplog.text
+    # Returned as the storage key the caller passed, not as the object key
+    assert failed == ["run/tiles/7.jpg"]
+
+
+def test_deleting_keys_on_s3_returns_a_key_the_storage_does_not_accept(caplog):
+    # A key outside the storage's location is refused when it is turned into
+    # an object key (`S3Storage._normalize_name` raises SuspiciousOperation):
+    # that key failed, and the others, in this request and later ones, are
+    # deleted
+    class Storage(_S3Storage):
+        def _normalize_name(self, name):
+            if name.startswith(".."):
+                raise ValueError(f"Attempted access to '{name}' denied.")
+            return super()._normalize_name(name)
+
+    keys = [f"run/tiles/{i}.jpg" for i in range(1500)]
+    bucket = _Bucket([f"media/{key}" for key in keys])
+    asked = keys[:5] + ["../outside.txt"] + keys[5:]
+
+    failed = delete_keys(Storage(bucket), asked)
+
+    assert failed == ["../outside.txt"]
+    assert bucket.stored == set()
+    assert [len(batch) for batch in bucket.deletions] == [999, 501]
+    assert "../outside.txt: Attempted access" in caplog.text
+
+
+def _refuses_keys_outside():
+    class Storage(_S3Storage):
+        def _normalize_name(self, name):
+            if name.startswith(".."):
+                raise ValueError(f"Attempted access to '{name}' denied.")
+            return super()._normalize_name(name)
+
+    return Storage
+
+
+def test_deleting_keys_on_s3_returns_mixed_failures_in_the_order_given():
+    # One key the object store refuses to delete, then one the storage does
+    # not accept, which fails before the request is sent; and so again, with
+    # the keys the other way round
+    keys = ["blocked.txt", "../outside.txt", "a.txt", "../other.txt", "denied.txt"]
+    bucket = _Bucket(
+        ["media/blocked.txt", "media/a.txt", "media/denied.txt"],
+        errors=["media/blocked.txt", "media/denied.txt"],
+    )
+
+    failed = delete_keys(_refuses_keys_outside()(bucket), keys)
+
+    assert failed == ["blocked.txt", "../outside.txt", "../other.txt", "denied.txt"]
+    assert bucket.stored == {"media/blocked.txt", "media/denied.txt"}
+
+
+def test_deleting_keys_on_s3_returns_a_failed_request_in_the_order_given():
+    # The request fails as a whole, after a key of its batch failed on its
+    # own, and before one of the next batch does
+    keys = ["a.txt", "../outside.txt", "b.txt"] + [f"{i}.txt" for i in range(997)]
+    keys += ["../other.txt", "c.txt"]
+    bucket = _Bucket([f"media/{key}" for key in keys if not key.startswith("..")])
+    delete_objects = bucket.delete_objects
+
+    def fail_the_first_request(Delete):
+        if not bucket.deletions:
+            bucket.deletions.append([])
+            raise OSError("connection reset")
+        return delete_objects(Delete)
+
+    bucket.delete_objects = fail_the_first_request
+
+    failed = delete_keys(_refuses_keys_outside()(bucket), keys)
+
+    assert failed == keys[:1001]
+    assert bucket.stored == {
+        f"media/{key}" for key in keys[:1000] if not key.startswith("..")
+    }
+
+
+def test_deleting_keys_on_s3_sends_no_request_without_a_key_to_delete():
+    class Storage(_S3Storage):
+        def _normalize_name(self, name):
+            raise ValueError("denied")
+
+    bucket = _Bucket(["media/a.txt"])
+
+    assert delete_keys(Storage(bucket), ["../a.txt"]) == ["../a.txt"]
+    assert bucket.deletions == []
+
+
+def test_deleting_keys_on_s3_returns_the_keys_of_a_request_that_failed(caplog):
+    # The second of three requests does not reach the object store: its keys
+    # are not deleted, those of the other two are
+    keys = [f"run/tiles/{i}.jpg" for i in range(2500)]
+    bucket = _Bucket([f"media/{key}" for key in keys])
+    delete_objects = bucket.delete_objects
+
+    def fail_the_second_request(Delete):
+        if len(bucket.deletions) == 1:
+            bucket.deletions.append([])
+            raise OSError("connection reset")
+        return delete_objects(Delete)
+
+    bucket.delete_objects = fail_the_second_request
+
+    failed = delete_keys(_S3Storage(bucket), keys)
+
+    assert failed == keys[1000:2000]
+    assert bucket.stored == {f"media/{key}" for key in failed}
+    assert "Could not delete 1000 derived file(s)" in caplog.text
 
 
 def test_listing_a_folder_skips_the_names_a_storage_lists_for_empty_segments():
