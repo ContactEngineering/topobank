@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import zipfile
+from urllib.parse import quote
 
 from django.contrib.auth import get_user_model as _get_user_model
 from django.core.management.base import BaseCommand, CommandError
@@ -38,7 +39,8 @@ def get_container_url(source):
     match = DOI_REGEX.fullmatch(source)
     # A DOI without prefix could also be a relative path
     if match and not os.path.exists(source):
-        return f"https://doi.org/{match.group(1)}"
+        # A DOI may contain characters that mean something else in a URL
+        return f"https://doi.org/{quote(match.group(1), safe='/')}"
     return None
 
 

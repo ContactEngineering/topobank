@@ -112,6 +112,15 @@ def test_get_container_url(source, url):
     assert get_container_url(source) == url
 
 
+def test_doi_is_quoted_in_url():
+    # "#" and "?" are part of the DOI, not a fragment or a query
+    assert (
+        get_container_url("10.1234/sample#v2?x")
+        == "https://doi.org/10.1234/sample%23v2%3Fx"
+    )
+    assert get_container_url("10.1234/a/b") == "https://doi.org/10.1234/a/b"
+
+
 def test_existing_file_takes_precedence_over_doi(tmp_path, monkeypatch):
     (tmp_path / "10.57703").mkdir()
     (tmp_path / "10.57703" / "surface.zip").touch()
