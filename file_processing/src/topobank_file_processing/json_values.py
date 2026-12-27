@@ -9,13 +9,23 @@ place they are converted.
 JSON has no word for a number that is not finite: NaN and infinities become
 None. Reading the JSON back therefore gives None where there was NaN or an
 infinity, and cannot tell those apart.
+
+`ExtendedJSONEncoder` is `to_json` as an encoder class for `json.dumps` and
+`json.dump`, which also takes Pydantic models and refuses unknown objects.
 """
 
 import base64
 import datetime
+import decimal
 import json
 import math
 import numbers
+import uuid
+
+import numpy as np
+import pydantic
+
+_DURATION = pydantic.TypeAdapter(datetime.timedelta)
 
 
 def to_json(value, default=str):
@@ -74,3 +84,42 @@ def _key(key):
         if not math.isfinite(number):
             return json.dumps(number)  # "NaN", "Infinity" or "-Infinity"
     return str(key)
+
+
+class ExtendedJSONEncoder(json.JSONEncoder):
+    """JSON encoder for results, built on `to_json`: NumPy numbers and arrays
+    become numbers and lists (also of masked arrays, whose masked entries
+    become null), xarray and other array-likes become lists, and Pydantic
+    models become what `model_dump` gives.
+
+    A number that is not finite (NaN, an infinity) becomes null, which JSON has
+    in its place: reading back gives None and cannot tell NaN from infinity.
+
+    UUIDs and decimals become text and durations ISO 8601 text. Anything else is
+    refused with a `TypeError`, so a result never stores the mere text of an
+    unknown object.
+    """
+
+    def iterencode(self, o, _one_shot=False):
+        # `encode` (`json.dumps`) and `json.dump` both come here
+        return super().iterencode(to_json(o, self._convert), _one_shot)
+
+    def default(self, obj):
+        if isinstance(obj, (decimal.Decimal, uuid.UUID)):
+            return str(obj)
+        if isinstance(obj, datetime.timedelta):
+            return _DURATION.dump_python(obj, mode="json")
+        return super().default(obj)
+
+    def _convert(self, obj):
+        if isinstance(obj, pydantic.BaseModel):
+            return to_json(obj.model_dump(), self._convert)
+        if hasattr(obj, "__array__"):  # xarray, say
+            array = np.asarray(obj)
+            # An object that is its own array's only element would come back
+            if not (
+                array.ndim == 0 and array.dtype.kind == "O" and array.item() is obj
+            ):
+                return to_json(array, self._convert)
+        # `self.default`, which a `default=` callback or a subclass replaces
+        return to_json(self.default(obj), self._convert)

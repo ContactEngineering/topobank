@@ -2,8 +2,7 @@ import json
 import warnings
 
 from django.core.files.base import ContentFile
-
-from .json import ExtendedJSONEncoder
+from topobank_file_processing.json_values import ExtendedJSONEncoder
 
 JSON_CONSTANTS = {
     "NaN": float("nan"),

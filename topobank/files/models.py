@@ -19,10 +19,10 @@ from django.db.models.functions import Coalesce
 from django.dispatch import Signal
 from django.utils import timezone
 from storages.utils import clean_name
+from topobank_file_processing.json_values import ExtendedJSONEncoder
 
 from ..authorization.mixins import PermissionMixin
 from ..authorization.models import AuthorizedManager
-from ..supplib.json import ExtendedJSONEncoder
 from .missing import missing_file_guard
 from .utils import confined_key, file_storage_path, is_folder_filename, is_storage_key
 

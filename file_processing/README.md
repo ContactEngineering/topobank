@@ -54,6 +54,7 @@ listed in the request by its import path.
 | `rendering` | writers of the thumbnail and of JPEG deep zoom images |
 | `steps` | the processing steps `squeezed` (always run), `thumbnail`, `pyramid` and `metadata`, and resolving a deployment's own |
 | `inspection` | `inspect_datafile`, the compute core |
+| `json_values` | `to_json`, the conversion of values to JSON, and `ExtendedJSONEncoder`, the same as an encoder class |
 
 ## Development
 

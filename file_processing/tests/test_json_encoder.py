@@ -13,7 +13,7 @@ try:
 except ModuleNotFoundError:
     jnp = np
 
-from topobank.supplib.json import ExtendedJSONEncoder
+from topobank_file_processing.json_values import ExtendedJSONEncoder
 
 
 class SampleModel(BaseModel):
@@ -121,7 +121,7 @@ def test_json_dump_converts_like_json_dumps(tmp_path):
     assert json.loads(path.read_text()) == {"x": [1.0, None]}
 
 
-def test_what_django_encodes_is_still_encoded():
+def test_identifiers_decimals_durations_and_dates_are_encoded():
     value = {
         "uuid": uuid.UUID("12345678-1234-5678-1234-567812345678"),
         "decimal": decimal.Decimal("1.10"),
@@ -131,7 +131,7 @@ def test_what_django_encodes_is_still_encoded():
     assert json.loads(json.dumps(value, cls=ExtendedJSONEncoder)) == {
         "uuid": "12345678-1234-5678-1234-567812345678",
         "decimal": "1.10",
-        "duration": "P0DT00H01M30S",
+        "duration": "PT1M30S",
         "date": "2026-12-20",
     }
 

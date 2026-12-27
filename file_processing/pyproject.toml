@@ -34,7 +34,7 @@ dependencies = [
 pyramid = ["SurfaceTopography[zarr]>=1.31.0"]
 # `S3Storage`
 s3 = ["boto3"]
-dev = ["pytest", "import-linter"]
+dev = ["pytest", "import-linter", "xarray"]
 
 [project.urls]
 repository = "https://github.com/ContactEngineering/topobank"
