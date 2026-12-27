@@ -77,3 +77,42 @@ def test_a_confirmed_file_is_left_alone_when_the_ceiling_is_lowered(
 
     assert Manifest.objects.get(pk=manifest.pk).confirm_upload() is True
     assert default_storage.exists(path)
+
+
+@pytest.mark.django_db
+def test_a_stale_instance_does_not_delete_a_file_confirmed_meanwhile(
+    user_alice, settings
+):
+    """Another caller confirmed it, under a ceiling that admitted it."""
+    manifest, path = uploaded(user_alice, "raw")
+    stale = Manifest.objects.get(pk=manifest.pk)
+    assert manifest.confirm_upload() is True
+    settings.TOPOBANK_MAX_MEASUREMENT_UPLOAD_BYTES = 4
+    assert not stale.file
+
+    assert stale.confirm_upload() is True
+
+    assert default_storage.exists(path)
+    assert stale.file
+    assert stale.size_bytes == 6
+
+
+@pytest.mark.django_db
+def test_a_failed_deletion_is_raised_to_a_caller_that_asks_for_storage_errors(
+    user_alice, settings, mocker
+):
+    """So that the sweep keeps the manifest, the only record of the object."""
+    settings.TOPOBANK_MAX_MEASUREMENT_UPLOAD_BYTES = 4
+    manifest, path = uploaded(user_alice, "raw")
+    mocker.patch(
+        "topobank.files.models.default_storage.delete",
+        side_effect=OSError("storage is down"),
+    )
+
+    with pytest.raises(OSError):
+        manifest.confirm_upload(raise_storage_errors=True)
+    # Without the flag the upload is unconfirmed, as when storage cannot be asked
+    assert manifest.confirm_upload() is False
+
+    manifest.refresh_from_db()
+    assert not manifest.file

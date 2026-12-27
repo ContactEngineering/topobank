@@ -392,23 +392,9 @@ class Manifest(PermissionMixin, models.Model):
 
             max_bytes = max_upload_bytes(self.kind)
             if size_bytes > max_bytes:
-                _log.warning(
-                    "Upload for manifest %s at '%s' has %d bytes, more than the "
-                    "%d allowed; deleting it instead of confirming it.",
-                    self.id,
-                    storage_path,
-                    size_bytes,
-                    max_bytes,
+                return self._refuse_oversized_upload(
+                    storage_path, size_bytes, max_bytes, raise_storage_errors
                 )
-                try:
-                    default_storage.delete(storage_path)
-                except Exception as exc:
-                    _log.warning(
-                        "Could not delete the oversized upload at '%s': %s",
-                        storage_path,
-                        exc,
-                    )
-                return False
         _log.debug("...found file, updating manifest.")
         now = timezone.now()
         previous = (self.file, self.size_bytes, self.confirmed_at)
@@ -447,6 +433,51 @@ class Manifest(PermissionMixin, models.Model):
             # Someone else confirmed it first
             self.refresh_from_db(fields=["file", "confirmed_at", "size_bytes"])
         return bool(self.file)
+
+    def _refuse_oversized_upload(
+        self, storage_path, size_bytes, max_bytes, raise_storage_errors
+    ) -> bool:
+        """Delete an upload that is over the ceiling of its kind (see
+        `confirm_upload`). Returns whether the manifest has a file.
+
+        This instance may be stale: another caller may have confirmed the
+        upload since it was loaded, under a ceiling that admitted it. So the
+        row decides, locked while the object is deleted, which also keeps a
+        concurrent confirmation out until the object is gone.
+        """
+        with transaction.atomic():
+            row = (
+                Manifest.objects.select_for_update()
+                .filter(pk=self.pk)
+                .values_list("file", flat=True)
+                .first()
+            )
+            if row:
+                # Confirmed already: a confirmed file is left alone
+                self.refresh_from_db(fields=["file", "confirmed_at", "size_bytes"])
+                return True
+            _log.warning(
+                "Upload for manifest %s at '%s' has %d bytes, more than the "
+                "%d allowed; deleting it instead of confirming it.",
+                self.id,
+                storage_path,
+                size_bytes,
+                max_bytes,
+            )
+            try:
+                default_storage.delete(storage_path)
+            except Exception as exc:
+                # The object is still there. A caller that must tell that from
+                # a missing file (the sweep, which would otherwise drop the
+                # manifest and with it the record of the object) gets the error.
+                if raise_storage_errors:
+                    raise
+                _log.warning(
+                    "Could not delete the oversized upload at '%s': %s",
+                    storage_path,
+                    exc,
+                )
+        return False
 
     def finish_upload(self, file=None):
         """Confirm the upload (see `confirm_upload`), or store `file` as it."""
