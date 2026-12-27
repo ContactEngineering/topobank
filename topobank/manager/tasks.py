@@ -89,19 +89,64 @@ def _fetch_remote_container(session, async_download_url, timeout=CONTAINER_TIMEO
     return response.content
 
 
+def download_container(url):
+    """
+    Download the container that a URL refers to.
+
+    The URL is typically the DOI or the landing page of a publication. Asked for
+    JSON, it describes how to obtain the container: a publication that has an
+    archived container advertises it as 'download_url'; that file is the one its
+    DOI refers to, and fetching it is a plain GET. Otherwise the remote has to
+    assemble the archive first, which is what 'async_download_url' is for. A URL
+    that returns a ZIP file is taken to be the container itself.
+
+    Parameters
+    ----------
+    url : str
+        The URL of the container.
+
+    Returns
+    -------
+    bytes
+        The container.
+
+    Raises
+    ------
+    requests.exceptions.RequestException
+        If the request to the URL fails or its response is neither JSON nor a
+        ZIP file.
+    KeyError
+        If the response from the URL describes no way to download the container.
+    RuntimeError
+        If the remote instance cannot prepare the container.
+    """
+    # If we send json as a request header, then contact.engineering will respond with a JSON dictionary
+    with requests.Session() as session:
+        response = session.get(url, headers={'Accept': 'application/json'})
+        response.raise_for_status()
+        # Also an archive with something in front of it, e.g. a self-extracting one
+        if zipfile.is_zipfile(io.BytesIO(response.content)):
+            return response.content
+        data = response.json()
+
+        download_url = data.get('download_url')
+        if download_url is None:
+            # No archived container; ask the remote to build one
+            return _fetch_remote_container(session, data['async_download_url'])
+
+        # Serve the archived container directly
+        response = session.get(download_url)
+        response.raise_for_status()
+        return response.content
+
+
 @app.task
 def import_container_from_url(user, url, tag=None):
     """
     Import a container from a URL and store it in the database.
 
-    This function sends a request to a specified URL expecting a JSON response
-    that describes how to obtain the container, downloads it, imports it into
-    the database, and notifies the requesting user of the successful import.
-
-    A publication that has an archived container advertises it as
-    'download_url'; that file is the one its DOI refers to, and fetching it is a
-    plain GET. Otherwise the remote has to assemble the archive first, which is
-    what 'async_download_url' is for.
+    Downloads the container (see `download_container`), imports it into the
+    database, and notifies the requesting user of the successful import.
 
     Parameters
     ----------
@@ -132,25 +177,7 @@ def import_container_from_url(user, url, tag=None):
     RuntimeError
         If the remote instance cannot prepare the container.
     """
-    # If we send json as a request header, then contact.engineering will respond with a JSON dictionary
-    with requests.Session() as session:
-        response = session.get(url, headers={'Accept': 'application/json'})
-        response.raise_for_status()
-        data = response.json()
-
-        download_url = data.get('download_url')
-        if download_url is None:
-            # No archived container; ask the remote to build one
-            container = _fetch_remote_container(
-                session, data['async_download_url']
-            )
-        else:
-            # Serve the archived container directly
-            response = session.get(download_url)
-            response.raise_for_status()
-            container = response.content
-
-        container_file = io.BytesIO(container)
+    container_file = io.BytesIO(download_container(url))
 
     # Get user
     if not isinstance(user, User):

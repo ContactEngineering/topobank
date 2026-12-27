@@ -15,7 +15,7 @@ import pytest
 
 from topobank.manager.export_zip import export_container_zip
 from topobank.manager.models import Surface
-from topobank.manager.tasks import import_container_from_url
+from topobank.manager.tasks import download_container, import_container_from_url
 from topobank.testing.factories import SurfaceFactory, Topography1DFactory, UserFactory
 
 REMOTE_URL = "https://example.org/go/abcde"
@@ -25,7 +25,7 @@ CONTAINER_FILE_URL = "https://example.org/media/container.zip"
 
 
 class _Response:
-    def __init__(self, json_data=None, content=None):
+    def __init__(self, json_data=None, content=b""):
         self._json = json_data
         self.content = content
 
@@ -137,3 +137,24 @@ def test_falls_back_when_the_key_is_absent(mocker, container_bytes):
 def test_reports_a_remote_that_offers_no_download(mocker, container_bytes):
     with pytest.raises(KeyError):
         _run(mocker, {"short_url": "abcde"}, container_bytes)
+
+
+@pytest.mark.django_db
+def test_accepts_the_url_of_a_container(mocker, container_bytes):
+    """A URL that returns a ZIP file is the container itself."""
+    session = FakeSession(None, container_bytes)
+    mocker.patch("topobank.manager.tasks.requests.Session", return_value=session)
+
+    assert download_container(ARCHIVED_URL) == container_bytes
+    assert session.gets == [ARCHIVED_URL]
+    assert session.posts == []
+
+
+def test_accepts_a_container_with_a_header_in_front(mocker, container_bytes):
+    """A ZIP file need not start with its signature, e.g. a self-extracting one."""
+    content = b"#!/bin/sh\n" + container_bytes
+    session = FakeSession(None, content)
+    mocker.patch("topobank.manager.tasks.requests.Session", return_value=session)
+
+    assert download_container(ARCHIVED_URL) == content
+    assert session.gets == [ARCHIVED_URL]
