@@ -6,7 +6,13 @@ from django.dispatch import receiver
 from notifications.models import Notification
 
 from ..authorization import get_permission_model
-from ..files.models import Manifest, ManifestSet, lock_archives, upload_confirmed
+from ..files.models import (
+    Manifest,
+    ManifestSet,
+    folder_deletion,
+    lock_archives,
+    upload_confirmed,
+)
 from .models import Surface, Topography
 from .zip_model import ZipContainer
 
@@ -38,13 +44,19 @@ def pre_delete_topography(sender, instance, using, **kwargs):
     instance.remove_files()
 
 
+@receiver(folder_deletion, sender=ManifestSet)
 @receiver(pre_delete, sender=ManifestSet)
-def pre_delete_derived_folder(sender, instance, using, **kwargs):
+def lock_measurement_of_derived_folder(sender, instance, using, **kwargs):
     """Lock the measurement whose derived folder is deleted before the files in
     it, which are locked after this (`pre_delete_manifest`; Django sends the
     signals of a folder before those of its files). Rerunning a processing step
     takes them in that order: it locks the measurement and then moves the files
-    of the other steps to the new folder (`Topography._attach_derived`)."""
+    of the other steps to the new folder (`Topography._attach_derived`).
+
+    A folder deleted by itself (`folder_deletion`) is locked so before its
+    files are looked up: the files a rerun has moved by then are no longer in
+    it, and stay. Where the folder is deleted with something else (a cascade,
+    a query), which sends only `pre_delete`, they are deleted with it."""
     list(
         Topography.all_objects.using(using)
         .select_for_update()

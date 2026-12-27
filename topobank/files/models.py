@@ -106,6 +106,14 @@ def lock_archives(containers, using=None):
 #: upload and sends nothing.
 upload_confirmed = Signal()
 
+#: Sent by `ManifestSet.delete` (``sender=ManifestSet, instance=..., using=...``)
+#: before it looks up what to delete with the folder, in the transaction of
+#: the deletion: a receiver can lock what moves files out of the folder (a
+#: measurement, of its derived folder), so that the deletion waits for it and
+#: then deletes what is in the folder by then. `pre_delete` is too late for
+#: that: Django sends it once the files to delete are looked up.
+folder_deletion = Signal()
+
 
 class ManifestSet(PermissionMixin, models.Model):
     #
@@ -134,6 +142,12 @@ class ManifestSet(PermissionMixin, models.Model):
 
     def __getitem__(self, item):
         return self.files.all()[item]
+
+    def delete(self, using=None, keep_parents=False):
+        using = using or router.db_for_write(ManifestSet, instance=self)
+        with transaction.atomic(using=using):
+            folder_deletion.send(sender=ManifestSet, instance=self, using=using)
+            return super().delete(using=using, keep_parents=keep_parents)
 
     def open_file(self, filename: str, mode: str = "r"):
         try:

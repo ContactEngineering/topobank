@@ -765,9 +765,12 @@ def test_a_run_writes_its_files_under_its_task_id(broker):
 def test_deleting_a_derived_folder_races_a_partial_refresh(broker):
     """Rerunning one step locks the measurement and then moves the files of the
     other steps. Deleting the folder locks the measurement first as well: it
-    waits for the refresh without holding the files the refresh moves."""
+    waits for the refresh without holding the files the refresh moves, and
+    then deletes what is left in the folder, not the files that were moved."""
     topo = Topography2DFactory(size_x=1, size_y=1)
     old_folder = topo.derived_id
+    old_thumbnail = thumbnail_id(topo)
+    squeezed = Manifest.objects.get(pk=squeezed_id(topo))
     locked, release = threading.Event(), threading.Event()
     attach = Topography._attach_derived
     errors = []
@@ -827,4 +830,9 @@ def test_deleting_a_derived_folder_races_a_partial_refresh(broker):
     assert not ManifestSet.objects.filter(pk=old_folder).exists()
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.derived_id not in (None, old_folder)
-    assert thumbnail_id(stored) is not None
+    assert thumbnail_id(stored) not in (None, old_thumbnail)
+    assert not Manifest.objects.filter(pk=old_thumbnail).exists()
+    # The file of the step that did not run was moved, and survives
+    assert squeezed_id(stored) == squeezed.pk
+    assert default_storage.exists(squeezed.file.name)
+    assert stored.read().heights() is not None
