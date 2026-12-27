@@ -77,6 +77,8 @@ def update_search_vector_on_topography_save(
 @receiver(post_delete, sender=Topography)
 def update_search_vector_on_topography_delete(sender, instance, using, **kwargs):
     _update_parent_search_vector(instance)
+    # Removing a measurement modifies its dataset
+    Surface.measurements_modified(instance.surface_id)
 
 
 def _update_parent_search_vector(topography):
@@ -103,6 +105,8 @@ def update_search_vector_on_topography_tags_change(
 ):
     if action in ("post_add", "post_remove", "post_clear") and not reverse:
         _update_parent_search_vector(instance)
+        # So does tagging one
+        Surface.measurements_modified(instance.surface_id)
 
 
 @receiver(post_delete, sender=ZipContainer)

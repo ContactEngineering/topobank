@@ -853,6 +853,7 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
                         output_field=models.PositiveIntegerField(),
                     )
                 )
+                Surface.measurements_modified(self.pk)
 
     def save(self, *args, **kwargs):
         created = self.pk is None
@@ -975,6 +976,19 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
                 flatten_for_search(tag.name) for tag in topography.tags.all()
             ]
         return " ".join(part for part in parts if part)
+
+    @staticmethod
+    def measurements_modified(*surface_ids):
+        """Record that measurements of these datasets were added, edited,
+        moved, reordered or removed: that modifies the dataset, whose
+        `updated_at` lists order by and show.
+
+        A queryset update, like `update_search_vector`: no `save`, no signals,
+        and no harm if a dataset is gone.
+        """
+        ids = [pk for pk in surface_ids if pk is not None]
+        if ids:
+            Surface.all_objects.filter(pk__in=ids).update(updated_at=timezone.now())
 
     def update_search_vector(self):
         """Recompute and store the full-text search vector for this dataset.
@@ -1617,6 +1631,8 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
 
         # Reset to no refresh
         refresh_dependent_data = False
+        # The dataset the measurement is in before this save, if another
+        previous_surface_id = None
 
         # Strategies to detect changes in significant fields:
         # https://stackoverflow.com/questions/1355150/when-saving-how-can-you-check-if-a-field-has-changed
@@ -1626,6 +1642,7 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         except self.DoesNotExist:
             pass  # Do nothing, we have just created a new topography
         else:
+            previous_surface_id = old_obj.surface_id
             if _log.isEnabledFor(logging.DEBUG) and update_fields is not None:
                 # Values of the columns this save leaves alone that differ
                 # from the row's: stale, or set on the instance and dropped
@@ -1721,6 +1738,14 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             super().save(*args, **kwargs)
         if refresh_dependent_data:
             self.refresh_from_db(fields=["data_version"])
+
+        # A measurement that is added, edited, moved, or marked for deletion or
+        # restored modifies its dataset. Not the saves of the task machinery,
+        # which write only what is `_OWNED_ELSEWHERE`, nor processing, which
+        # does not save through this method: neither is anybody's change.
+        # After the save, like the dataset's search vector (`signals`).
+        if created or not set(update_fields) <= self._OWNED_ELSEWHERE:
+            Surface.measurements_modified(self.surface_id, previous_surface_id)
 
         # Check if we need to run the update task. This comes after the save, so
         # that a run which has not started yet reads the new values: a run still
