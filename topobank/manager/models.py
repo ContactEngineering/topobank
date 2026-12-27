@@ -1754,15 +1754,20 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         elif not set(update_fields) <= self._OWNED_ELSEWHERE:
             # A save that does not write the dataset leaves the measurement
             # where the row has it, whatever dataset the instance carries.
-            # Read now that the row is written, not taken from the read before
-            # the save: a move may have committed in between, and the edit is
-            # then in the dataset it moved to. No lock is needed (nor could one
-            # be taken on the dataset after the measurement's row): a move
-            # after this read modifies both of its datasets itself
-            Surface.measurements_modified(
-                Topography.all_objects.filter(pk=self.pk)
-                .values_list("surface_id", flat=True)
-                .first()
+            # This save has locked the measurement's row and not its dataset,
+            # which must not be locked after it: in a caller's transaction a
+            # reorder that holds the dataset and waits for the measurement
+            # would deadlock with that. So the dataset is modified once the
+            # transaction is committed and the row released (at once, without
+            # a transaction), and it is the one the row is in then: a move
+            # may have committed between this save's read and its write
+            pk = self.pk
+            transaction.on_commit(
+                lambda: Surface.measurements_modified(
+                    Topography.all_objects.filter(pk=pk)
+                    .values_list("surface_id", flat=True)
+                    .first()
+                )
             )
 
         # Check if we need to run the update task. This comes after the save, so

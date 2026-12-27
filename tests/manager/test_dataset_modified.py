@@ -4,9 +4,12 @@ A dataset counts as modified when its measurements are: lists order datasets by
 and leaves the date alone.
 """
 
+import threading
 from datetime import datetime, timezone
+from unittest import mock
 
 import pytest
+from django.db import connection, transaction
 from django.db.models.signals import pre_save
 
 from topobank.manager.models import Surface, Topography
@@ -29,6 +32,14 @@ def _age(*surfaces):
 
 def _modified(surface):
     return Surface.all_objects.get(pk=surface.pk).updated_at > LONG_AGO
+
+
+@pytest.fixture
+def committed(django_capture_on_commit_callbacks):
+    """Runs what a block leaves for the commit of its transaction, as a save
+    of single fields does with modifying the dataset; without a transaction
+    that is done at once, but a test runs in one."""
+    return lambda: django_capture_on_commit_callbacks(execute=True)
 
 
 @pytest.fixture
@@ -59,9 +70,10 @@ def test_editing_a_measurement_modifies_the_dataset(surface, topo):
 
 
 @pytest.mark.django_db
-def test_editing_single_fields_modifies_the_dataset(surface, topo):
+def test_editing_single_fields_modifies_the_dataset(surface, topo, committed):
     topo.name = "Another name"
-    topo.save(update_fields=["name"])
+    with committed():
+        topo.save(update_fields=["name"])
     assert _modified(surface)
 
 
@@ -80,12 +92,17 @@ def test_reordering_measurements_modifies_the_dataset(surface, topo):
 
 
 @pytest.mark.django_db
-def test_removing_and_restoring_a_measurement_modify_the_dataset(surface, topo):
-    topo.lazy_delete(deleted_by=UserFactory())
+def test_removing_and_restoring_a_measurement_modify_the_dataset(
+    surface, topo, committed
+):
+    # Both save single fields
+    with committed():
+        topo.lazy_delete(deleted_by=UserFactory())
     assert _modified(surface)
 
     _age(surface)
-    Topography.all_objects.get(pk=topo.pk).restore()
+    with committed():
+        Topography.all_objects.get(pk=topo.pk).restore()
     assert _modified(surface)
 
 
@@ -121,31 +138,35 @@ def moved(surface, topo):
 
 
 @pytest.mark.django_db
-def test_a_save_that_leaves_the_dataset_alone_modifies_the_one_it_is_in(surface, topo):
+def test_a_save_that_leaves_the_dataset_alone_modifies_the_one_it_is_in(
+    surface, topo, committed
+):
     """Whatever dataset the instance carries."""
     unrelated = SurfaceFactory(created_by=surface.created_by)
     _age(surface, unrelated)
     topo = Topography.objects.get(pk=topo.pk)
     topo.surface = unrelated
     topo.name = "Another name"
-    topo.save(update_fields=["name"])
+    with committed():
+        topo.save(update_fields=["name"])
     assert Topography.objects.get(pk=topo.pk).surface_id == surface.pk
     assert _modified(surface)
     assert not _modified(unrelated)
 
 
 @pytest.mark.django_db
-def test_editing_single_fields_of_a_moved_measurement(moved):
+def test_editing_single_fields_of_a_moved_measurement(moved, committed):
     stale, left, destination = moved
     stale.name = "Another name"
-    stale.save(update_fields=["name"])
+    with committed():
+        stale.save(update_fields=["name"])
     assert _modified(destination)
     assert not _modified(left)
 
 
 @pytest.mark.django_db
 def test_editing_single_fields_of_a_measurement_that_moves_during_the_save(
-    surface, topo
+    surface, topo, committed
 ):
     """A move that commits after the save read the row and before it writes it:
     the edit is written to the measurement in the dataset it moved to."""
@@ -162,7 +183,8 @@ def test_editing_single_fields_of_a_measurement_that_moves_during_the_save(
     pre_save.connect(move, sender=Topography)
     try:
         topo.name = "Another name"
-        topo.save(update_fields=["name"])
+        with committed():
+            topo.save(update_fields=["name"])
     finally:
         pre_save.disconnect(move, sender=Topography)
 
@@ -170,6 +192,40 @@ def test_editing_single_fields_of_a_measurement_that_moves_during_the_save(
     assert (stored.name, stored.surface_id) == ("Another name", destination.pk)
     assert _modified(destination)
     assert not _modified(surface)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_editing_single_fields_in_a_transaction_leaves_the_dataset_unlocked():
+    """The save locks the measurement's row. Its dataset is not locked after
+    it, which a reorder that holds the dataset and waits for the measurement
+    would deadlock with, but modified when the transaction is committed."""
+    surface = SurfaceFactory()
+    topo = Topography1DFactory(surface=surface)
+    _age(surface)
+    topo = Topography.objects.get(pk=topo.pk)
+    locked = []
+
+    def lock_the_dataset():
+        # As a reorder does first; raises if the row is locked
+        try:
+            with transaction.atomic():
+                locked.append(
+                    Surface.all_objects.select_for_update(nowait=True)
+                    .get(pk=surface.pk)
+                    .pk
+                )
+        finally:
+            connection.close()
+
+    with transaction.atomic():
+        topo.measurement_date = LONG_AGO.date()
+        topo.save(update_fields=["measurement_date"])
+        thread = threading.Thread(target=lock_the_dataset)
+        thread.start()
+        thread.join()
+        assert locked == [surface.pk]
+        assert not _modified(surface)
+    assert _modified(surface)
 
 
 @pytest.mark.django_db
@@ -197,6 +253,22 @@ def test_tagging_a_moved_measurement_modifies_the_dataset_it_is_in(moved):
     stale.tags.add("a-tag")
     assert _modified(destination)
     assert not _modified(left)
+
+
+@pytest.mark.django_db
+def test_tagging_a_moved_measurement_writes_only_the_dataset_it_is_in(moved):
+    """The dataset it left is not written, so not locked: locking that one and
+    then the other could deadlock with a move the other way."""
+    stale, left, destination = moved
+    with mock.patch.object(
+        Surface, "update_search_vector", autospec=True
+    ) as update_search_vector, mock.patch.object(
+        Surface, "measurements_modified"
+    ) as measurements_modified:
+        stale.tags.add("a-tag")
+    written = {call.args[0].pk for call in update_search_vector.call_args_list}
+    written |= {pk for call in measurements_modified.call_args_list for pk in call.args}
+    assert written == {destination.pk}
 
 
 @pytest.mark.django_db
