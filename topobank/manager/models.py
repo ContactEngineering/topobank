@@ -95,7 +95,7 @@ from ..exceptions import TaskBackendError
 from ..files.missing import missing_file_guard, report_missing_file
 from ..files.models import Manifest, ManifestSet
 from ..settings import defaults
-from ..taskapp.models import TaskStateModel
+from ..taskapp.models import TaskRun, TaskStateModel
 from ..taskapp.utils import in_celery_worker_process, run_task
 from ..utils.timer import Timer
 from .storage import DjangoStorage, delete_keys, list_keys
@@ -425,6 +425,12 @@ class ThumbnailGenerationException(Exception):
 
 class SqueezedDatafileGenerationException(ThumbnailGenerationException):
     """Failure while generating squeezed data files for a topography."""
+
+    pass
+
+
+class PyramidGenerationException(ThumbnailGenerationException):
+    """Failure while generating the height pyramid for a topography."""
 
     pass
 
@@ -2251,6 +2257,14 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             st_topo = self.read()
         return self._write_derived("thumbnail", st_topo)
 
+    def _make_pyramid(self, st_topo=None):
+        # Only if the deployment runs the step
+        if self._configured_step("pyramid", builtin=False) is None:
+            return None, None
+        if st_topo is None:
+            st_topo = self.read()
+        return self._write_derived("pyramid", st_topo)
+
     def _make_squeezed(self, st_topo=None):
         if st_topo is None:
             st_topo = self.read(allow_squeezed=False)
@@ -2306,6 +2320,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
 
         `data_version` is the version of the data the files were computed for,
         if known (see `_derived_version_after`).
+
+        Returns whether the files were swapped in: False where they were
+        deleted because the measurement is gone or was dispatched again.
         """
         derived_ids = list(self._DERIVED_COLUMNS)
         previous = {attname: getattr(self, attname) for attname in derived_ids}
@@ -2348,8 +2365,9 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                     setattr(self, attname, row[attname])
             if writer is not None:
                 writer.delete()
-            return
+            return False
         transaction.on_commit(lambda: _delete_all(retired))
+        return True
 
     def _derived(self, name):
         """The derived manifest or folder in field `name`, or None.
@@ -2402,13 +2420,13 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                     exc,
                     exc_info=True,
                 )
-                return
+                return False
             raise error_class(self, str(exc)) from exc
         if entry is None:
             # Not for this kind of measurement
-            return
+            return False
         # A failure to save is no failure to generate: the previous file stays
-        self._attach_written(name, writer, entry, data_version=data_version)
+        return self._attach_written(name, writer, entry, data_version=data_version)
 
     def make_thumbnail(self, none_on_error=True, st_topo=None):
         """Renew the thumbnail.
@@ -2427,6 +2445,49 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             "thumbnail", st_topo, none_on_error, ThumbnailGenerationException,
             "thumbnail",
         )
+
+    def make_pyramid(self, st_topo=None):
+        """Write the height pyramid alone, keeping the other derived files.
+
+        The heights are read as `read` reads them: from the squeezed datafile
+        where that is current, so that a measurement whose data file is gone
+        gets its pyramid too. A failure raises and leaves the measurement as
+        it was.
+
+        Returns
+        -------
+        bool
+            Whether a pyramid was written and is the measurement's now: not for
+            a kind of measurement the step does not apply to, in a deployment
+            that does not run it, or where the measurement was deleted or
+            dispatched for processing meanwhile.
+
+        Raises
+        ------
+        PyramidGenerationException
+        """
+        if self._task_run is not None:
+            # Within a run of this measurement, which guards its own writes. The
+            # run has the measurement started, so this comes before the check of
+            # the state below.
+            return self._rerun_step(
+                "pyramid", st_topo, False, PyramidGenerationException, "height pyramid"
+            )
+        if self.task_state in (self.PENDING, self.STARTED):
+            # Being processed by another: that writes the pyramid, for the data
+            # as it is then
+            return False
+        # Outside a run nothing tells whether the measurement was dispatched
+        # meanwhile. Stand in for one with the dispatch this instance was loaded
+        # with: files written from what it held are not swapped in over those
+        # of a later processing (`is_current_task_run`).
+        self._task_run = TaskRun(str(self.task_id), self.task_start_time)
+        try:
+            return self._rerun_step(
+                "pyramid", st_topo, False, PyramidGenerationException, "height pyramid"
+            )
+        finally:
+            self._task_run = None
 
     def make_squeezed(self, none_on_error=True, st_topo=None):
         """Renew the squeezed datafile; the result is saved (see
