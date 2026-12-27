@@ -131,8 +131,20 @@ def delete_keys(storage, keys):
                 failed.append(key)
         return failed
     for start in range(0, len(keys), _DELETE_BATCH_SIZE):
-        batch = keys[start : start + _DELETE_BATCH_SIZE]
-        object_keys = [_object_key(storage, key) for key in batch]
+        batch, object_keys = [], []
+        for key in keys[start : start + _DELETE_BATCH_SIZE]:
+            try:
+                object_key = _object_key(storage, key)
+            except Exception as exc:
+                # Not a key of this storage (`../a.txt` leaves its location):
+                # a failure of this key alone, the others are still deleted
+                _log.warning("Could not delete derived file %s: %s", key, exc)
+                failed.append(key)
+                continue
+            batch.append(key)
+            object_keys.append(object_key)
+        if not batch:
+            continue
         try:
             response = bucket.delete_objects(
                 Delete={

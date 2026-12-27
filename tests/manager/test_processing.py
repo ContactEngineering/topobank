@@ -1913,6 +1913,40 @@ def test_deleting_keys_on_s3_takes_a_request_per_thousand(caplog):
     assert failed == ["run/tiles/7.jpg"]
 
 
+def test_deleting_keys_on_s3_returns_a_key_the_storage_does_not_accept(caplog):
+    # A key outside the storage's location is refused when it is turned into
+    # an object key (`S3Storage._normalize_name` raises SuspiciousOperation):
+    # that key failed, and the others, in this request and later ones, are
+    # deleted
+    class Storage(_S3Storage):
+        def _normalize_name(self, name):
+            if name.startswith(".."):
+                raise ValueError(f"Attempted access to '{name}' denied.")
+            return super()._normalize_name(name)
+
+    keys = [f"run/tiles/{i}.jpg" for i in range(1500)]
+    bucket = _Bucket([f"media/{key}" for key in keys])
+    asked = keys[:5] + ["../outside.txt"] + keys[5:]
+
+    failed = delete_keys(Storage(bucket), asked)
+
+    assert failed == ["../outside.txt"]
+    assert bucket.stored == set()
+    assert [len(batch) for batch in bucket.deletions] == [999, 501]
+    assert "../outside.txt: Attempted access" in caplog.text
+
+
+def test_deleting_keys_on_s3_sends_no_request_without_a_key_to_delete():
+    class Storage(_S3Storage):
+        def _normalize_name(self, name):
+            raise ValueError("denied")
+
+    bucket = _Bucket(["media/a.txt"])
+
+    assert delete_keys(Storage(bucket), ["../a.txt"]) == ["../a.txt"]
+    assert bucket.deletions == []
+
+
 def test_deleting_keys_on_s3_returns_the_keys_of_a_request_that_failed(caplog):
     # The second of three requests does not reach the object store: its keys
     # are not deleted, those of the other two are
