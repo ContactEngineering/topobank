@@ -6,7 +6,7 @@ from django.dispatch import receiver
 from notifications.models import Notification
 
 from ..authorization import get_permission_model
-from ..files.models import Manifest, lock_manifests, upload_confirmed
+from ..files.models import Manifest, ManifestSet, lock_archives, upload_confirmed
 from .models import Surface, Topography
 from .zip_model import ZipContainer
 
@@ -36,6 +36,22 @@ def pre_delete_topography(sender, instance, using, **kwargs):
     ).first()
     _remove_notifications(instance)
     instance.remove_files()
+
+
+@receiver(pre_delete, sender=ManifestSet)
+def pre_delete_derived_folder(sender, instance, using, **kwargs):
+    """Lock the measurement whose derived folder is deleted before the files in
+    it, which are locked after this (`pre_delete_manifest`; Django sends the
+    signals of a folder before those of its files). Rerunning a processing step
+    takes them in that order: it locks the measurement and then moves the files
+    of the other steps to the new folder (`Topography._attach_derived`)."""
+    list(
+        Topography.all_objects.using(using)
+        .select_for_update()
+        .filter(derived_id=instance.pk)
+        .order_by("pk")
+        .values_list("pk", flat=True)
+    )
 
 
 @receiver(post_delete, sender=Surface)
@@ -107,15 +123,10 @@ def update_search_vector_on_topography_tags_change(
 
 @receiver(pre_delete, sender=ZipContainer)
 def pre_delete_zip_container(sender, instance, using, **kwargs):
-    """Lock the archive before the container's row is deleted: the order in
-    which deleting the archive takes the two (see `lock_manifests`). The
-    archive the row references, which a stale instance need not know."""
-    lock_manifests(
-        ZipContainer._base_manager.using(using)
-        .filter(pk=instance.pk)
-        .values("manifest_id"),
-        using,
-    )
+    """Lock the container's archives before its row is deleted (see
+    `lock_archives`): those the row has, which a stale instance need not know.
+    Whoever deletes several containers locks the archives of all of them first."""
+    lock_archives(ZipContainer._base_manager.filter(pk=instance.pk), using)
 
 
 @receiver(post_delete, sender=ZipContainer)

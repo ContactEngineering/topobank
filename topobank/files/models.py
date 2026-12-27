@@ -69,19 +69,31 @@ def _delete_from_storage(names):
             _log.warning("Could not delete replaced file %s: %s", name, exc)
 
 
-def lock_manifests(pks, using=None):
-    """Lock the manifests `pks` (ids, or a query of them) for a deletion.
+def lock_archives(containers, using=None):
+    """Lock every manifest that deleting `containers` (a query of ZIP
+    containers) deletes: the archives they reference, and whatever else belongs
+    to their permission sets, such as the archive of an earlier export.
 
-    For what references a manifest and deletes it once its own row is
-    deleted (a ZIP container, in `post_delete`): called from its
-    `pre_delete`, it takes the manifest before the row, the order in which
-    deleting the manifest itself takes them (`pre_delete_manifest`, then the
-    update that clears the reference), so that the two cannot deadlock.
+    A container's permission set, and the manifests with it, are deleted once
+    its own row is (in `post_delete`). Called before the first container is
+    deleted, this takes the manifests before the containers, the order in which
+    deleting a manifest takes them (`pre_delete_manifest`, then the update that
+    clears the reference), and all of them in the order of their ids, in which
+    Django deletes several manifests. So no two of these can deadlock.
     """
+    # Ids rather than subqueries, two of which joined by OR would scan the table
+    archives, permissions = set(), set()
+    for manifest_id, permissions_id in containers.using(using).values_list(
+        "manifest_id", "permissions_id"
+    ):
+        archives.add(manifest_id)
+        permissions.add(permissions_id)
     list(
         Manifest.objects.using(using)
         .select_for_update()
-        .filter(pk__in=pks)
+        .filter(
+            Q(pk__in=archives - {None}) | Q(permissions_id__in=permissions - {None})
+        )
         .order_by("pk")
         .values_list("pk", flat=True)
     )

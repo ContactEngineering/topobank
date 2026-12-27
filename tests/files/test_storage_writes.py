@@ -4,6 +4,7 @@ and its entry in the folder published together."""
 
 import io
 import json
+import re
 import threading
 import time
 from types import SimpleNamespace
@@ -1029,6 +1030,7 @@ def test_the_custodian_locks_the_archives_before_it_deletes_the_containers(folde
             permissions=PermissionSet.objects.create(),
             manifest=Manifest.objects.get(folder=folder, filename=filename),
         )
+    archives = set(ZipContainer.objects.values_list("manifest_id", flat=True))
     ZipContainer.objects.update(
         updated_at=timezone.now() - 2 * settings.TOPOBANK_TEMPORARY_DELAY
     )
@@ -1042,8 +1044,84 @@ def test_the_custodian_locks_the_archives_before_it_deletes_the_containers(folde
         i for i, q in enumerate(sql)
         if f'FROM "{table}"' in q and "FOR UPDATE" in q and "ORDER BY" in q
     )
-    assert ZipContainer._meta.db_table in sql[lock] and '"updated_at"' in sql[lock]
+    locked = re.search(r'"id" IN \(([\d, ]+)\)', sql[lock]).group(1)
+    assert {int(pk) for pk in locked.split(",")} == archives
     assert lock < next(
         i for i, q in enumerate(sql)
         if q.startswith(f'DELETE FROM "{ZipContainer._meta.db_table}"')
     )
+
+
+def _exported_twice(container_model, folder, filename):
+    """A container of `container_model` that was exported twice, and its
+    archives: the earlier one, which only its permission set refers to, and the
+    one it references."""
+    container = container_model.objects.create(
+        permissions=PermissionSet.objects.create()
+    )
+    archives = []
+    for version in ("old", "new"):
+        name = f"{version}-{filename}"
+        folder.save_json(name, {"v": 1})
+        Manifest.objects.filter(folder=folder, filename=name).update(
+            folder=None, permissions=container.permissions
+        )
+        archives.append(Manifest.objects.get(permissions=container.permissions, filename=name))
+    container_model.objects.filter(pk=container.pk).update(manifest=archives[-1])
+    return container, *archives
+
+
+def _container_models():
+    from topobank.analysis import custodian as analysis_custodian
+    from topobank.analysis.zip_model import ResultZipContainer
+    from topobank.manager import custodian as manager_custodian
+    from topobank.manager.zip_model import ZipContainer
+
+    return {
+        "datasets": (ZipContainer, manager_custodian),
+        "results": (ResultZipContainer, analysis_custodian),
+    }
+
+
+@pytest.mark.parametrize("kind", ["datasets", "results"])
+@pytest.mark.django_db(transaction=True)
+def test_deleting_a_container_takes_all_its_archives_in_order(folder, kind):
+    """The archive of an earlier export is deleted with the permission set:
+    it is locked with the current one, in the order of their ids."""
+    model, _ = _container_models()[kind]
+    container, old, new = _exported_twice(model, folder, "a.zip")
+    assert old.pk < new.pk
+    _waits_without_holding(
+        lambda: model.objects.get(pk=container.pk).delete(), held=old, free=new
+    )
+    assert not Manifest.objects.filter(pk__in=[old.pk, new.pk]).exists()
+    assert not model.objects.filter(pk=container.pk).exists()
+
+
+@pytest.mark.parametrize("kind", ["datasets", "results"])
+@pytest.mark.django_db(transaction=True)
+def test_the_custodian_takes_the_archives_of_all_containers_in_order(folder, kind):
+    """Containers whose ids sort differently from those of their archives."""
+    from django.conf import settings
+
+    model, custodian = _container_models()[kind]
+    first, first_old, first_new = _exported_twice(model, folder, "a.zip")
+    second, second_old, second_new = _exported_twice(model, folder, "b.zip")
+    # Swapped, so that the container deleted first has the later archives
+    for container, old, new in (
+        (first, second_old, second_new), (second, first_old, first_new)
+    ):
+        Manifest.objects.filter(pk__in=[old.pk, new.pk]).update(
+            permissions=container.permissions
+        )
+        model.objects.filter(pk=container.pk).update(manifest=new)
+    model.objects.update(updated_at=timezone.now() - 2 * settings.TOPOBANK_TEMPORARY_DELAY)
+    others = [first_new, second_old, second_new]
+    assert first_old.pk < min(manifest.pk for manifest in others)
+    _waits_without_holding(
+        custodian.periodic_cleanup, held=first_old, free=second_new
+    )
+    assert not model.objects.exists()
+    assert not Manifest.objects.filter(
+        pk__in=[first_old.pk, *(manifest.pk for manifest in others)]
+    ).exists()

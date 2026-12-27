@@ -6,7 +6,7 @@ from django.dispatch import receiver
 from django.utils import timezone
 
 from ..authorization import get_permission_model
-from ..files.models import ManifestSet, lock_manifests
+from ..files.models import ManifestSet, lock_archives
 from ..manager.models import Topography, measurements_changed, post_refresh_cache
 from .models import WorkflowResult
 from .zip_model import ResultZipContainer
@@ -16,15 +16,10 @@ _log = logging.getLogger(__name__)
 
 @receiver(pre_delete, sender=ResultZipContainer)
 def pre_delete_result_zip_container(sender, instance, using, **kwargs):
-    """Lock the archive before the container's row is deleted: the order in
-    which deleting the archive takes the two (see `lock_manifests`). The
-    archive the row references, which a stale instance need not know."""
-    lock_manifests(
-        ResultZipContainer._base_manager.using(using)
-        .filter(pk=instance.pk)
-        .values("manifest_id"),
-        using,
-    )
+    """Lock the container's archives before its row is deleted (see
+    `lock_archives`): those the row has, which a stale instance need not know.
+    Whoever deletes several containers locks the archives of all of them first."""
+    lock_archives(ResultZipContainer._base_manager.filter(pk=instance.pk), using)
 
 
 @receiver(post_delete, sender=ResultZipContainer)

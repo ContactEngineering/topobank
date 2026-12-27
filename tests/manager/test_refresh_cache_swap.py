@@ -10,13 +10,14 @@ taken the measurement over; the files it wrote are then deleted.
 import contextlib
 import json
 import threading
+import time
 import uuid
 from unittest import mock
 
 import pytest
 from django.contrib.contenttypes.models import ContentType
 from django.core.files.storage import default_storage
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import JSONField
 from topobank_file_processing import inspection, steps
 from topobank_file_processing.files import RUN_FILENAMES, SQUEEZED_FILENAME
@@ -758,3 +759,72 @@ def test_a_run_writes_its_files_under_its_task_id(broker):
     folder = stored.processing_folder(task_id)
     assert stored.derived_file(SQUEEZED_FILENAME).file.name.startswith(f"{folder}/")
     assert stored.thumbnail_file().file.name.startswith(f"{folder}/")
+
+
+@pytest.mark.django_db(transaction=True)
+def test_deleting_a_derived_folder_races_a_partial_refresh(broker):
+    """Rerunning one step locks the measurement and then moves the files of the
+    other steps. Deleting the folder locks the measurement first as well: it
+    waits for the refresh without holding the files the refresh moves."""
+    topo = Topography2DFactory(size_x=1, size_y=1)
+    old_folder = topo.derived_id
+    locked, release = threading.Event(), threading.Event()
+    attach = Topography._attach_derived
+    errors = []
+
+    def attach_once_released(self, result, row):
+        # The measurement is locked here, its files not yet
+        locked.set()
+        assert release.wait(timeout=30)
+        return attach(self, result, row)
+
+    def run(target):
+        def guarded():
+            try:
+                target()
+            except Exception as exc:  # surfaced below
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=guarded)
+        thread.start()
+        return thread
+
+    def deletion_waits():
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE wait_event_type = 'Lock' "
+                    "AND datname = current_database() AND pid <> pg_backend_pid()"
+                )
+                if cursor.fetchone()[0]:
+                    return True
+            time.sleep(0.05)
+        return False
+
+    with mock.patch.object(Topography, "_attach_derived", attach_once_released):
+        refresh = run(
+            lambda: Topography.objects.get(pk=topo.pk).make_thumbnail(
+                none_on_error=False
+            )
+        )
+        deletion = None
+        try:
+            assert locked.wait(timeout=30)
+            deletion = run(lambda: ManifestSet.objects.get(pk=old_folder).delete())
+            waited = deletion_waits()
+        finally:
+            release.set()
+            refresh.join(timeout=30)
+            if deletion is not None:
+                deletion.join(timeout=30)
+    assert waited
+    # A deadlock is an OperationalError in one of the two
+    assert not errors, errors
+    assert not ManifestSet.objects.filter(pk=old_folder).exists()
+    stored = Topography.objects.get(pk=topo.pk)
+    assert stored.derived_id not in (None, old_folder)
+    assert thumbnail_id(stored) is not None

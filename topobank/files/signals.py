@@ -16,7 +16,7 @@ def pre_delete_manifest(sender, instance, using, **kwargs):
     # manifest is locked before the rows that reference it, whose reference
     # Django clears after this: the order in which confirming an upload takes
     # them (`confirm_upload`, which starts the processing of the measurement),
-    # and deleting a measurement or a container (`lock_manifests`).
+    # and deleting a measurement or a container (`lock_archives`).
     current = (
         Manifest.objects.using(using)
         .select_for_update()

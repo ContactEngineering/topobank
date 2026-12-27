@@ -5,7 +5,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from topobank.files.models import Manifest, lock_manifests
+from topobank.files.models import Manifest, lock_archives
 
 from ..taskapp.celeryapp import app
 from ..taskapp.utils import custodian_deadline, delete_tolerating_restrict
@@ -36,9 +36,8 @@ def periodic_cleanup():
             f"Custodian: Deleting {q.count()} temporary ZIP containers."
         )
         with transaction.atomic():
-            # The archives of all of them first, in one order (see
-            # `lock_manifests`)
-            lock_manifests(q.values("manifest_id"))
+            # The archives of all of them first, in one order
+            lock_archives(q)
             q.delete()
 
     # An upload that arrived but whose notification was lost is confirmed and
