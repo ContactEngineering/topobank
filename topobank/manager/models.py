@@ -429,6 +429,12 @@ class SqueezedDatafileGenerationException(ThumbnailGenerationException):
     pass
 
 
+class PyramidGenerationException(ThumbnailGenerationException):
+    """Failure while generating the height pyramid for a topography."""
+
+    pass
+
+
 class TopobankLazySurfaceContainer(SurfaceContainer):
     """Wraps a `Surface` with lazy loading of topography data"""
 
@@ -2251,6 +2257,14 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             st_topo = self.read()
         return self._write_derived("thumbnail", st_topo)
 
+    def _make_pyramid(self, st_topo=None):
+        # Only if the deployment runs the step
+        if self._configured_step("pyramid", builtin=False) is None:
+            return None, None
+        if st_topo is None:
+            st_topo = self.read()
+        return self._write_derived("pyramid", st_topo)
+
     def _make_squeezed(self, st_topo=None):
         if st_topo is None:
             st_topo = self.read(allow_squeezed=False)
@@ -2402,13 +2416,14 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
                     exc,
                     exc_info=True,
                 )
-                return
+                return False
             raise error_class(self, str(exc)) from exc
         if entry is None:
             # Not for this kind of measurement
-            return
+            return False
         # A failure to save is no failure to generate: the previous file stays
         self._attach_written(name, writer, entry, data_version=data_version)
+        return True
 
     def make_thumbnail(self, none_on_error=True, st_topo=None):
         """Renew the thumbnail.
@@ -2426,6 +2441,28 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
         self._rerun_step(
             "thumbnail", st_topo, none_on_error, ThumbnailGenerationException,
             "thumbnail",
+        )
+
+    def make_pyramid(self, st_topo=None):
+        """Write the height pyramid alone, keeping the other derived files.
+
+        The heights are read as `read` reads them: from the squeezed datafile
+        where that is current, so that a measurement whose data file is gone
+        gets its pyramid too. A failure raises and leaves the measurement as
+        it was.
+
+        Returns
+        -------
+        bool
+            Whether a pyramid was written: not for a kind of measurement the
+            step does not apply to, or in a deployment that does not run it.
+
+        Raises
+        ------
+        PyramidGenerationException
+        """
+        return self._rerun_step(
+            "pyramid", st_topo, False, PyramidGenerationException, "height pyramid"
         )
 
     def make_squeezed(self, none_on_error=True, st_topo=None):

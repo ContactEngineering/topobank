@@ -163,7 +163,9 @@ Task processing
         A step applies to the kinds of
         measurement it chooses (``pyramid`` to maps only). After a step is added, or its version or
         options change, ``manage.py reprocess_outdated`` processes the measurements again whose files
-        are out of date.
+        are out of date. ``manage.py make_pyramids`` writes only the ``pyramid`` of the maps that have
+        none (``--published`` for those of published datasets), from the squeezed datafile where that
+        is current: it keeps the other files and also serves a measurement whose data file is gone.
     * - :code:`TOPOBANK_PROCESSING_STEP_OPTIONS`
       - dict
       - :code:`{}`
