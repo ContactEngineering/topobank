@@ -5,7 +5,6 @@ Models related to analyses.
 import json
 import logging
 import warnings
-from datetime import timedelta
 from functools import partial
 from typing import Union
 from urllib.parse import urlparse
@@ -1015,27 +1014,22 @@ class WorkflowResultStaging(models.Model):
     task_id = models.UUIDField(null=True)
     created_at = models.DateTimeField(auto_now_add=True)
     #: When the worker has killed the run at the latest, so that it can no
-    #: longer write to the folder or publish it: the hard time limit of the
-    #: run itself, counted from the creation of the folder (the run started
-    #: before). Null if nothing limits the run; the folder is then kept.
+    #: longer write to the folder or publish it (`taskapp.utils.hard_deadline`).
+    #: Null if that is not known; the folder is then kept.
     expires_at = models.DateTimeField(null=True)
 
     class Meta:
         indexes = [models.Index(fields=["expires_at"])]
 
     @classmethod
-    def create(cls, result, task_id=None, time_limit=None):
+    def create(cls, result, task_id=None, expires_at=None):
         """Create a staging folder for a run `task_id` of `result`, and its
-        record. `time_limit` is the hard time limit of the run in seconds
-        (`taskapp.utils.hard_time_limit`), None if it has none. Returns the
-        folder."""
+        record. `expires_at` is when the worker has killed the run at the
+        latest, None if that is not known. Returns the folder."""
         with transaction.atomic():
             folder = ManifestSet.objects.create(
                 permissions=result.folder.permissions, read_only=True
             )
-            expires_at = None
-            if time_limit is not None:
-                expires_at = timezone.now() + timedelta(seconds=time_limit)
             cls.objects.create(
                 folder=folder, result=result, task_id=task_id, expires_at=expires_at
             )

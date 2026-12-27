@@ -7,9 +7,12 @@ synchronously) executes the whole pipeline in-process, including dependency
 resolution via chords.
 """
 
+import uuid
 from contextlib import contextmanager
+from datetime import timedelta
 
 import pytest
+from django.utils import timezone
 
 # Registers the test workflow implementations ("topobank.testing.test",
 # "...test2" with dependencies, etc.).
@@ -23,6 +26,7 @@ from topobank.analysis.tasks import (
     schedule_workflow,
 )
 from topobank.manager.models import Topography
+from topobank.supplib.dict import SplitDictionaryHere, store_split_dict
 from topobank.testing.factories import TopographyAnalysisFactory
 
 
@@ -342,7 +346,6 @@ def test_the_run_in_progress_keeps_a_deprecation_marked_while_it_ran():
     result deprecated (`pre_delete_surface`); the full save that records the
     run's result must not write back the mark the worker loaded before."""
     from django.db import transaction
-    from django.utils import timezone
 
     from topobank.analysis.tasks import _is_current_run
     from topobank.taskapp.models import TaskRun
@@ -478,3 +481,125 @@ def test_a_run_that_fails_to_record_its_result_keeps_the_files_before(
     # Nothing of the failed run is left
     assert ManifestSet.objects.count() == nb_folders
     assert Manifest.objects.count() == nb_manifests
+
+
+@pytest.mark.django_db
+def test_a_returned_result_that_is_not_recorded_leaves_no_files(
+    two_topos, test_workflow, mocker
+):
+    """The files of a dictionary that a workflow returns are deleted, in
+    storage too, if recording the result fails."""
+    from topobank.analysis import tasks
+    from topobank.files.models import Manifest, ManifestSet
+
+    analysis = _pending_analysis(Topography.objects.first(), "topobank.testing.test")
+    nb_folders = ManifestSet.objects.count()
+    nb_manifests = Manifest.objects.count()
+    returned = {
+        "name": "Returned",
+        "series": [SplitDictionaryHere("series-0", {"x": [1, 2]})],
+    }
+    mocker.patch.object(
+        test_workflow.implementation,
+        "topography_implementation",
+        lambda self, analysis: returned,
+    )
+    written = []
+
+    def store(folder, name, src_dict):
+        content = store_split_dict(folder, name, src_dict)
+        written.extend(manifest.file for manifest in folder.files.all())
+        return content
+
+    mocker.patch.object(tasks, "store_split_dict", store)
+    mocker.patch.object(
+        WorkflowResult, "store_result_data", side_effect=RuntimeError("no")
+    )
+
+    execute_workflow.apply(args=(analysis.id,))
+
+    analysis.refresh_from_db()
+    assert analysis.task_state == WorkflowResult.FAILURE
+    assert analysis.task_error == "no"
+    assert len(written) == 2
+    for file in written:
+        assert not file.storage.exists(file.name)
+    assert ManifestSet.objects.count() == nb_folders
+    assert Manifest.objects.count() == nb_manifests
+
+
+# ---------------------------------------------------------------------------
+# The deadline of a run (when its worker has killed it at the latest)
+# ---------------------------------------------------------------------------
+
+
+def _staging_expiry(monkeypatch, test_workflow, run):
+    """When the staging folder expires that the workflow started by `run`
+    writes to."""
+    from topobank.analysis.models import WorkflowResultStaging
+
+    seen = []
+
+    def computing(self, analysis, progress_recorder=None, timer=None):
+        seen.append(WorkflowResultStaging.objects.get().expires_at)
+        return {"name": "Recorded", "xunit": "m", "series": []}
+
+    monkeypatch.setattr(
+        test_workflow.implementation, "topography_implementation", computing
+    )
+    run()
+    [expires_at] = seen
+    return expires_at
+
+
+@contextmanager
+def _worker_request(task, timelimit):
+    """The request of `task` as in a worker, for a message with `timelimit`
+    (hard, soft)."""
+    task.push_request(
+        id=str(uuid.uuid4()),
+        called_directly=False,
+        is_eager=False,
+        timelimit=timelimit,
+        delivery_info={"routing_key": "analysis"},
+    )
+    try:
+        yield
+    finally:
+        task.pop_request()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("task", [schedule_workflow, perform_analysis])
+def test_a_run_expires_with_the_limit_of_the_message_that_started_it(
+    task, two_topos, test_workflow, monkeypatch
+):
+    """`execute_workflow` runs inside the task the worker received: the limits
+    of that message end it, not those `execute_workflow` declares."""
+    analysis = _pending_analysis(Topography.objects.first(), "topobank.testing.test")
+    eight_hours = 8 * 3600
+    assert execute_workflow.time_limit < eight_hours
+
+    before = timezone.now()
+    with _worker_request(task, (eight_hours, eight_hours)):
+        expires_at = _staging_expiry(
+            monkeypatch, test_workflow, lambda: task.run(analysis.id, False)
+        )
+
+    limit = timedelta(seconds=eight_hours)
+    assert before + limit <= expires_at <= timezone.now() + limit
+
+
+@pytest.mark.django_db
+def test_a_run_without_an_enforced_limit_does_not_expire(
+    two_topos, test_workflow, monkeypatch
+):
+    analysis = _pending_analysis(Topography.objects.first(), "topobank.testing.test")
+
+    expires_at = _staging_expiry(
+        monkeypatch,
+        test_workflow,
+        lambda: schedule_workflow.apply(args=(analysis.id, False)),
+    )
+
+    assert expires_at is None

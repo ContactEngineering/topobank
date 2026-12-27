@@ -5,7 +5,7 @@ import sys
 import time
 import traceback
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import lru_cache
 from typing import Optional
 from uuid import UUID
@@ -213,6 +213,22 @@ def hard_time_limit(celery_task) -> Optional[float]:
     # Resolved as the worker does: per message, then per task, then globally
     limits = getattr(celery_task.request, "timelimit", None) or (None, None)
     return limits[0] or celery_task.time_limit or celery_task.app.conf.task_time_limit
+
+
+def hard_deadline(celery_task, enclosing=None) -> Optional[datetime]:
+    """When the worker has killed the run of ``celery_task`` in progress at the
+    latest, or None if that is not known.
+
+    A run that the task of another one executes in its own process (``.apply()``,
+    or a plain call) has no limits of its own, whatever its task declares: it
+    ends with the enclosing run. Its deadline is ``enclosing``, which the caller
+    passes on.
+    """
+    request = celery_task.request
+    if request.is_eager or request.called_directly:
+        return enclosing
+    limit = hard_time_limit(celery_task)
+    return None if limit is None else timezone.now() + timedelta(seconds=limit)
 
 
 def reclaim_after(celery_task) -> Optional[float]:

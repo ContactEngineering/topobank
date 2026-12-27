@@ -1,7 +1,7 @@
 import json
 import traceback
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Dict
 
 import celery
@@ -21,7 +21,7 @@ from ..taskapp.celeryapp import app
 from ..taskapp.memory import track_memory_usage
 from ..taskapp.models import Configuration, TaskRun
 from ..taskapp.tasks import ProgressRecorder
-from ..taskapp.utils import get_package_version, hard_time_limit
+from ..taskapp.utils import get_package_version, hard_deadline
 from .sizing import check_memory_budget
 from .workflows import WorkflowDefinition
 
@@ -93,6 +93,7 @@ def schedule_workflow(
     force: bool,
     is_dependency: bool = False,
     parent_id: int = None,
+    deadline: datetime = None,
 ):
     """Schedule a workflow, checking and setting up dependencies first.
 
@@ -119,8 +120,14 @@ def schedule_workflow(
         Celery task rather than the (shared) WorkflowResult row, so
         concurrent parents re-running the same dependency each carry their
         own id. (Default: None)
+    deadline : datetime.datetime, optional
+        When the worker has killed the enclosing run at the latest, if this
+        task runs inside another one with ``.apply()`` (see
+        `taskapp.utils.hard_deadline`). (Default: None, not known)
     """
     from .models import WorkflowResult
+
+    deadline = hard_deadline(self, enclosing=deadline)
 
     #
     # Get analysis instance from database
@@ -281,7 +288,11 @@ def schedule_workflow(
     _log.debug(f"{analysis_id}/{self.request.id}: Calling execute_workflow directly.")
     execute_workflow.apply(
         args=(analysis.id, is_dependency),
-        kwargs={"parent_id": parent_id, "queue": celery_queue},
+        kwargs={
+            "parent_id": parent_id,
+            "queue": celery_queue,
+            "deadline": deadline,
+        },
     )
 
 
@@ -473,6 +484,7 @@ def execute_workflow(
     parent_id: int = None,
     waited: int = 0,
     queue: str = None,
+    deadline: datetime = None,
 ):
     """Execute the actual workflow after dependencies are resolved.
 
@@ -499,8 +511,15 @@ def execute_workflow(
     queue : str, optional
         Queue to re-queue on while waiting, when the request does not carry
         one: schedule_workflow runs this task with ``.apply()``. (Default: None)
+    deadline : datetime.datetime, optional
+        When the worker has killed the enclosing run at the latest, if this
+        task runs inside another one with ``.apply()``. Not passed on when
+        re-queueing: the new run has limits of its own. (Default: None, not
+        known)
     """
     from .models import RESULT_FILE_BASENAME, WorkflowResult, WorkflowResultStaging
+
+    deadline = hard_deadline(self, enclosing=deadline)
 
     #
     # Get analysis instance from database
@@ -744,28 +763,25 @@ def execute_workflow(
     finished_dependencies = {key: dep for key, _, dep in dependencies}
 
     def save_result(result, task_state, peak_memory=None, dois=set(), timer=None):
+        # Only store result if the implementation returned one. An
+        # implementation that returns none may have written the file itself:
+        # its copy is filled when it is first read (`result`).
+        #
+        # Written to the staging folder like the implementation's files, and
+        # published with them: storing a file replaces the one of the same name
+        # for good, which no rollback restores. And written before the
+        # transaction: a rollback would remove the records of the new files but
+        # not the files, which `_discard` could then no longer find.
+        content = None
+        if result is not None:
+            content = store_split_dict(staging, RESULT_FILE_BASENAME, result)
         # The row stays locked from the check to the save, so a superseded run
-        # writes neither the result file nor the row: its output, computed for
+        # publishes no file and does not write the row: its output, computed for
         # older data, would otherwise pass for the new run's
         with transaction.atomic():
             if not _is_current_run(analysis):
                 return
-            # Only store result if the implementation returned one. An
-            # implementation that returns none may have written the file itself:
-            # its copy is filled when it is first read (`result`).
-            #
-            # Written to the staging folder like the implementation's files,
-            # and published with them: storing a file replaces the one of the
-            # same name for good, which no rollback restores.
-            content = None
-            if result is not None:
-                content = store_split_dict(
-                    analysis.folder if staging is None else staging,
-                    RESULT_FILE_BASENAME,
-                    result,
-                )
-            if staging is not None:
-                _publish(staging, analysis.folder)
+            _publish(staging, analysis.folder)
             analysis.task_state = task_state
             analysis.store_result_data(content)
             analysis.task_memory = peak_memory
@@ -850,7 +866,7 @@ def execute_workflow(
         # never reaches the `finally` below, and the custodian finds the
         # folder through the record
         staging = WorkflowResultStaging.create(
-            analysis, task_id=self.request.id, time_limit=hard_time_limit(self)
+            analysis, task_id=self.request.id, expires_at=deadline
         )
         # Peak-memory tracking: cheap RSS high-water mark by default;
         # precise (but ~35x slower on numeric workloads) tracemalloc only
@@ -934,7 +950,9 @@ def perform_analysis(self: celery.Task, analysis_id: int, force: bool):
         Submission was forced, which means we need to renew dependencies.
     """
     # Delegate to schedule_workflow
-    return schedule_workflow.apply(args=(analysis_id, force))
+    return schedule_workflow.apply(
+        args=(analysis_id, force), kwargs={"deadline": hard_deadline(self)}
+    )
 
 
 def current_statistics(user=None):

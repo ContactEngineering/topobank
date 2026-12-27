@@ -166,12 +166,12 @@ def discard_abandoned_staging(now=None):
     A run writes its files to a staging folder and deletes it when it ends
     (`tasks.execute_workflow`). A worker that is killed leaves the folder
     behind, whatever becomes of the result afterwards: failed as lost,
-    submitted again or deleted. Each folder records when the hard time limit
-    of its own run ends (`WorkflowResultStaging.expires_at`); the worker has
-    killed the run by then, so an expired folder belongs to no run. That is
+    submitted again or deleted. Each folder records when the worker has killed
+    its run at the latest (`WorkflowResultStaging.expires_at`, from the hard
+    time limit the worker enforces), so an expired folder belongs to no run. That is
     not `reclaim_after`, which `TOPOBANK_TASK_RECLAIM_AFTER` may set below
     the time a run is allowed: a run taken over may still be writing. A run
-    without a hard time limit is not bounded, and its folder is kept. Returns
+    without a known limit is not bounded, and its folder is kept. Returns
     how many folders were deleted."""
     now = now or timezone.now()
     abandoned = WorkflowResultStaging.objects.filter(

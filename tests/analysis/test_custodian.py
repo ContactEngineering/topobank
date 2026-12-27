@@ -493,7 +493,13 @@ def _abandoned_staging(analysis, ago, time_limit=3600):
     from topobank.analysis.models import WorkflowResultStaging
 
     folder = WorkflowResultStaging.create(
-        analysis, task_id=uuid.uuid4(), time_limit=time_limit
+        analysis,
+        task_id=uuid.uuid4(),
+        expires_at=(
+            None
+            if time_limit is None
+            else timezone.now() + datetime.timedelta(seconds=time_limit)
+        ),
     )
     folder.save_json("series-0.json", {"x": [1, 2]})
     record = WorkflowResultStaging.objects.get(folder=folder)
@@ -527,27 +533,28 @@ def test_a_run_records_its_staging_folder_while_it_computes(
         task_state=WorkflowResult.PENDING, task_id=None
     )
     seen = []
-    lifetimes = []
+    expiries = []
+    deadline = timezone.now() + datetime.timedelta(hours=8)
 
     def computing(self, analysis, progress_recorder=None, timer=None):
         record = WorkflowResultStaging.objects.get()
         seen.append((record.result_id, record.folder_id, analysis.folder.pk))
-        lifetimes.append(record.expires_at - record.created_at)
+        expiries.append(record.expires_at)
         return {"name": "Recorded", "xunit": "m", "series": []}
 
     monkeypatch.setattr(
         test_workflow.implementation, "topography_implementation", computing
     )
 
-    execute_workflow.apply(args=(analysis.id,))
+    # As `schedule_workflow` runs it: inside its own run, which ends it
+    execute_workflow.apply(args=(analysis.id,), kwargs={"deadline": deadline})
 
     [(result_id, recorded_folder, written_folder)] = seen
     assert result_id == analysis.pk
     assert recorded_folder == written_folder
-    # The folder expires with the hard time limit of the run itself
-    [lifetime] = lifetimes
-    limit = datetime.timedelta(seconds=execute_workflow.time_limit)
-    assert abs(lifetime - limit) < datetime.timedelta(minutes=1)
+    # The folder expires with the enclosing run, not with the time limit that
+    # `execute_workflow` declares and nothing enforces here
+    assert expiries == [deadline]
     # The run cleaned up after itself
     assert not WorkflowResultStaging.objects.exists()
 
