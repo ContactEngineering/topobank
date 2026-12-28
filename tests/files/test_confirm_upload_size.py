@@ -116,3 +116,50 @@ def test_a_failed_deletion_is_raised_to_a_caller_that_asks_for_storage_errors(
 
     manifest.refresh_from_db()
     assert not manifest.file
+
+
+@pytest.mark.django_db
+def test_an_upload_another_caller_deleted_is_not_confirmed(
+    user_alice, settings, mocker
+):
+    """While the ceiling is changed, one caller finds an upload oversized that
+    another would admit. If the deletion comes first, the other finds no file:
+    both ask storage under the same lock on the row."""
+    from topobank.files.models import upload_confirmed
+
+    manifest, path = uploaded(user_alice, "raw")
+    other = Manifest.objects.get(pk=manifest.pk)
+    sent = mocker.Mock()
+    upload_confirmed.connect(sent)
+    try:
+        settings.TOPOBANK_MAX_MEASUREMENT_UPLOAD_BYTES = 4
+        assert manifest.confirm_upload() is False
+        settings.TOPOBANK_MAX_MEASUREMENT_UPLOAD_BYTES = 100
+        assert other.confirm_upload() is False
+    finally:
+        upload_confirmed.disconnect(sent)
+
+    sent.assert_not_called()
+    other.refresh_from_db()
+    assert not other.file
+    assert other.confirmed_at is None
+
+
+@pytest.mark.django_db
+def test_storage_is_asked_with_the_row_locked(user_alice, mocker):
+    """So that nobody confirms or deletes the upload between the check and
+    what follows from it."""
+    from django.db import connection
+
+    manifest, _ = uploaded(user_alice, "raw")
+    locked = []
+    real_size = default_storage.size
+
+    def size(path):
+        locked.append(connection.in_atomic_block)
+        return real_size(path)
+
+    mocker.patch("topobank.files.models.default_storage.size", side_effect=size)
+
+    assert manifest.confirm_upload() is True
+    assert locked == [True]
