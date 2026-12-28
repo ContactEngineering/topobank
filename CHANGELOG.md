@@ -16,8 +16,22 @@ trailing period.
 
 <!-- towncrier release notes start -->
 
-# 1.77.2 (23Dec26)
+# 1.78.1 (2026-12-28)
 
+- SECURITY: An uploaded file larger than the limit for its kind is deleted
+  instead of confirmed, also where storage could not enforce the limit during
+  the upload (#1541)
+
+# 1.78.0 (2026-12-27)
+
+- ENH: import_container_zip can report the storage keys of the files it stores,
+  so a caller can delete them after a rollback; a failed import keeps the keys
+  of files it could not delete (#1521)
+- ENH: `import_datasets` accepts the DOI or URL of a published dataset, in
+  addition to the filename of a ZIP container (#1522)
+- ENH: Management command `make_pyramids` writes the height pyramid of maps that
+  have none, from the squeezed datafile, also where the original data file is
+  gone (#1523)
 - CI: New commits are checked for passwords, keys and tokens (#1519)
 
 # 1.77.1 (2026-12-22)

@@ -142,10 +142,15 @@ def periodic_cleanup():
     horizon = getattr(
         settings, "TOPOBANK_ANALYSIS_PENDING_HORIZON", DEFAULT_PENDING_HORIZON
     )
+    # Rows from before the submission time was recorded have none; a
+    # comparison with NULL matches nothing, so those were never failed. They
+    # are judged by when the row was created.
+    cutoff = timezone.now() - horizon
     q = WorkflowResult.objects.filter(
+        Q(task_submission_time__lt=cutoff)
+        | Q(task_submission_time__isnull=True, created_at__lt=cutoff),
         task_state=WorkflowResult.PENDING,
         task_id__isnull=False,
-        task_submission_time__lt=timezone.now() - horizon,
     )
     count = q.count()
     if count:

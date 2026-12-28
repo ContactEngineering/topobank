@@ -24,7 +24,13 @@ from ..authorization.mixins import PermissionMixin
 from ..authorization.models import AuthorizedManager
 from ..supplib.json import ExtendedJSONEncoder
 from .missing import missing_file_guard
-from .utils import confined_key, file_storage_path, is_folder_filename, is_storage_key
+from .utils import (
+    USER_UPLOAD_KINDS,
+    confined_key,
+    file_storage_path,
+    is_folder_filename,
+    is_storage_key,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -329,6 +335,11 @@ class Manifest(PermissionMixin, models.Model):
         read it back, so `confirmed_at` is never overwritten. The caller that
         confirms sends `upload_confirmed` in the same transaction.
 
+        A file a user uploaded that is larger than the ceiling for its kind
+        (`upload.max_upload_bytes`) is not confirmed but deleted: an upload that
+        storage itself could not hold to the ceiling, such as a presigned PUT,
+        is held to it here.
+
         Returns whether the manifest has a file. Unlike `exists`, which only
         checks the manifest, this looks in storage. Storage that cannot be asked
         (unreachable, or refusing) leaves the upload unconfirmed, as a missing
@@ -358,41 +369,45 @@ class Manifest(PermissionMixin, models.Model):
             f"Manifest {self.id} has no file associated with it. Checking if one "
             f"exists at the likely storage location '{storage_path}'..."
         )
-        # One round trip to storage: the size tells whether the file is there
-        try:
-            size_bytes = default_storage.size(storage_path)
-        except FileNotFoundError:
-            _log.debug("...no file found. Cannot confirm the upload.")
-            return False
-        except Exception as exc:
-            # Storage is unreachable or refuses: not confirmed for now, rather
-            # than confirmed on a guess. The next read tries again.
-            if raise_storage_errors:
-                raise
-            _log.warning(
-                "Could not check for the file of manifest %s at '%s': %s",
-                self.id,
-                storage_path,
-                exc,
-            )
-            return False
-        _log.debug("...found file, updating manifest.")
         now = timezone.now()
         previous = (self.file, self.size_bytes, self.confirmed_at)
         try:
             with transaction.atomic():
-                # Only a manifest without a file is confirmed, and `confirmed_at`
-                # is kept where it was already set (a copy whose file never
-                # arrived, say)
-                confirmed = (
-                    Manifest.objects.filter(pk=self.pk)
-                    .filter(Q(file__isnull=True) | Q(file=""))
-                    .update(
+                # Storage is asked, and the upload confirmed or deleted, under
+                # a lock on the row: of concurrent callers one decides, and the
+                # others find what that one left, also where they would have
+                # decided otherwise (a ceiling that is being changed). Not a
+                # lock on the key, so that rows referring to the manifest can
+                # still be written.
+                row = (
+                    Manifest.objects.select_for_update(no_key=True)
+                    .filter(pk=self.pk)
+                    .values_list("file", flat=True)
+                )
+                if not row:
+                    # The manifest is gone
+                    return False
+                if row[0]:
+                    confirmed = False
+                else:
+                    # One round trip to storage: the size tells whether the
+                    # file is there
+                    size_bytes = self._stored_size(storage_path, raise_storage_errors)
+                    if size_bytes is None:
+                        return False
+                    if self._is_oversized(size_bytes):
+                        self._delete_oversized_upload(
+                            storage_path, size_bytes, raise_storage_errors
+                        )
+                        return False
+                    _log.debug("...found file, updating manifest.")
+                    # `confirmed_at` is kept where it was already set (a copy
+                    # whose file never arrived, say)
+                    confirmed = Manifest.objects.filter(pk=self.pk).update(
                         file=storage_path,
                         size_bytes=size_bytes,
                         confirmed_at=Coalesce("confirmed_at", Value(now)),
                     )
-                )
                 if confirmed:
                     self.file = self.file.field.attr_class(
                         self, self.file.field, storage_path
@@ -414,6 +429,59 @@ class Manifest(PermissionMixin, models.Model):
             # Someone else confirmed it first
             self.refresh_from_db(fields=["file", "confirmed_at", "size_bytes"])
         return bool(self.file)
+
+    def _stored_size(self, storage_path, raise_storage_errors):
+        """The size of the object at `storage_path`, or None if it is not there
+        or storage cannot be asked (see `confirm_upload`)."""
+        try:
+            return default_storage.size(storage_path)
+        except FileNotFoundError:
+            _log.debug("...no file found. Cannot confirm the upload.")
+            return None
+        except Exception as exc:
+            # Storage is unreachable or refuses: not confirmed for now, rather
+            # than confirmed on a guess. The next read tries again.
+            if raise_storage_errors:
+                raise
+            _log.warning(
+                "Could not check for the file of manifest %s at '%s': %s",
+                self.id,
+                storage_path,
+                exc,
+            )
+            return None
+
+    def _is_oversized(self, size_bytes) -> bool:
+        """Whether a user's upload of this size is over the ceiling of its kind."""
+        if self.kind not in USER_UPLOAD_KINDS:
+            return False
+        from .upload import max_upload_bytes
+
+        return size_bytes > max_upload_bytes(self.kind)
+
+    def _delete_oversized_upload(self, storage_path, size_bytes, raise_storage_errors):
+        """Delete an upload that is over the ceiling of its kind. Called with
+        the row locked (see `confirm_upload`)."""
+        _log.warning(
+            "Upload for manifest %s at '%s' has %d bytes, more than allowed for "
+            "its kind; deleting it instead of confirming it.",
+            self.id,
+            storage_path,
+            size_bytes,
+        )
+        try:
+            default_storage.delete(storage_path)
+        except Exception as exc:
+            # The object is still there. A caller that must tell that from a
+            # missing file (the sweep, which would otherwise drop the manifest
+            # and with it the record of the object) gets the error.
+            if raise_storage_errors:
+                raise
+            _log.warning(
+                "Could not delete the oversized upload at '%s': %s",
+                storage_path,
+                exc,
+            )
 
     def finish_upload(self, file=None):
         """Confirm the upload (see `confirm_upload`), or store `file` as it."""
