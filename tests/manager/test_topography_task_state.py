@@ -45,6 +45,42 @@ def test_save_update_fields_no_change_keeps_state():
 
 
 @pytest.mark.django_db
+def test_emptying_an_instrument_parameter_without_a_value_changes_nothing():
+    """A parameter stored with a unit but no value is not set, so removing it
+    is no new version of the data."""
+    topo = Topography2DFactory(
+        instrument_parameters={
+            "resolution": {"unit": "nm", "value": ""},
+            "tip_radius": {"unit": "nm", "value": "7"},
+        }
+    )
+    Topography.objects.filter(pk=topo.pk).update(task_state=Topography.SUCCESS)
+    topo.refresh_from_db()
+    data_version = topo.data_version
+
+    topo.instrument_parameters = {"tip_radius": {"unit": "nm", "value": 7}}
+    topo.save()
+
+    reloaded = Topography.objects.get(pk=topo.pk)
+    assert reloaded.task_state == Topography.SUCCESS
+    assert reloaded.data_version == data_version
+
+
+@pytest.mark.django_db
+def test_giving_an_instrument_parameter_a_value_is_a_change():
+    topo = Topography2DFactory(
+        instrument_parameters={"resolution": {"unit": "nm", "value": ""}}
+    )
+    Topography.objects.filter(pk=topo.pk).update(task_state=Topography.SUCCESS)
+    topo.refresh_from_db()
+
+    topo.instrument_parameters = {"resolution": {"unit": "nm", "value": 300}}
+    topo.save()
+
+    assert Topography.objects.get(pk=topo.pk).task_state == Topography.PENDING
+
+
+@pytest.mark.django_db
 def test_persisted_pending_state_enables_inflight_guard():
     """Once the pending state is persisted, a concurrent handle sees it and is
     guarded from re-dispatching (run_task skips set_pending_state)."""
