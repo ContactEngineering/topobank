@@ -12,9 +12,9 @@ from typing import Any, List
 from uuid import UUID, uuid4
 
 import django.dispatch
+import django_tagulous.models as tm
 import numpy as np
 import pydantic
-import tagulous.models as tm
 from botocore.exceptions import ClientError
 from celery.exceptions import SoftTimeLimitExceeded
 from django.conf import settings
