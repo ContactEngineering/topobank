@@ -332,3 +332,102 @@ def test_a_stream_that_was_read_already_is_read_from_the_start(tmp_path):
         result = inspection.inspect_datafile(source, _parameters(), writer)
 
     assert result.fields["resolution_x"] == 10
+
+
+class _Spy:
+    """A step that keeps the data it is handed."""
+
+    name = "spy"
+    version = "1"
+    required = False
+    seen = []
+
+    def applies_to(self, adapter):
+        return True
+
+    def owns(self, filename):
+        return False
+
+    def write(self, data, adapter, params, options, save):
+        type(self).seen.append(data)
+
+
+def _inspect_example(tmp_path, monkeypatch=None, evaluate=True, **values):
+    writer = LocalWriter(str(tmp_path))
+    if not evaluate:
+        # The steps are handed the data as read: a pipeline
+        monkeypatch.setattr(
+            kinds.SurfaceTopographyAdapter, "evaluated", lambda self, data: data
+        )
+    with open(os.path.join(FIXTURE_DATA_DIR, "example.opd"), "rb") as source:
+        return inspection.inspect_datafile(source, _parameters(**values), writer)
+
+
+def test_the_steps_share_the_evaluated_heights(tmp_path):
+    """
+    As read, the measurement is a pipeline that applies its filters anew, on a
+    copy of the heights, whenever they are asked for. The steps are handed one
+    object that owns the filtered heights instead.
+    """
+    _Spy.seen.clear()
+    _inspect_example(
+        tmp_path,
+        detrend_mode="height",
+        steps=("squeezed", "test_inspection._Spy"),
+    )
+    (first,) = _Spy.seen
+    # It owns its heights: asking for them twice yields the same array
+    assert first.heights() is first.heights()
+    assert not hasattr(first, "parent_topography")
+    # With the filters applied: no tilt is left
+    assert abs(first.rms_gradient() - first.detrend("height").rms_gradient()) < 1e-12 * (
+        first.rms_gradient()
+    )
+
+
+@pytest.mark.parametrize("detrend_mode", ["center", "height", "curvature", "scan-line-x"])
+def test_the_evaluated_heights_write_the_same_files(tmp_path, monkeypatch, detrend_mode):
+    """Squeezed datafile and thumbnail are, byte for byte, what the pipeline
+    wrote."""
+    evaluated = tmp_path / "evaluated"
+    pipeline = tmp_path / "pipeline"
+    values = dict(detrend_mode=detrend_mode, steps=("squeezed", "thumbnail"))
+    a = _inspect_example(str(evaluated), **values)
+    b = _inspect_example(str(pipeline), monkeypatch, evaluate=False, **values)
+    assert a.fields == b.fields
+    for name in ("squeezed.nc", "thumbnail.jpeg"):
+        assert (evaluated / name).read_bytes() == (pipeline / name).read_bytes()
+
+
+def _pyramid_detrend(tmp_path, **values):
+    zarr = pytest.importorskip("zarr")
+    _inspect_example(tmp_path, steps=("pyramid",), **values)
+    with zarr.storage.ZipStore(os.path.join(str(tmp_path), "pyramid.ozx"), mode="r") as store:
+        return zarr.open_group(store, mode="r").attrs["zoomdata"].get("detrend")
+
+
+@pytest.mark.parametrize(
+    "detrend_mode,visualization_detrend_mode,recorded",
+    [
+        ("center", None, "center"),
+        ("height", None, "height"),
+        ("curvature", None, "curvature"),
+        # Aligned scan lines, then centered
+        ("scan-line-x", None, "center"),
+        # The pyramid shows the map as its visualization detrends it
+        ("center", "height", "height"),
+        ("curvature", "height", "curvature"),
+    ],
+)
+def test_the_pyramid_records_how_the_heights_were_detrended(
+    tmp_path, detrend_mode, visualization_detrend_mode, recorded
+):
+    """The data the step is handed does not tell, so the step does."""
+    assert (
+        _pyramid_detrend(
+            tmp_path,
+            detrend_mode=detrend_mode,
+            visualization_detrend_mode=visualization_detrend_mode,
+        )
+        == recorded
+    )

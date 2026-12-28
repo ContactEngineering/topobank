@@ -158,14 +158,21 @@ class PyramidStep:
         return filename == PYRAMID_FILENAME
 
     def write(self, data, adapter, params, options, save):
-        from .rendering import visualization_topography
+        from .rendering import applied_detrend_mode, visualization_topography
 
         data = visualization_topography(
             data, params.detrend_mode, params.visualization_detrend_mode
         )
         with tempfile.TemporaryDirectory() as tmpdir:
             path = os.path.join(tmpdir, PYRAMID_FILENAME)
-            data.to_zarr_pyramid(path)
+            # How the heights were detrended is recorded in the file. The data
+            # the steps are handed owns its heights and does not tell (see
+            # `SurfaceTopographyAdapter.evaluated`), so the measurement's mode
+            # is passed on; a visualization detrending applied above takes
+            # precedence.
+            data.to_zarr_pyramid(
+                path, detrend_mode=applied_detrend_mode(params.detrend_mode)
+            )
             save(PYRAMID_FILENAME, path)
 
 

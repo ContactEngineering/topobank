@@ -207,6 +207,17 @@ class MeasurementAdapter(abc.ABC):
     def read(self, reader, params, apply_filters=True, with_instrument_info=True):
         """The in-memory data object of the measurement `params` describe."""
 
+    def evaluated(self, data):
+        """
+        The data object the processing steps are handed: `data` as read, in a
+        form that costs nothing to use more than once.
+
+        Called by the inspection once, after it has taken from `data` what
+        only the data as read tells. The default hands the steps `data`
+        itself.
+        """
+        return data
+
     def render_thumbnail(self, data, width=400, height=400, cmap=None, format="jpeg"):
         """The thumbnail of `data`, as an in-memory image file."""
         raise NotImplementedError(f"'{self}' measurements have no thumbnail.")
@@ -290,6 +301,15 @@ class SurfaceTopographyAdapter(MeasurementAdapter):
             apply_filters=apply_filters,
             with_instrument_info=with_instrument_info,
         )
+
+    def evaluated(self, data):
+        # As read, `data` is a pipeline: the heights of the file, with the
+        # filters to apply. Every use of its heights applies them anew, on a
+        # copy the size of the data, while the heights of the file stay in
+        # memory as well. Squeezed, it owns the filtered heights and nothing
+        # else, for all steps.
+        squeeze = getattr(data, "squeeze", None)
+        return data if squeeze is None else squeeze()
 
     def write_canonical_file(self, data, path):
         data.to_netcdf(path)
