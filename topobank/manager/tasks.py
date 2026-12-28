@@ -4,8 +4,8 @@ import zipfile
 
 import requests
 from django.contrib.auth import get_user_model
-from notifications.signals import notify
 
+from ..notifications import notify
 from ..taskapp.celeryapp import app
 from .import_zip import import_container_zip
 
@@ -188,8 +188,13 @@ def import_container_from_url(user, url, tag=None):
         surface, = import_container_zip(z, user, tag=tag.name if tag else None)
 
     # Notify user
-    notify.send(sender=user, recipient=user, verb='imported', target=surface,
-                description=f"Successfully import digital surface twin '{surface.name}' from URL {url}.")
+    notify(
+        user,
+        "dataset",
+        f"Successfully import digital surface twin '{surface.name}' from URL {url}.",
+        actor=user,
+        surface=surface,
+    )
 
     return surface
 
