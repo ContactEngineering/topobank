@@ -99,6 +99,107 @@ def test_a_flat_map_has_a_thumbnail():
     assert image.getvalue().startswith(b"\x89PNG")
 
 
+def _full_size_thumbnail(st_topo, width=400, height=400):
+    """The thumbnail as it was rendered before: every point of the map is
+    colored, and the image of the colors is shrunk."""
+    import matplotlib
+    import PIL.Image
+
+    heights = st_topo.heights()
+    mx, mn = heights.max(), heights.min()
+    heights = (heights - mn) / (mx - mn)
+    cmap = matplotlib.colormaps[matplotlib.rcParams["image.cmap"]]
+    colors = (cmap(heights.T) * 255).astype(np.uint8)
+    return np.asarray(PIL.Image.fromarray(colors[:, :, :3]).resize((width, height)))
+
+
+def _thumbnail(st_topo):
+    import PIL.Image
+
+    image = kinds.get_adapter("topography-map").render_thumbnail(st_topo, format="png")
+    return np.asarray(PIL.Image.open(image))
+
+
+def _rough_map(nx, ny, seed=1):
+    rng = np.random.default_rng(seed)
+    return np.cumsum(np.cumsum(rng.standard_normal((nx, ny)), axis=0), axis=1)
+
+
+@pytest.mark.parametrize("shape", [(8, 8), (300, 500), (790, 1500)])
+def test_the_thumbnail_of_a_small_map_colors_every_point(shape):
+    """A map of less than four times the size of the thumbnail is not
+    averaged: the image is what it was."""
+    st_topo = Topography(_rough_map(*shape), (1.0, 1.0 * shape[1] / shape[0]))
+    width = 400 * shape[0] // max(shape)
+    height = 400 * shape[1] // max(shape)
+    np.testing.assert_array_equal(
+        _thumbnail(st_topo), _full_size_thumbnail(st_topo, width, height)
+    )
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_the_thumbnail_of_a_large_map_is_the_same_picture(masked):
+    """A large map is averaged in blocks before it is colored. The image
+    differs from coloring every point only by what averaging heights instead
+    of colors does."""
+    heights = _rough_map(2400, 1900)
+    if masked:
+        heights = np.ma.masked_array(heights, mask=np.zeros(heights.shape, dtype=bool))
+        heights.mask[300:330, 1200:1260] = True
+    st_topo = Topography(heights, (2.4, 1.9))
+    image = _thumbnail(st_topo).astype(int)
+    reference = _full_size_thumbnail(st_topo, 400, 316).astype(int)
+    assert image.shape == reference.shape == (316, 400, 3)
+    assert np.abs(image - reference).mean() < 2
+
+
+def test_the_thumbnail_of_a_large_map_takes_little_memory():
+    """Coloring every point took seven times the memory of the heights."""
+    import tracemalloc
+
+    st_topo = Topography(_rough_map(4000, 4000), (1.0, 1.0))
+    nbytes = st_topo.heights().nbytes
+    tracemalloc.start()
+    kinds.get_adapter("topography-map").render_thumbnail(st_topo, format="png")
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak < 0.5 * nbytes, f"peak of {peak / nbytes:.1f} times the heights"
+
+
+@pytest.mark.parametrize("shape", [(10, 7), (33, 17), (16, 16), (5, 40)])
+@pytest.mark.parametrize("masked", [False, True])
+def test_block_means(shape, masked):
+    rng = np.random.default_rng(3)
+    heights = rng.standard_normal(shape)
+    if masked:
+        heights = np.ma.masked_array(heights, mask=rng.random(shape) < 0.3)
+        # A block without a defined point
+        heights.mask[:4, :4] = True
+    means, mx, mn = kinds._block_means(heights, 4, 4)
+    fx, fy = max(1, shape[0] // 4), max(1, shape[1] // 4)
+    assert means.shape == (-(-shape[0] // fx), -(-shape[1] // fy))
+    for i in range(means.shape[0]):
+        for j in range(means.shape[1]):
+            block = heights[i * fx:(i + 1) * fx, j * fy:(j + 1) * fy]
+            if masked and np.ma.getmaskarray(block).all():
+                assert np.ma.getmaskarray(means)[i, j]
+            else:
+                np.testing.assert_allclose(means[i, j], block.mean())
+    assert mx == heights.max() and mn == heights.min()
+    assert np.ma.isMaskedArray(means) == masked
+
+
+def test_block_means_of_a_map_without_a_defined_point():
+    heights = np.ma.masked_all((40, 40))
+    means, mx, mn = kinds._block_means(heights, 4, 4)
+    assert np.ma.getmaskarray(means).all()
+    assert mx is np.ma.masked and mn is np.ma.masked
+    image = kinds.get_adapter("topography-map").render_thumbnail(
+        Topography(np.ma.masked_all((1700, 1700)), (1, 1)), format="png"
+    )
+    assert image.getvalue().startswith(b"\x89PNG")
+
+
 def test_a_line_scan_thumbnail_is_a_plot():
     image = kinds.get_adapter("uniform-line-scan").render_thumbnail(
         UniformLineScan(np.sin(np.arange(16.0)), 1), format="png"

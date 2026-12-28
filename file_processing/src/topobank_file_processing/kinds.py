@@ -322,6 +322,55 @@ class LineScanAdapter(SurfaceTopographyAdapter):
         return image_file
 
 
+def _block_means(heights, nx_max, ny_max):
+    """
+    Means of the blocks of `heights` that make an array of about `nx_max` by
+    `ny_max` values (never less; all of them if there are fewer), and the
+    largest and the smallest height.
+
+    Undefined (masked) points do not count; a block without a defined point
+    is masked. The array is passed over once in blocks of rows, with no copy
+    of it.
+
+    Returns
+    -------
+    means : np.ndarray or np.ma.MaskedArray
+        Block means; the heights themselves if no block has more than one
+        point.
+    mx, mn : float
+        Maximum and minimum of the heights (masked if none is defined).
+    """
+    nx, ny = heights.shape
+    fx, fy = max(1, nx // nx_max), max(1, ny // ny_max)
+    if fx == 1 and fy == 1:
+        return heights, heights.max(), heights.min()
+    masked = np.ma.isMaskedArray(heights)
+    columns = np.arange(0, ny, fy)
+    means = np.ma.masked_all((-(-nx // fx), len(columns)))
+    mx, mn = -np.inf, np.inf
+    for i in range(means.shape[0]):
+        rows = heights[i * fx:(i + 1) * fx]
+        if masked:
+            defined = ~np.ma.getmaskarray(rows)
+            sums = np.add.reduceat(np.ma.filled(rows, 0).sum(axis=0), columns)
+            counts = np.add.reduceat(defined.sum(axis=0), columns)
+            if not defined.any():
+                continue
+            values = rows.compressed()
+        else:
+            sums = np.add.reduceat(rows.sum(axis=0), columns)
+            counts = np.add.reduceat(np.full(ny, len(rows)), columns)
+            values = rows
+        mx, mn = max(mx, values.max()), min(mn, values.min())
+        means[i] = np.ma.masked_array(sums, mask=counts == 0) / np.maximum(counts, 1)
+    if mx < mn:
+        # No defined point at all
+        return means, np.ma.masked, np.ma.masked
+    if not masked:
+        means = means.filled()
+    return means, mx, mn
+
+
 @register_adapter
 class TopographyMapAdapter(SurfaceTopographyAdapter):
     """A two-dimensional map of heights."""
@@ -346,9 +395,11 @@ class TopographyMapAdapter(SurfaceTopographyAdapter):
         else:
             height = height2
 
-        # Heights rescaled to [0, 1]
-        heights = data.heights()
-        mx, mn = heights.max(), heights.min()
+        # The map at about twice the resolution of the thumbnail, which is
+        # what the image is rendered from: coloring every point of a large
+        # map takes several times the memory of its heights
+        heights, mx, mn = _block_means(data.heights(), 2 * width, 2 * height)
+        # Heights rescaled to [0, 1], by the range of all points
         span = mx - mn
         if span == 0:
             # A perfectly flat map: normalizing would hand NaNs to the colormap
