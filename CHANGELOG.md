@@ -16,6 +16,12 @@ trailing period.
 
 <!-- towncrier release notes start -->
 
+# 1.78.1 (2026-12-28)
+
+- SECURITY: An uploaded file larger than the limit for its kind is deleted
+  instead of confirmed, also where storage could not enforce the limit during
+  the upload (#1541)
+
 # 1.78.0 (2026-12-27)
 
 - ENH: import_container_zip can report the storage keys of the files it stores,
