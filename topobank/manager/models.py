@@ -35,7 +35,6 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from SurfaceTopography.Container.SurfaceContainer import SurfaceContainer
 from SurfaceTopography.IO import ReaderBase
-from SurfaceTopography.Metadata import InstrumentParametersModel
 from SurfaceTopography.Support.UnitConversion import length_units
 from topobank_file_processing.data_history import (
     normalize_data_history,
@@ -58,6 +57,7 @@ from topobank_file_processing.metadata import bandwidth_fields
 from topobank_file_processing.readers import (
     get_topography_reader,
     instrument_info,
+    instrument_parameters_model,
     read_topography,
 )
 from topobank_file_processing.rendering import visualization_topography
@@ -1660,9 +1660,11 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             # `instrument_parameters` is special as it can contain non-significant
             # entries
             if update_fields is None or "instrument_parameters" in update_fields:
-                if InstrumentParametersModel(
-                    **self.instrument_parameters
-                ) != InstrumentParametersModel(**old_obj.instrument_parameters):
+                # A parameter without a value is not set, so emptying a field
+                # that held no value is no change
+                if instrument_parameters_model(
+                    self.instrument_parameters
+                ) != instrument_parameters_model(old_obj.instrument_parameters):
                     changed_fields += ["instrument_parameters"]
 
             # We need to refresh if any of the significant fields changed during this save
