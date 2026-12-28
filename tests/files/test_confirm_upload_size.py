@@ -145,7 +145,9 @@ def test_an_upload_another_caller_deleted_is_not_confirmed(
     assert other.confirmed_at is None
 
 
-@pytest.mark.django_db
+# Not inside the transaction of the test, which would make the check below
+# true wherever storage is asked
+@pytest.mark.django_db(transaction=True)
 def test_storage_is_asked_with_the_row_locked(user_alice, mocker):
     """So that nobody confirms or deletes the upload between the check and
     what follows from it."""
