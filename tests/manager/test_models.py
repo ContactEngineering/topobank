@@ -603,3 +603,26 @@ def test_descendant_surfaces_of_tags_with_the_same_slug(user_alice):
     assert descendants("C++") == {surfaces["C++"], surfaces["C++/cast"]}
     assert descendants("C#") == {surfaces["C#"], surfaces["C#/alloy"]}
     assert descendants("C") == {surfaces["C"]}
+
+
+@pytest.mark.django_db
+def test_descendant_surfaces_are_matched_case_sensitively(user_alice):
+    """
+    The tree is case-sensitive: "c/alloy" is the child of a tag "c", which is
+    created with it, and not of the existing tag "C".
+    """
+    surfaces = {}
+    for name in ["C", "C/cast", "c/alloy"]:
+        surfaces[name] = SurfaceFactory(created_by=user_alice)
+        surfaces[name].tags = [name]
+        surfaces[name].save()
+
+    assert Tag.objects.get(name="c/alloy").parent == Tag.objects.get(name="c")
+
+    def descendants(name):
+        tag = Tag.objects.get(name=name)
+        tag.authorize_user(user_alice)
+        return set(tag.get_descendant_surfaces())
+
+    assert descendants("C") == {surfaces["C"], surfaces["C/cast"]}
+    assert descendants("c") == {surfaces["c/alloy"]}
