@@ -339,6 +339,69 @@ def test_keeps_dispatched_result_within_horizon():
 
 
 @pytest.mark.django_db
+def test_fails_dispatched_result_without_submission_time_by_its_creation():
+    """Rows from before the submission time was recorded have none. They were
+    never failed: a comparison with NULL matches nothing."""
+    analysis = TopographyAnalysisFactory(
+        task_state=WorkflowResult.PENDING, task_id=uuid.uuid4()
+    )
+    _set_unmanaged_fields(
+        analysis,
+        task_submission_time=None,
+        created_at=timezone.now()
+        - custodian.DEFAULT_PENDING_HORIZON
+        - datetime.timedelta(hours=1),
+    )
+
+    periodic_cleanup()
+
+    analysis.refresh_from_db()
+    assert analysis.task_state == WorkflowResult.FAILURE
+    assert analysis.task_error == custodian.LOST_MESSAGE_ERROR
+    assert WorkflowResult.objects.filter(pk=analysis.pk).exists()
+
+
+@pytest.mark.django_db
+def test_keeps_dispatched_result_without_submission_time_created_within_horizon():
+    analysis = TopographyAnalysisFactory(
+        task_state=WorkflowResult.PENDING, task_id=uuid.uuid4()
+    )
+    _set_unmanaged_fields(
+        analysis,
+        task_submission_time=None,
+        created_at=timezone.now()
+        - custodian.DEFAULT_PENDING_HORIZON
+        + datetime.timedelta(hours=1),
+    )
+
+    periodic_cleanup()
+
+    analysis.refresh_from_db()
+    assert analysis.task_state == WorkflowResult.PENDING
+
+
+@pytest.mark.django_db
+def test_a_recent_submission_keeps_an_old_result_pending():
+    """The submission time decides where there is one: a result created long
+    ago and submitted again just now is waiting for its message."""
+    analysis = TopographyAnalysisFactory(
+        task_state=WorkflowResult.PENDING, task_id=uuid.uuid4()
+    )
+    _set_unmanaged_fields(
+        analysis,
+        task_submission_time=timezone.now(),
+        created_at=timezone.now()
+        - custodian.DEFAULT_PENDING_HORIZON
+        - datetime.timedelta(days=30),
+    )
+
+    periodic_cleanup()
+
+    analysis.refresh_from_db()
+    assert analysis.task_state == WorkflowResult.PENDING
+
+
+@pytest.mark.django_db
 def test_pending_horizon_is_configurable(settings):
     settings.TOPOBANK_ANALYSIS_PENDING_HORIZON = datetime.timedelta(hours=1)
     analysis = TopographyAnalysisFactory(
