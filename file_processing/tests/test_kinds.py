@@ -177,37 +177,43 @@ def test_shrinking_leaves_undefined_points_out(block_size, monkeypatch):
     assert not np.ma.isMaskedArray(kinds._shrink(unmasked, 6, 4))
 
 
-def test_the_thumbnail_of_a_detrended_map_does_not_hold_its_heights():
+def test_the_thumbnail_of_a_detrended_map_does_not_hold_its_heights(monkeypatch):
     """With `heights_view` of SurfaceTopography, the detrended heights are
     evaluated a few rows at a time."""
     import tracemalloc
 
     if not hasattr(Topography, "heights_view"):
         pytest.skip("SurfaceTopography without heights_view")
-    rng = np.random.default_rng(4)
-    heights = rng.standard_normal((2048, 2048)) + np.linspace(0, 50, 2048)[:, None]
-    heights = np.ma.masked_array(heights, mask=rng.random(heights.shape) < 0.01)
-    topography = Topography(heights, (1, 1)).detrend("curvature")
     adapter = kinds.get_adapter("topography-map")
-    image = adapter.render_thumbnail(topography, format="png")
-    image.seek(0)
-    thumbnail = _decode(image)
 
-    # The same picture as from all heights at once
-    shrunk = kinds._shrink(topography.heights(), 400, 400)
-    np.testing.assert_allclose(
-        np.ma.filled(kinds._shrink(topography.heights_view(), 400, 400), 0),
-        np.ma.filled(shrunk, 0),
-    )
-    assert thumbnail.shape == (400, 400, 3)
+    def detrended(seed):
+        rng = np.random.default_rng(seed)
+        heights = rng.standard_normal((2048, 2048)) + np.linspace(0, 50, 2048)[:, None]
+        heights = np.ma.masked_array(heights, mask=rng.random(heights.shape) < 0.01)
+        return Topography(heights, (1, 1)).detrend("curvature")
 
+    # Imports and caches of the libraries are not what is measured: they are
+    # filled by rendering another map first
+    adapter.render_thumbnail(detrended(5), format="png")
+
+    # The first rendering of this map, which fits the curvature too
+    topography = detrended(4)
     tracemalloc.start()
     try:
-        adapter.render_thumbnail(topography, format="png")
+        image = adapter.render_thumbnail(topography, format="png")
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    assert peak < heights.nbytes / 2
+    assert peak < topography.heights().nbytes / 2
+    image.seek(0)
+    thumbnail = _decode(image)
+    assert thumbnail.shape == (400, 400, 3)
+
+    # The same picture as from all heights at once
+    monkeypatch.setattr(kinds, "_heights_by_window", lambda data: data.heights())
+    image = adapter.render_thumbnail(topography, format="png")
+    image.seek(0)
+    np.testing.assert_array_equal(thumbnail, _decode(image))
 
 
 def _decode(image):
