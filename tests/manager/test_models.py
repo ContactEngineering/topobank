@@ -580,3 +580,20 @@ def test_deepcopy_preserves_attachment_metadata(user_bob, handle_usage_statistic
     assert copied.created_by == user_bob
     assert copied.size_bytes == len(content)
     assert copied.content_type == "application/pdf"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("update_fields", [("name",), ["name"], {"name"}])
+def test_a_partial_save_of_a_dataset_restores_its_attachments(update_fields):
+    """`update_fields` is any iterable; a dataset that lost its attachments
+    folder gets a new one, saved with the fields named."""
+    surface = SurfaceFactory()
+    Surface.objects.filter(pk=surface.pk).update(attachments=None)
+    surface = Surface.objects.get(pk=surface.pk)
+    surface.name = "Renamed"
+
+    surface.save(update_fields=update_fields)
+
+    surface.refresh_from_db()
+    assert surface.name == "Renamed"
+    assert surface.attachments is not None
