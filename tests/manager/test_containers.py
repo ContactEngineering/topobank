@@ -30,7 +30,6 @@ from topobank.manager import import_zip
 from topobank.manager.import_zip import import_container_zip, load_container_metadata
 from topobank.manager.models import Surface, Tag, Topography
 from topobank.manager.storage import delete_keys
-from topobank.properties.models import Property
 from topobank.testing.factories import (
     PropertyFactory,
     SurfaceFactory,
@@ -1307,25 +1306,6 @@ def test_import_accepts_the_same_name_in_different_places():
     finally:
         os.remove(filename)
     assert len(surfaces) == 2
-
-
-@pytest.mark.django_db
-@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
-def test_export_leaves_out_a_property_that_is_not_finite(value):
-    # Such a value is refused today, but may have been stored before
-    surface = SurfaceFactory()
-    bad = PropertyFactory(surface=surface, name="bad", value=1.0, unit="m")
-    Property.objects.filter(pk=bad.pk).update(value_numerical=value)
-    PropertyFactory(surface=surface, name="good", value=1.5, unit="m")
-    filename = _export_to_tempfile([surface])
-    try:
-        with zipfile.ZipFile(filename) as zf:
-            (meta,) = json.loads(zf.read("index.json"))["surfaces"]
-            (imported,) = import_container_zip(zf, UserFactory())
-    finally:
-        os.remove(filename)
-    assert meta["properties"] == [{"name": "good", "value": 1.5, "unit": "m"}]
-    assert [(p.name, p.value) for p in imported.properties.all()] == [("good", 1.5)]
 
 
 @pytest.mark.django_db

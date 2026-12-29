@@ -1,10 +1,17 @@
 """Tests for topobank.properties.models.Property helpers."""
 
+import importlib
+from types import SimpleNamespace
+
 import pytest
+from django.apps import apps
 from django.core.exceptions import ValidationError
+from django.db import IntegrityError, connection, transaction
 
 from topobank.properties.models import Property
 from topobank.testing.factories import PropertyFactory, SurfaceFactory
+
+NOT_FINITE = [float("nan"), float("inf"), float("-inf")]
 
 
 @pytest.mark.django_db
@@ -62,9 +69,7 @@ def test_property_deepcopy_to_other_surface():
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize(
-    "value", [float("nan"), float("inf"), float("-inf"), 10**400]
-)
+@pytest.mark.parametrize("value", [*NOT_FINITE, 10**400])
 def test_a_value_that_is_not_finite_is_refused(value):
     surface = SurfaceFactory()
     with pytest.raises(ValidationError, match="finite number"):
@@ -76,18 +81,52 @@ def test_a_value_that_is_not_finite_is_refused(value):
 
 
 @pytest.mark.django_db
-def test_a_stored_value_that_is_not_finite_does_not_prevent_a_copy():
-    # Publishing copies the dataset; a value stored before it was refused must
-    # not make that fail
+@pytest.mark.parametrize("value", NOT_FINITE)
+def test_the_database_refuses_a_value_that_is_not_finite(value):
+    # A write that does not go through save()
+    prop = PropertyFactory.create(
+        name="p", value=1.0, unit="mm", surface=SurfaceFactory()
+    )
+    with pytest.raises(IntegrityError, match="property_value_is_finite"):
+        with transaction.atomic():
+            Property.objects.filter(pk=prop.pk).update(value_numerical=value)
+
+
+@pytest.mark.django_db
+def test_the_migration_deletes_values_that_are_not_finite():
+    migration = importlib.import_module(
+        "topobank.properties.migrations.0005_property_value_is_finite"
+    )
     surface = SurfaceFactory()
-    bad = PropertyFactory.create(name="bad", value=1.0, unit="mm", surface=surface)
-    PropertyFactory.create(name="good", value=2.0, unit="mm", surface=surface)
-    Property.objects.filter(pk=bad.pk).update(value_numerical=float("inf"))
+    kept = [
+        PropertyFactory.create(name="number", value=2.0, unit="mm", surface=surface),
+        PropertyFactory.create(name="text", value="Infinity", surface=surface),
+    ]
+    bad = [
+        PropertyFactory.create(name=f"bad{i}", value=1.0, unit="mm", surface=surface)
+        for i in range(3)
+    ]
+    # As the table was before the migration: without the constraint
+    (constraint,) = [
+        c for c in Property._meta.constraints if c.name == "property_value_is_finite"
+    ]
+    with connection.cursor() as cursor:
+        # The rows above were created in this transaction, and a table with
+        # foreign keys still to be checked cannot be altered
+        cursor.execute("SET CONSTRAINTS ALL IMMEDIATE")
+    with connection.schema_editor() as editor:
+        editor.remove_constraint(Property, constraint)
+    for prop, value in zip(bad, NOT_FINITE):
+        Property.objects.filter(pk=prop.pk).update(value_numerical=value)
 
-    copy = surface.deepcopy()
+    # The deletion runs on the database being migrated
+    editor = SimpleNamespace(connection=connection)
+    migration.delete_properties_that_are_not_finite(apps, editor)
 
-    assert [p.name for p in copy.properties.all()] == ["good"]
-    assert surface.properties.count() == 2
+    assert set(surface.properties.all()) == set(kept)
+    # The constraint can be added now, as the migration does next
+    with connection.schema_editor() as editor:
+        editor.add_constraint(Property, constraint)
 
 
 @pytest.mark.django_db

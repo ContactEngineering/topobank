@@ -1,4 +1,3 @@
-import logging
 import math
 
 import pint
@@ -9,8 +8,6 @@ from django.db import models
 from ..authorization.mixins import PermissionMixin
 from ..manager.models import Surface
 from .categories import category_key
-
-_log = logging.getLogger(__name__)
 
 _ureg = pint.UnitRegistry()
 
@@ -37,6 +34,19 @@ class Property(PermissionMixin, models.Model):
                     )
                 ),
                 name="property_category_key_iff_categorical",
+            ),
+            # Neither NaN (which PostgreSQL orders above infinity) nor an
+            # infinity: JSON cannot hold them. `validate()` says so in words;
+            # this catches a row written without save().
+            models.CheckConstraint(
+                condition=(
+                    models.Q(value_numerical__isnull=True)
+                    | models.Q(
+                        value_numerical__gt=float("-inf"),
+                        value_numerical__lt=float("inf"),
+                    )
+                ),
+                name="property_value_is_finite",
             ),
         ]
 
@@ -176,12 +186,6 @@ class Property(PermissionMixin, models.Model):
 
         """
         copy = Property.objects.get(pk=self.pk)
-        if not copy.has_finite_value:
-            # Stored before such values were refused; the copy goes without it
-            _log.warning(
-                "Not copying property %s: its value is not a finite number.", self.pk
-            )
-            return
         copy.pk = None
         copy.surface = to_surface
         copy.permissions = to_surface.permissions
@@ -189,8 +193,7 @@ class Property(PermissionMixin, models.Model):
 
     @property
     def has_finite_value(self):
-        """False if the value is NaN or an infinity. `save` refuses these, but
-        rows written before it did may hold them."""
+        """False if the value is NaN or an infinity, which `save` refuses."""
         if self.value_numerical is None:
             return True
         try:
