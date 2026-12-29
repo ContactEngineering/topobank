@@ -323,7 +323,7 @@ class LineScanAdapter(SurfaceTopographyAdapter):
 
 
 #: Number of values of a map that `_shrink` averages at a time
-_SHRINK_BLOCK_SIZE = 2**20
+_SHRINK_BLOCK_SIZE = 2**18
 
 
 def _shrink(heights, width, height):
@@ -340,41 +340,53 @@ def _shrink(heights, width, height):
 
     Parameters
     ----------
-    heights : np.ndarray or np.ma.MaskedArray
-        The map, first axis along `width`.
+    heights : np.ndarray, np.ma.MaskedArray or LazyHeights
+        The map, first axis along `width`. Indexed with slices only.
     width, height : int
         Size of the image.
 
     Returns
     -------
     shrunk : np.ndarray or np.ma.MaskedArray
-        The averages; `heights` itself if it is too small to shrink.
+        The averages; the heights themselves if the map is too small to
+        shrink.
     """
     nx, ny = heights.shape
     factor = min(nx // max(1, width), ny // max(1, height))
     if factor < 2:
-        return heights
+        return heights[:, :]
     mx, my = nx // factor, ny // factor
-    masked = np.ma.is_masked(heights)
     sums = np.empty((mx, my))
-    counts = np.empty((mx, my), dtype=np.int64) if masked else None
+    # Numbers of defined points, from the first block on that has undefined
+    # ones (a window of `lazy_heights` is masked only where it has to be)
+    counts = None
     # Whole blocks per step
     step = max(1, _SHRINK_BLOCK_SIZE // (factor * my * factor))
     for start in range(0, mx, step):
         stop = min(mx, start + step)
         rows = heights[start * factor:stop * factor, :my * factor]
         shape = (stop - start, factor, my, factor)
-        if masked:
+        if np.ma.is_masked(rows):
+            if counts is None:
+                counts = np.full((mx, my), factor**2, dtype=np.int64)
             defined = ~np.ma.getmaskarray(rows)
             counts[start:stop] = defined.reshape(shape).sum(axis=(1, 3))
             rows = np.where(defined, np.ma.getdata(rows), 0)
         else:
             rows = np.ma.getdata(rows)
         sums[start:stop] = rows.reshape(shape).sum(axis=(1, 3), dtype=float)
-    if masked:
+    if counts is not None:
         empty = counts == 0
         return np.ma.masked_array(sums / np.where(empty, 1, counts), mask=empty)
     return sums / factor**2
+
+
+def _heights_by_window(data):
+    """The heights of the map `data`, as an array that is evaluated where it
+    is sliced if SurfaceTopography has one (`lazy_heights`): the detrended
+    heights of a large map then never exist as a whole."""
+    lazy_heights = getattr(data, "lazy_heights", None)
+    return data.heights() if lazy_heights is None else lazy_heights()
 
 
 @register_adapter
@@ -403,7 +415,7 @@ class TopographyMapAdapter(SurfaceTopographyAdapter):
 
         # Heights rescaled to [0, 1], of a map shrunk to about the size of the
         # thumbnail first: the colors take 32 bytes per point
-        heights = _shrink(data.heights(), width, height)
+        heights = _shrink(_heights_by_window(data), width, height)
         mx, mn = heights.max(), heights.min()
         span = mx - mn
         if span is np.ma.masked:

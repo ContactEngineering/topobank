@@ -117,7 +117,7 @@ def test_shrinking_averages_over_square_blocks(block_size, monkeypatch):
     assert not np.ma.isMaskedArray(shrunk)
     np.testing.assert_allclose(shrunk, _block_means(heights, 3))
     # Too small to shrink: as it is
-    assert kinds._shrink(heights, 52, 24) is heights
+    np.testing.assert_array_equal(kinds._shrink(heights, 52, 24), heights)
 
 
 @pytest.mark.parametrize("block_size", [2**20, 7])
@@ -143,6 +143,39 @@ def test_shrinking_leaves_undefined_points_out(block_size, monkeypatch):
     # A mask that masks nothing is no reason for a masked result
     unmasked = np.ma.masked_array(values, mask=np.zeros(values.shape, dtype=bool))
     assert not np.ma.isMaskedArray(kinds._shrink(unmasked, 6, 4))
+
+
+def test_the_thumbnail_of_a_detrended_map_does_not_hold_its_heights():
+    """With `lazy_heights` of SurfaceTopography, the detrended heights are
+    evaluated a few rows at a time."""
+    import tracemalloc
+
+    if not hasattr(Topography, "lazy_heights"):
+        pytest.skip("SurfaceTopography without lazy_heights")
+    rng = np.random.default_rng(4)
+    heights = rng.standard_normal((2048, 2048)) + np.linspace(0, 50, 2048)[:, None]
+    heights = np.ma.masked_array(heights, mask=rng.random(heights.shape) < 0.01)
+    topography = Topography(heights, (1, 1)).detrend("curvature")
+    adapter = kinds.get_adapter("topography-map")
+    image = adapter.render_thumbnail(topography, format="png")
+    image.seek(0)
+    thumbnail = _decode(image)
+
+    # The same picture as from all heights at once
+    shrunk = kinds._shrink(topography.heights(), 400, 400)
+    np.testing.assert_allclose(
+        np.ma.filled(kinds._shrink(topography.lazy_heights(), 400, 400), 0),
+        np.ma.filled(shrunk, 0),
+    )
+    assert thumbnail.shape == (400, 400, 3)
+
+    tracemalloc.start()
+    try:
+        adapter.render_thumbnail(topography, format="png")
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < heights.nbytes / 2
 
 
 def _decode(image):
