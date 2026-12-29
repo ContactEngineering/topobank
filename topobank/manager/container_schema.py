@@ -50,14 +50,14 @@ class PropertyMeta(BaseModel):
     """A single custom key/value property attached to a surface."""
 
     name: str
-    # An export writes a number that is not finite (NaN, an infinity) as null
+    # null where an export of an older version held NaN
     value: Optional[Union[str, int, float]]
     unit: Optional[str] = None
 
     @property
     def has_value(self):
-        """Whether there is a value to import: not null, NaN or an infinity
-        (which older exports wrote as such). An import skips the property
+        """Whether there is a value to import: not null, NaN or an infinity,
+        which archives of older versions may hold. An import skips the property
         otherwise."""
         if self.value is None:
             return False

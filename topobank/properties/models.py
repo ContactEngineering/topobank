@@ -1,3 +1,6 @@
+import logging
+import math
+
 import pint
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -6,6 +9,8 @@ from django.db import models
 from ..authorization.mixins import PermissionMixin
 from ..manager.models import Surface
 from .categories import category_key
+
+_log = logging.getLogger(__name__)
 
 _ureg = pint.UnitRegistry()
 
@@ -102,6 +107,7 @@ class Property(PermissionMixin, models.Model):
         - 3. if `value_categorical` is not `None`, unit is `None`
 
         This enforces the definition of a categorical values -> no units.
+        - 4. `value_numerical` is a finite number, not NaN or an infinity
 
         IMPORTANT!
         The opposite is not the case!
@@ -122,6 +128,11 @@ class Property(PermissionMixin, models.Model):
         if self.value_categorical is not None and self.unit is not None:
             raise ValidationError(
                 "If the Property is categorical, the unit must be None"
+            )
+        # Invariant 4
+        if not self.has_finite_value:
+            raise ValidationError(
+                f"The value of property '{self.name}' must be a finite number."
             )
         # Check unit
         if self.unit is not None:
@@ -165,10 +176,27 @@ class Property(PermissionMixin, models.Model):
 
         """
         copy = Property.objects.get(pk=self.pk)
+        if not copy.has_finite_value:
+            # Stored before such values were refused; the copy goes without it
+            _log.warning(
+                "Not copying property %s: its value is not a finite number.", self.pk
+            )
+            return
         copy.pk = None
         copy.surface = to_surface
         copy.permissions = to_surface.permissions
         copy.save()
+
+    @property
+    def has_finite_value(self):
+        """False if the value is NaN or an infinity. `save` refuses these, but
+        rows written before it did may hold them."""
+        if self.value_numerical is None:
+            return True
+        try:
+            return math.isfinite(self.value_numerical)
+        except OverflowError:  # an integer beyond the range of a float
+            return False
 
     @property
     def is_numerical(self):

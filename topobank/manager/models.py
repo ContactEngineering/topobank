@@ -1025,8 +1025,9 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
                 "doi_url": self.publication.doi_url or "",
                 "doi_state": self.publication.doi_state or "",
             }
-        if self.properties.count() > 0:
-            d["properties"] = [p.to_dict() for p in self.properties.all()]
+        properties = [p.to_dict() for p in self.properties.all() if p.has_finite_value]
+        if properties:
+            d["properties"] = properties
         return d
 
     def is_shared(self, user) -> bool:

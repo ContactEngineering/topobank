@@ -1,6 +1,7 @@
 """Tests for topobank.properties.models.Property helpers."""
 
 import pytest
+from django.core.exceptions import ValidationError
 
 from topobank.properties.models import Property
 from topobank.testing.factories import PropertyFactory, SurfaceFactory
@@ -58,3 +59,32 @@ def test_property_deepcopy_to_other_surface():
     assert copied.pk != prop.pk
     assert copied.value_numerical == 2.0
     assert copied.permissions == target.permissions
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "value", [float("nan"), float("inf"), float("-inf"), 10**400]
+)
+def test_a_value_that_is_not_finite_is_refused(value):
+    surface = SurfaceFactory()
+    with pytest.raises(ValidationError, match="finite number"):
+        PropertyFactory.create(name="p", value=value, unit="mm", surface=surface)
+    prop = PropertyFactory.create(name="p", value=1.0, unit="mm", surface=surface)
+    prop.value = value
+    with pytest.raises(ValidationError, match="finite number"):
+        prop.save()
+
+
+@pytest.mark.django_db
+def test_a_stored_value_that_is_not_finite_does_not_prevent_a_copy():
+    # Publishing copies the dataset; a value stored before it was refused must
+    # not make that fail
+    surface = SurfaceFactory()
+    bad = PropertyFactory.create(name="bad", value=1.0, unit="mm", surface=surface)
+    PropertyFactory.create(name="good", value=2.0, unit="mm", surface=surface)
+    Property.objects.filter(pk=bad.pk).update(value_numerical=float("inf"))
+
+    copy = surface.deepcopy()
+
+    assert [p.name for p in copy.properties.all()] == ["good"]
+    assert surface.properties.count() == 2

@@ -23,6 +23,7 @@ from topobank.manager.export_zip import export_container_zip
 from topobank.manager import import_zip
 from topobank.manager.import_zip import import_container_zip, load_container_metadata
 from topobank.manager.models import Surface, Tag, Topography
+from topobank.properties.models import Property
 from topobank.testing.factories import (
     PropertyFactory,
     SurfaceFactory,
@@ -1184,11 +1185,11 @@ def test_import_accepts_the_same_name_in_different_places():
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
-def test_a_property_that_is_not_finite_does_not_prevent_import(value, caplog):
-    # JSON has no such number: the export writes null, and the import leaves the
-    # property out instead of refusing the whole archive
+def test_export_leaves_out_a_property_that_is_not_finite(value):
+    # Such a value is refused today, but may have been stored before
     surface = SurfaceFactory()
-    PropertyFactory(surface=surface, name="bad", value=value, unit="m")
+    bad = PropertyFactory(surface=surface, name="bad", value=1.0, unit="m")
+    Property.objects.filter(pk=bad.pk).update(value_numerical=value)
     PropertyFactory(surface=surface, name="good", value=1.5, unit="m")
     filename = _export_to_tempfile([surface])
     try:
@@ -1197,20 +1198,18 @@ def test_a_property_that_is_not_finite_does_not_prevent_import(value, caplog):
             (imported,) = import_container_zip(zf, UserFactory())
     finally:
         os.remove(filename)
-    assert {p["name"]: p["value"] for p in meta["properties"]} == {
-        "bad": None,
-        "good": 1.5,
-    }
+    assert meta["properties"] == [{"name": "good", "value": 1.5, "unit": "m"}]
     assert [(p.name, p.value) for p in imported.properties.all()] == [("good", 1.5)]
-    assert "Skipping property 'bad'" in caplog.text
 
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("rewrite", [_rewrite_index, _as_legacy])
-def test_import_skips_an_infinity_written_by_an_older_version(rewrite):
+@pytest.mark.parametrize("value", [None, float("inf"), float("nan")])
+def test_import_skips_a_property_that_is_not_finite(value, rewrite, caplog):
+    # Older versions wrote NaN as null and an infinity as `Infinity`
     def change(meta):
         meta["surfaces"][0]["properties"] = [
-            {"name": "bad", "value": float("inf"), "unit": "m"},
+            {"name": "bad", "value": value, "unit": "m"},
             {"name": "text", "value": "Infinity"},
         ]
 
@@ -1223,6 +1222,7 @@ def test_import_skips_an_infinity_written_by_an_older_version(rewrite):
     assert [(p.name, p.value) for p in imported.properties.all()] == [
         ("text", "Infinity")
     ]
+    assert "Skipping property 'bad'" in caplog.text
 
 
 @pytest.mark.django_db
