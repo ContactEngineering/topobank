@@ -186,12 +186,13 @@ def test_current_configuration(settings):
 
 
 @pytest.mark.django_db
-def test_analysis_delete_removes_files(test_workflow):
+def test_analysis_delete_removes_files(test_workflow, django_capture_on_commit_callbacks):
     analysis = TopographyAnalysisFactory()
     assert len(analysis.folder) == 4
     file_path = analysis.folder.files.first().file.name
     assert default_storage.exists(file_path)
-    analysis.delete()
+    with django_capture_on_commit_callbacks(execute=True):
+        analysis.delete()
     assert len(analysis.folder) == 0
     assert not default_storage.exists(file_path)
 
@@ -204,7 +205,9 @@ def test_submit_again(test_workflow):
 
 
 @pytest.mark.django_db
-def test_delete_workflow_result_without_permissions(test_workflow):
+def test_delete_workflow_result_without_permissions(
+    test_workflow, django_capture_on_commit_callbacks
+):
     """
     Ensure deleting a WorkflowResult whose permissions is None does not raise
     AttributeError: 'NoneType' object has no attribute 'delete', and cleans up
@@ -225,14 +228,17 @@ def test_delete_workflow_result_without_permissions(test_workflow):
     assert analysis.permissions_id is None
 
     # Deleting the analysis should not crash in post_delete_analysis and should clean up folder
-    analysis.delete()
+    with django_capture_on_commit_callbacks(execute=True):
+        analysis.delete()
     assert not WorkflowResult.objects.filter(pk=analysis.pk).exists()
     assert not ManifestSet.objects.filter(pk=folder_pk).exists()
     assert not default_storage.exists(file_path)
 
 
 @pytest.mark.django_db
-def test_delete_topography_with_unpermissioned_analysis(test_workflow):
+def test_delete_topography_with_unpermissioned_analysis(
+    test_workflow, django_capture_on_commit_callbacks
+):
     """
     Ensure deleting a Topography with related analyses that have permissions=None
     cascades and deletes cleanly without AttributeError, cleaning up folders and storage files.
@@ -257,7 +263,8 @@ def test_delete_topography_with_unpermissioned_analysis(test_workflow):
     assert analysis.permissions_id is None
 
     # Deleting the topography triggers pre_delete_topography and deletes the analysis & folder
-    topo.delete()
+    with django_capture_on_commit_callbacks(execute=True):
+        topo.delete()
     assert not Topography.objects.filter(pk=topo.pk).exists()
     assert not WorkflowResult.objects.filter(pk=analysis.pk).exists()
     assert not ManifestSet.objects.filter(pk=folder_pk).exists()

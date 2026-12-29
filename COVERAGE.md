@@ -43,7 +43,6 @@ already enabled; some need real topography data):
 | `analysis/legacy/workflows.py` | 65% | `WorkflowImplementation.eval` / result handling |
 | `manager/utils.py` | 65% | reader / subject-dict helpers |
 | `files/models.py` | 76% | manifest file save/download edge cases |
-| `analysis/controller.py` | 79% | `AnalysisController` query branches |
 | `manager/zip_model.py` | 58% | container export/import paths |
 | `manager/management/commands/*` | 54–78% | per-object processing loops (need real topographies with data files) |
 

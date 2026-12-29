@@ -18,6 +18,28 @@ from .schemas import (
 #
 
 
+def _is_blank(value):
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def instrument_parameters_model(parameters):
+    """The stored instrument parameters, validated.
+
+    A parameter without a value counts as not set. The form of the measurement
+    stores the unit of a field that was left empty, as
+    `{"unit": "nm", "value": ""}`, which is no number and would fail the
+    validation of a measurement that states its other parameter correctly.
+    """
+    given = {}
+    for name, entry in (parameters or {}).items():
+        if _is_blank(entry):
+            continue
+        if isinstance(entry, dict) and _is_blank(entry.get("value")):
+            continue
+        given[name] = entry
+    return InstrumentParametersModel(**given)
+
+
 def instrument_info(name, parameters):
     """The instrument information to read a measurement with.
 
@@ -26,7 +48,7 @@ def instrument_info(name, parameters):
     return {
         "instrument": {
             "name": name,
-            "parameters": InstrumentParametersModel(**parameters).model_dump(
+            "parameters": instrument_parameters_model(parameters).model_dump(
                 exclude_none=True
             ),
         }

@@ -99,6 +99,201 @@ def test_a_flat_map_has_a_thumbnail():
     assert image.getvalue().startswith(b"\x89PNG")
 
 
+def _block_means(heights, fx, fy):
+    mx, my = heights.shape[0] // fx, heights.shape[1] // fy
+    blocks = heights[:mx * fx, :my * fy].reshape(mx, fx, my, fy)
+    return blocks.mean(axis=(1, 3))
+
+
+@pytest.mark.parametrize("block_size", [2**20, 60, 7])
+def test_shrinking_averages_over_blocks(block_size, monkeypatch):
+    """The blocks are the largest that leave at least the size asked for
+    along each axis, and the result does not depend on how many are averaged
+    at a time: several rows of blocks, one row, or part of one."""
+    monkeypatch.setattr(kinds, "_SHRINK_BLOCK_SIZE", block_size)
+    heights = np.random.default_rng(0).standard_normal((103, 47))
+    # 103 // 20 = 5 and 47 // 15 = 3
+    shrunk = kinds._shrink(heights, 20, 15)
+    assert shrunk.shape == (20, 15)
+    assert not np.ma.isMaskedArray(shrunk)
+    np.testing.assert_allclose(shrunk, _block_means(heights, 5, 3))
+    # Shrunk along the one axis that has the points for it
+    np.testing.assert_allclose(kinds._shrink(heights, 52, 15), _block_means(heights, 1, 3))
+    np.testing.assert_allclose(kinds._shrink(heights, 20, 24), _block_means(heights, 5, 1))
+    # Too small to shrink: as it is
+    np.testing.assert_array_equal(kinds._shrink(heights, 52, 24), heights)
+
+
+class _Windows:
+    """An array that records the sizes of the windows it is asked for"""
+
+    def __init__(self, heights):
+        self.heights = heights
+        self.shape = heights.shape
+        self.sizes = []
+
+    def __getitem__(self, key):
+        window = self.heights[key]
+        self.sizes.append(window.size)
+        return window
+
+
+def test_shrinking_reads_windows_of_bounded_size(monkeypatch):
+    monkeypatch.setattr(kinds, "_SHRINK_BLOCK_SIZE", 2**10)
+    heights = np.random.default_rng(6).standard_normal((640, 4096))
+    # A map with few points along one axis and many along the other, in
+    # blocks of 1 x 64: a row of blocks has 4096 values
+    windows = _Windows(heights)
+    np.testing.assert_allclose(kinds._shrink(windows, 400, 64), _block_means(heights, 1, 64))
+    assert max(windows.sizes) <= 2**10
+    # Blocks of 16 x 256, each larger than a window should be: one at a time
+    windows = _Windows(heights)
+    np.testing.assert_allclose(kinds._shrink(windows, 40, 16), _block_means(heights, 16, 256))
+    assert max(windows.sizes) == 16 * 256
+
+
+@pytest.mark.parametrize("block_size", [2**20, 20, 7])
+def test_shrinking_leaves_undefined_points_out(block_size, monkeypatch):
+    monkeypatch.setattr(kinds, "_SHRINK_BLOCK_SIZE", block_size)
+    values = np.random.default_rng(1).standard_normal((12, 8))
+    mask = np.zeros(values.shape, dtype=bool)
+    mask[0, 0] = True
+    mask[1, 1] = True
+    # A block without a defined point
+    mask[4:6, 2:4] = True
+    # The values under the mask do not count
+    heights = np.ma.masked_array(np.where(mask, 1e30, values), mask=mask)
+    shrunk = kinds._shrink(heights, 6, 4)
+    assert shrunk.shape == (6, 4)
+    expected_mask = np.zeros((6, 4), dtype=bool)
+    expected_mask[2, 1] = True
+    np.testing.assert_array_equal(np.ma.getmaskarray(shrunk), expected_mask)
+    expected = np.ma.masked_array(values, mask=mask).reshape(6, 2, 4, 2).mean(axis=(1, 3))
+    np.testing.assert_allclose(shrunk.filled(0), expected.filled(0))
+    assert shrunk[0, 0] == pytest.approx((values[0, 1] + values[1, 0]) / 2)
+
+    # A mask that masks nothing is no reason for a masked result
+    unmasked = np.ma.masked_array(values, mask=np.zeros(values.shape, dtype=bool))
+    assert not np.ma.isMaskedArray(kinds._shrink(unmasked, 6, 4))
+
+
+def test_the_thumbnail_of_a_detrended_map_does_not_hold_its_heights(monkeypatch):
+    """With `heights_view` of SurfaceTopography, the detrended heights are
+    evaluated a few rows at a time."""
+    import tracemalloc
+
+    if not hasattr(Topography, "heights_view"):
+        pytest.skip("SurfaceTopography without heights_view")
+    adapter = kinds.get_adapter("topography-map")
+
+    def detrended(seed):
+        rng = np.random.default_rng(seed)
+        heights = rng.standard_normal((2048, 2048)) + np.linspace(0, 50, 2048)[:, None]
+        heights = np.ma.masked_array(heights, mask=rng.random(heights.shape) < 0.01)
+        return Topography(heights, (1, 1)).detrend("curvature")
+
+    # Imports and caches of the libraries are not what is measured: they are
+    # filled by rendering another map first
+    adapter.render_thumbnail(detrended(5), format="png")
+
+    # The first rendering of this map, which fits the curvature too
+    topography = detrended(4)
+    tracemalloc.start()
+    try:
+        image = adapter.render_thumbnail(topography, format="png")
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < topography.heights().nbytes / 2
+    image.seek(0)
+    thumbnail = _decode(image)
+    assert thumbnail.shape == (400, 400, 3)
+
+    # The same picture as from all heights at once
+    monkeypatch.setattr(kinds, "_heights_by_window", lambda data: data.heights())
+    image = adapter.render_thumbnail(topography, format="png")
+    image.seek(0)
+    np.testing.assert_array_equal(thumbnail, _decode(image))
+
+
+def _decode(image):
+    import PIL.Image
+
+    return np.asarray(PIL.Image.open(image).convert("RGB"), dtype=float)
+
+
+def test_the_thumbnail_of_a_large_map_shows_the_same_picture():
+    """Shrinking the map before coloring it gives the image that coloring all
+    of its points and shrinking the colors gave."""
+    import matplotlib
+    import PIL.Image
+
+    nx, ny = 1200, 800
+    x = np.arange(nx)[:, None] / nx
+    y = np.arange(ny)[None, :] / ny
+    heights = np.sin(2 * np.pi * 2 * x) * np.cos(2 * np.pi * 3 * y) + 0.5 * x
+    image = kinds.get_adapter("topography-map").render_thumbnail(
+        Topography(heights, (3.0, 2.0)), format="png"
+    )
+    image.seek(0)
+    thumbnail = _decode(image)
+    # 400 wide, and as high as the sizes of the map say
+    assert thumbnail.shape == (266, 400, 3)
+
+    normalized = (heights - heights.min()) / (heights.max() - heights.min())
+    cmap = matplotlib.colormaps[matplotlib.rcParams["image.cmap"]]
+    colors = (cmap(normalized.T) * 255).astype(np.uint8)[:, :, :3]
+    reference = np.asarray(PIL.Image.fromarray(colors).resize((400, 266)), dtype=float)
+    assert np.abs(thumbnail - reference).mean() < 2
+
+
+def test_the_thumbnail_of_a_large_map_needs_little_memory():
+    """Not the colors of all points (32 bytes each), nor a copy of the map."""
+    import tracemalloc
+
+    heights = np.random.default_rng(2).standard_normal((2048, 2048))
+    topography = Topography(heights, (1, 1))
+    adapter = kinds.get_adapter("topography-map")
+    # matplotlib and its colormaps are loaded
+    adapter.render_thumbnail(Topography(np.zeros((8, 8)), (1, 1)), format="png")
+    tracemalloc.start()
+    try:
+        adapter.render_thumbnail(topography, format="png")
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < heights.nbytes / 2
+
+
+def test_a_map_of_undefined_points_has_a_thumbnail():
+    for mask in (np.ones((900, 900), dtype=bool), np.eye(900, dtype=bool)):
+        heights = np.ma.masked_array(np.zeros((900, 900)), mask=mask)
+        image = kinds.get_adapter("topography-map").render_thumbnail(
+            Topography(heights, (1, 1)), format="png"
+        )
+        image.seek(0)
+        assert _decode(image).shape == (400, 400, 3)
+
+
+@pytest.mark.parametrize("nb_grid_pts,masked", [(800, True), (1200, False), (8, False)])
+def test_a_flat_map_has_a_thumbnail_of_one_color(nb_grid_pts, masked):
+    """The averages of equal values differ by rounding errors, which are not
+    features of the map."""
+    heights = np.full((nb_grid_pts, nb_grid_pts), 0.1)
+    if masked:
+        heights = np.ma.masked_array(heights, mask=np.zeros(heights.shape, dtype=bool))
+        # A block with three defined points
+        heights[4, 6] = np.ma.masked
+        shrunk = kinds._shrink(heights, 400, 400)
+        assert shrunk.max() != shrunk.min()
+    image = kinds.get_adapter("topography-map").render_thumbnail(
+        Topography(heights, (1, 1)), format="png"
+    )
+    image.seek(0)
+    colors = _decode(image)
+    assert (colors == colors[0, 0]).all()
+
+
 def test_a_line_scan_thumbnail_is_a_plot():
     image = kinds.get_adapter("uniform-line-scan").render_thumbnail(
         UniformLineScan(np.sin(np.arange(16.0)), 1), format="png"
