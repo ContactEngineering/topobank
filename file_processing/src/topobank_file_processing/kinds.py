@@ -409,8 +409,9 @@ class TopographyMapAdapter(SurfaceTopographyAdapter):
         if span is np.ma.masked:
             # No defined point: all of it in the color of undefined data
             pass
-        elif span == 0:
-            # A perfectly flat map: normalizing would hand NaNs to the colormap
+        elif span <= 64 * np.finfo(float).eps * max(abs(mx), abs(mn)):
+            # A flat map: normalizing would hand NaNs to the colormap, or
+            # stretch the rounding errors of the averages over all colors
             heights = heights * 0
         else:
             heights = (heights - mn) / span

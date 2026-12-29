@@ -204,6 +204,25 @@ def test_a_map_of_undefined_points_has_a_thumbnail():
         assert _decode(image).shape == (400, 400, 3)
 
 
+@pytest.mark.parametrize("nb_grid_pts,masked", [(800, True), (1200, False), (8, False)])
+def test_a_flat_map_has_a_thumbnail_of_one_color(nb_grid_pts, masked):
+    """The averages of equal values differ by rounding errors, which are not
+    features of the map."""
+    heights = np.full((nb_grid_pts, nb_grid_pts), 0.1)
+    if masked:
+        heights = np.ma.masked_array(heights, mask=np.zeros(heights.shape, dtype=bool))
+        # A block with three defined points
+        heights[4, 6] = np.ma.masked
+        shrunk = kinds._shrink(heights, 400, 400)
+        assert shrunk.max() != shrunk.min()
+    image = kinds.get_adapter("topography-map").render_thumbnail(
+        Topography(heights, (1, 1)), format="png"
+    )
+    image.seek(0)
+    colors = _decode(image)
+    assert (colors == colors[0, 0]).all()
+
+
 def test_a_line_scan_thumbnail_is_a_plot():
     image = kinds.get_adapter("uniform-line-scan").render_thumbnail(
         UniformLineScan(np.sin(np.arange(16.0)), 1), format="png"
