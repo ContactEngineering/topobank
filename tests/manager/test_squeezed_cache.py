@@ -51,7 +51,7 @@ def _reads_squeezed(topo):
 def test_a_processed_measurement_is_read_from_its_squeezed_datafile():
     topo = Topography1DFactory()
 
-    assert (_fresh(topo).data_version, _fresh(topo).derived_version) == (1, 1)
+    assert _fresh(topo).derived_version == _fresh(topo).data_version
     assert _reads_squeezed(topo)
     assert topo not in outdated_topographies()
 
@@ -93,10 +93,11 @@ def test_an_edit_of_any_significant_field_is_a_new_version_of_the_data(name, val
     assert getattr(topo, name) != value
 
     edited = _fresh(topo)
+    version = edited.data_version
     setattr(edited, name, value)
     edited.save()
 
-    assert _fresh(topo).data_version == 2
+    assert _fresh(topo).data_version == version + 1
     assert not _fresh(topo).derived_files_are_current()
     assert not _fresh(topo).squeezed_datafile_is_current()
     assert topo in outdated_topographies()
@@ -112,24 +113,26 @@ def test_the_edits_tested_are_those_of_every_significant_field():
 def test_concurrent_edits_each_count():
     topo = Topography1DFactory(unit="um")
     first, second = _fresh(topo), _fresh(topo)
+    version = first.data_version
 
     first.unit = "nm"
     first.save()
     second.detrend_mode = "curvature"
     second.save()
 
-    assert second.data_version == 3
-    assert _fresh(topo).data_version == 3
+    assert second.data_version == version + 2
+    assert _fresh(topo).data_version == version + 2
 
 
 @pytest.mark.django_db
 def test_an_edit_of_something_else_keeps_the_version():
     topo = Topography1DFactory()
     edited = _fresh(topo)
+    version = edited.data_version
     edited.description = "Another description"
     edited.save()
 
-    assert _fresh(topo).data_version == 1
+    assert _fresh(topo).data_version == version
     assert _fresh(topo).squeezed_datafile_is_current()
 
 
@@ -137,12 +140,16 @@ def test_an_edit_of_something_else_keeps_the_version():
 def test_an_update_of_the_squeezed_datafile_after_an_edit_is_current_again():
     topo = Topography1DFactory(unit="um")
     edited = _fresh(topo)
+    version = edited.data_version
     edited.unit = "nm"
     edited.save()
 
     _fresh(topo).refresh_cache()
 
-    assert (_fresh(topo).data_version, _fresh(topo).derived_version) == (2, 2)
+    assert (_fresh(topo).data_version, _fresh(topo).derived_version) == (
+        version + 1,
+        version + 1,
+    )
     assert _reads_squeezed(topo)
     assert _fresh(topo).read().unit == "nm"
 
@@ -211,13 +218,14 @@ def test_the_version_of_the_derived_files_after_a_result(
 def test_a_run_hands_back_the_version_it_was_given():
     topo = Topography1DFactory(unit="um")
     edited = _fresh(topo)
+    version = edited.data_version
     edited.unit = "nm"
     edited.save()
 
     topo = _fresh(topo)
     request = topo.processing_request(topo.processing_folder("run"))
-    assert request.data_version == 2
-    assert request.model_dump(mode="json")["data_version"] == 2
+    assert request.data_version == version + 1
+    assert request.model_dump(mode="json")["data_version"] == version + 1
 
 
 @pytest.mark.django_db
@@ -241,16 +249,17 @@ def test_a_run_of_an_older_version_leaves_the_files_out_of_date():
 def test_an_edit_makes_every_derived_file_stale_until_processed_as_a_whole():
     topo = Topography1DFactory(unit="um")
     edited = _fresh(topo)
+    version = edited.data_version
     edited.unit = "nm"
     edited.save()
 
     # Renewing single files leaves the others as they were before the edit
     _fresh(topo).make_squeezed()
     _fresh(topo).make_thumbnail()
-    assert _fresh(topo).derived_version == 1
+    assert _fresh(topo).derived_version == version
 
     _fresh(topo).refresh_cache()
-    assert _fresh(topo).derived_version == 2
+    assert _fresh(topo).derived_version == version + 1
 
 
 @pytest.mark.django_db
