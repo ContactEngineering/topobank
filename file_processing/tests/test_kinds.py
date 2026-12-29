@@ -99,28 +99,60 @@ def test_a_flat_map_has_a_thumbnail():
     assert image.getvalue().startswith(b"\x89PNG")
 
 
-def _block_means(heights, factor):
-    mx, my = heights.shape[0] // factor, heights.shape[1] // factor
-    blocks = heights[:mx * factor, :my * factor].reshape(mx, factor, my, factor)
+def _block_means(heights, fx, fy):
+    mx, my = heights.shape[0] // fx, heights.shape[1] // fy
+    blocks = heights[:mx * fx, :my * fy].reshape(mx, fx, my, fy)
     return blocks.mean(axis=(1, 3))
 
 
-@pytest.mark.parametrize("block_size", [2**20, 7])
-def test_shrinking_averages_over_square_blocks(block_size, monkeypatch):
-    """The blocks are the largest that leave at least the size asked for, and
-    the result does not depend on how many are averaged at a time."""
+@pytest.mark.parametrize("block_size", [2**20, 60, 7])
+def test_shrinking_averages_over_blocks(block_size, monkeypatch):
+    """The blocks are the largest that leave at least the size asked for
+    along each axis, and the result does not depend on how many are averaged
+    at a time: several rows of blocks, one row, or part of one."""
     monkeypatch.setattr(kinds, "_SHRINK_BLOCK_SIZE", block_size)
     heights = np.random.default_rng(0).standard_normal((103, 47))
     # 103 // 20 = 5 and 47 // 15 = 3
     shrunk = kinds._shrink(heights, 20, 15)
-    assert shrunk.shape == (34, 15)
+    assert shrunk.shape == (20, 15)
     assert not np.ma.isMaskedArray(shrunk)
-    np.testing.assert_allclose(shrunk, _block_means(heights, 3))
+    np.testing.assert_allclose(shrunk, _block_means(heights, 5, 3))
+    # Shrunk along the one axis that has the points for it
+    np.testing.assert_allclose(kinds._shrink(heights, 52, 15), _block_means(heights, 1, 3))
+    np.testing.assert_allclose(kinds._shrink(heights, 20, 24), _block_means(heights, 5, 1))
     # Too small to shrink: as it is
     np.testing.assert_array_equal(kinds._shrink(heights, 52, 24), heights)
 
 
-@pytest.mark.parametrize("block_size", [2**20, 7])
+class _Windows:
+    """An array that records the sizes of the windows it is asked for"""
+
+    def __init__(self, heights):
+        self.heights = heights
+        self.shape = heights.shape
+        self.sizes = []
+
+    def __getitem__(self, key):
+        window = self.heights[key]
+        self.sizes.append(window.size)
+        return window
+
+
+def test_shrinking_reads_windows_of_bounded_size(monkeypatch):
+    monkeypatch.setattr(kinds, "_SHRINK_BLOCK_SIZE", 2**10)
+    heights = np.random.default_rng(6).standard_normal((640, 4096))
+    # A map with few points along one axis and many along the other, in
+    # blocks of 1 x 64: a row of blocks has 4096 values
+    windows = _Windows(heights)
+    np.testing.assert_allclose(kinds._shrink(windows, 400, 64), _block_means(heights, 1, 64))
+    assert max(windows.sizes) <= 2**10
+    # Blocks of 16 x 256, each larger than a window should be: one at a time
+    windows = _Windows(heights)
+    np.testing.assert_allclose(kinds._shrink(windows, 40, 16), _block_means(heights, 16, 256))
+    assert max(windows.sizes) == 16 * 256
+
+
+@pytest.mark.parametrize("block_size", [2**20, 20, 7])
 def test_shrinking_leaves_undefined_points_out(block_size, monkeypatch):
     monkeypatch.setattr(kinds, "_SHRINK_BLOCK_SIZE", block_size)
     values = np.random.default_rng(1).standard_normal((12, 8))
