@@ -581,6 +581,7 @@ def import_container_zip(
     ignore_missing=False,
     unsafe_yaml_loader=False,
     tag=None,
+    stored_keys=None,
 ):
     """
     Import surfaces from a ZIP archive and create corresponding Surface instances in the database.
@@ -607,6 +608,25 @@ def import_container_zip(
         malicious code contained in the YAML file, so it should be used with caution. Default is False.
     tag : str, optional
         An optional tag to add to all imported surfaces. Default is None.
+    stored_keys : list of str, optional
+        Filled in place with the storage key (the path in S3 or on disk) of
+        each file the import stores, as soon as it is stored. Database rows
+        need no such list: a rollback removes them, but not the files. The
+        import deletes these files itself if it fails, and takes their keys
+        off the list again: keys that were on it before, as of an earlier
+        import, stay and their files are not touched. A file the storage
+        could not delete (it may be out of reach for a while) is still
+        there, and so is its key on the list: after a failed import the
+        list names, after the keys it held before, the files left to delete,
+        which `delete_keys` can be asked to delete again. Pass a list if you
+        call the import inside your own transaction and it goes on after the
+        import: should your transaction roll back, the rows are gone, and you
+        can delete the files with `topobank.manager.storage.delete_keys`,
+        since the database may no longer be able to tell which they are; it
+        returns the keys of the files it could not delete.
+        Delete them only after a rollback: if the import ran outside a
+        transaction, or your commit raised, the rows may exist and need their
+        files.
 
     Returns
     -------
@@ -633,11 +653,19 @@ def import_container_zip(
     # the database has failed it cannot be asked which files belong to the
     # rows, so the import records each file it stores and removes them itself
     surfaces = []
-    stored_keys = []
+    if stored_keys is None:
+        stored_keys = []
+    # A caller's list may hold the keys of earlier imports, which are not
+    # this import's to delete
+    mine = len(stored_keys)
     error = _run_import(meta, surface_zip, user, tag, surfaces, stored_keys)
     if error is not None:
-        # Rolled back: none of the rows exist, so their files can go
-        delete_keys(Manifest._meta.get_field("file").storage, stored_keys)
+        # Rolled back by `_run_import`, which caught the error: none of the
+        # rows exist, so their files can go. A file that could not be deleted
+        # is still there: its key stays on the list, for another attempt
+        stored_keys[mine:] = delete_keys(
+            Manifest._meta.get_field("file").storage, stored_keys[mine:]
+        )
         if isinstance(error, DAMAGED_ARCHIVE_ERRORS):
             raise ValueError(f"The archive is damaged: {error}") from error
         raise error
@@ -658,7 +686,8 @@ def _run_import(meta, surface_zip, user, tag, surfaces, stored_keys):
             _import_surfaces(meta, surface_zip, user, tag, surfaces, stored_keys)
         except Exception as exc:
             # Leaving the block rolls the transaction back instead of
-            # committing it
+            # committing it. The caller, `import_container_zip`, then deletes
+            # the files recorded in `stored_keys` and raises the error
             transaction.set_rollback(True)
             return exc
     return None

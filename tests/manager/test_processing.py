@@ -37,9 +37,9 @@ from topobank_file_processing.storage import FolderWriter
 
 from topobank.files.models import Manifest
 from topobank.manager.models import (
+    Surface,
     Topography,
     _run_id,
-    post_refresh_cache,
     processing_storage_prefix,
 )
 from topobank.manager.storage import DjangoStorage, delete_keys, list_keys
@@ -440,24 +440,14 @@ def test_a_result_that_went_through_json_applies_like_one_that_did_not(
 @pytest.mark.django_db(transaction=True)
 def test_a_backend_result_ends_the_run(broker, backend):
     topo = Topography1DFactory()
-    # A first inspection, which sets significant fields (`data_source`); a
-    # measurement that was never inspected is one whose data is yet to be
-    # announced
-    Topography.objects.filter(pk=topo.pk).update(
-        data_source=None, resolution_x=None, data_changed=True
-    )
+    # A first inspection, which sets significant fields (`data_source`); the
+    # files it writes are computed from them, so the data keeps its version
+    Topography.objects.filter(pk=topo.pk).update(data_source=None, resolution_x=None)
+    version = _version(topo)
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
-    refreshed = []
 
-    def receiver(sender, instance, **kwargs):
-        refreshed.append(instance.pk)
-
-    post_refresh_cache.connect(receiver, sender=Topography)
-    try:
-        assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
-    finally:
-        post_refresh_cache.disconnect(receiver, sender=Topography)
+    assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.resolution_x is not None
@@ -466,100 +456,87 @@ def test_a_backend_result_ends_the_run(broker, backend):
     assert str(stored.task_id) == task_id
     assert stored.task_end_time > stored.task_start_time
     assert stored.task_error == ""
-    assert refreshed == [topo.pk]
+    assert _version(topo) == version
     # Recording what the run found is not an edit that dispatches it again
     assert len(backend) == 1
     assert broker == []
 
 
 @pytest.mark.django_db(transaction=True)
-def test_a_backend_result_for_unchanged_data_announces_no_change(broker, backend):
+def test_a_backend_result_for_unchanged_data_keeps_the_version(broker, backend):
     """Processed again, e.g. for the files of a new step: the analyses stay."""
     topo = Topography1DFactory()
+    version = _version(topo)
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
-    refreshed = []
 
-    def receiver(sender, instance, **kwargs):
-        refreshed.append(instance.pk)
-
-    post_refresh_cache.connect(receiver, sender=Topography)
-    try:
-        assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
-    finally:
-        post_refresh_cache.disconnect(receiver, sender=Topography)
+    assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.SUCCESS
     assert stored.thumbnail_file().file.name in result.written_keys()
-    assert refreshed == []
+    assert _version(topo) == version
 
 
 @pytest.mark.django_db(transaction=True)
-def test_what_a_failed_run_found_is_announced_by_the_next_that_succeeds(
-    broker, backend
-):
+def test_what_a_failed_run_found_changes_the_data(broker, backend):
     topo = Topography1DFactory()
     # The file is read differently than when it was inspected before
     Topography.objects.filter(pk=topo.pk).update(resolution_x=topo.resolution_x + 1)
-    refreshed = []
+    version = _version(topo)
 
-    def receiver(sender, instance, **kwargs):
-        refreshed.append(instance.pk)
+    task_id = _start(topo)
+    result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
+    assert _record(
+        Topography.objects.get(pk=topo.pk), task_id, result, error="out of memory"
+    )
+    stored = Topography.objects.get(pk=topo.pk)
+    assert stored.resolution_x == topo.resolution_x
+    assert _version(topo) == version + 1
+    # The derived files are those of the version before
+    assert not stored.derived_files_are_current()
 
-    post_refresh_cache.connect(receiver, sender=Topography)
-    try:
-        task_id = _start(topo)
-        result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
-        assert _record(
-            Topography.objects.get(pk=topo.pk), task_id, result, error="out of memory"
-        )
-        stored = Topography.objects.get(pk=topo.pk)
-        assert stored.resolution_x == topo.resolution_x
-        assert refreshed == []
-        assert stored.data_changed
+    # The next run finds what the row holds by now, and writes the files
+    task_id = _start(topo)
+    result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
+    assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
-        # The next run finds what the row holds by now
-        task_id = _start(topo)
-        result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
-        assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
-    finally:
-        post_refresh_cache.disconnect(receiver, sender=Topography)
+    assert _version(topo) == version + 1
 
-    assert refreshed == [topo.pk]
-    assert not Topography.objects.get(pk=topo.pk).data_changed
+
+def _version(topo):
+    return Topography.objects.get(pk=topo.pk).data_version
 
 
 def _edited(topo):
-    """As after a user changed what the data of `topo` is computed from: the
-    next recorded inspection announces the change (`post_refresh_cache`)."""
-    Topography.objects.filter(pk=topo.pk).update(data_changed=True)
+    """As after the reader of the file format changed: the next recorded
+    inspection finds something else, a new version of the data."""
+    Topography.objects.filter(pk=topo.pk).update(resolution_x=topo.resolution_x + 1)
 
 
-def _refuse_in_the_database(sender, instance, **kwargs):
-    """A `post_refresh_cache` receiver whose statement the database refuses."""
+def _refuse_in_the_database(*surface_ids):
+    """A version of the dataset that the database refuses to increment."""
+    if not any(pk is not None for pk in surface_ids):
+        return
     with connection.cursor() as cursor:
         cursor.execute("SELECT 1/0")
 
 
 @pytest.mark.django_db(transaction=True)
-def test_a_run_whose_analyses_cannot_be_invalidated_is_not_recorded(broker, backend):
+def test_a_run_whose_new_version_cannot_be_recorded_is_not_recorded(broker, backend):
     topo = Topography1DFactory()
     _edited(topo)
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
     cleaned_up = []
 
-    post_refresh_cache.connect(_refuse_in_the_database, sender=Topography)
-    try:
+    with mock.patch.object(Surface, "bump_data_version", _refuse_in_the_database):
         # Recorded in a transaction of the caller's, as from a request, which
         # the failure rolls back for the result to be recorded again
         with pytest.raises(DatabaseError), transaction.atomic():
             _record(
                 Topography.objects.get(pk=topo.pk), task_id, result, clean_up=cleaned_up.append
             )
-    finally:
-        post_refresh_cache.disconnect(_refuse_in_the_database, sender=Topography)
 
     stored = Topography.objects.get(pk=topo.pk)
     assert stored.task_state == TaskStateModel.STARTED
@@ -569,47 +546,33 @@ def test_a_run_whose_analyses_cannot_be_invalidated_is_not_recorded(broker, back
     )
     assert cleaned_up == []
 
-    # Once the analyses can be invalidated
+    # Once the version can be incremented
+    version = _version(topo)
     assert _record(Topography.objects.get(pk=topo.pk), task_id, result)
     assert Topography.objects.get(pk=topo.pk).task_state == TaskStateModel.SUCCESS
+    assert _version(topo) == version + 1
 
 
 @pytest.mark.django_db(transaction=True)
-def test_a_run_recorded_outside_a_transaction_is_not_recorded_either_if_the_receivers_fail(
-    broker, backend
-):
-    """The end of the run and the signal are one transaction, also for a caller
-    in autocommit mode: a receiver that fails leaves the run in progress, so
-    that the result can be delivered again, rather than recorded without its
-    analyses ever being invalidated."""
+def test_a_new_version_refused_outside_a_transaction_fails_the_run(broker, backend):
+    """Recorded in autocommit mode, the new version is a statement of the
+    recording like any other: refused, nothing of the result is recorded, and
+    the run fails, its failure recorded. The next run finds the change again."""
     topo = Topography1DFactory()
     _edited(topo)
+    version = _version(topo)
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
-    cleaned_up = []
 
-    post_refresh_cache.connect(_refuse_in_the_database, sender=Topography)
-    try:
+    with mock.patch.object(Surface, "bump_data_version", _refuse_in_the_database):
         with pytest.raises(DatabaseError):
-            _record(
-                Topography.objects.get(pk=topo.pk), task_id, result, clean_up=cleaned_up.append
-            )
-    finally:
-        post_refresh_cache.disconnect(_refuse_in_the_database, sender=Topography)
+            _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
     stored = Topography.objects.get(pk=topo.pk)
-    assert stored.task_state == TaskStateModel.STARTED
+    assert stored.task_state == TaskStateModel.FAILURE
+    assert stored.resolution_x == topo.resolution_x + 1
     assert thumbnail_id(stored) == thumbnail_id(topo)
-    assert cleaned_up == []
-    assert all(default_storage.exists(key) for key in result.written_keys())
-
-    # Delivered again once the analyses can be invalidated
-    assert _record(
-        Topography.objects.get(pk=topo.pk), task_id, result, clean_up=cleaned_up.append
-    )
-    assert Topography.objects.get(pk=topo.pk).task_state == TaskStateModel.SUCCESS
-    (work_left,) = cleaned_up
-    assert topo.derived_id in work_left["folders"]
+    assert _version(topo) == version
 
 
 @pytest.mark.django_db(transaction=True)
@@ -751,6 +714,35 @@ def test_a_result_delivered_twice_is_recorded_once(broker, backend):
     assert squeezed_id(again) == squeezed_id(applied)
     assert again.task_end_time == applied.task_end_time
     assert all(default_storage.exists(key) for key in result.written_keys())
+
+
+@pytest.mark.parametrize("complete", [True, False])
+@pytest.mark.django_db(transaction=True)
+def test_files_a_partial_result_keeps_are_not_of_the_new_version(broker, complete):
+    """A squeezed datafile of another version of its step is other data. A
+    result with that step alone keeps the other steps' files, computed from the
+    data before: only a complete result leaves current files."""
+    topo = Topography1DFactory()
+    topo.processing_steps.filter(name=SqueezedStep.name).update(version="0")
+    before = Topography.objects.get(pk=topo.pk)
+    assert before.derived_files_are_current()
+    thumbnail = thumbnail_id(before)
+    result, writer = _inspect(before)
+    # As a run reports it
+    result.data_version = before.data_version
+    if not complete:
+        result.complete = False
+        result.derived = {SqueezedStep.name: result.derived[SqueezedStep.name]}
+        result.run_files = []
+
+    assert Topography.objects.get(pk=topo.pk).apply_inspection(
+        result, prefix=writer.prefix
+    )
+
+    after = Topography.objects.get(pk=topo.pk)
+    assert after.data_version == before.data_version + 1
+    assert (thumbnail_id(after) != thumbnail) is complete
+    assert after.derived_files_are_current() is complete
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1319,26 +1311,28 @@ def test_a_run_replaced_after_it_was_judged_lost_is_not_failed(
 
 
 @pytest.mark.django_db(transaction=True)
-def test_a_run_whose_end_cannot_be_recorded_announces_no_change(broker, backend):
+def test_a_run_whose_end_cannot_be_recorded_keeps_its_result_and_version_together(
+    broker, backend
+):
+    """The result is recorded in a savepoint of its own: where the end of the
+    run then cannot be, what it found stays recorded, and with it the new
+    version of the data, so that analyses are never computed from data whose
+    change they do not know of."""
     topo = Topography1DFactory()
+    _edited(topo)
+    version = _version(topo)
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
-    refreshed = []
 
-    def receiver(sender, instance, **kwargs):
-        refreshed.append(instance.pk)
+    with mock.patch.object(
+        Topography, "_save_task_result", side_effect=DatabaseError("gone away")
+    ):
+        with pytest.raises(DatabaseError, match="gone away"):
+            _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
-    post_refresh_cache.connect(receiver, sender=Topography)
-    try:
-        with mock.patch.object(
-            Topography, "_save_task_result", side_effect=DatabaseError("gone away")
-        ):
-            with pytest.raises(DatabaseError, match="gone away"):
-                _record(Topography.objects.get(pk=topo.pk), task_id, result)
-    finally:
-        post_refresh_cache.disconnect(receiver, sender=Topography)
-
-    assert refreshed == []
+    stored = Topography.objects.get(pk=topo.pk)
+    assert stored.resolution_x == topo.resolution_x
+    assert _version(topo) == version + 1
 
 
 def test_a_bucket_that_is_not_an_s3_bucket_takes_the_generic_path(tmp_path):
@@ -1354,8 +1348,25 @@ def test_a_bucket_that_is_not_an_s3_bucket_takes_the_generic_path(tmp_path):
 
     storage = GcsLikeStorage()
     assert list_keys(storage, "folder") == ["folder/a.txt"]
-    delete_keys(storage, ["folder/a.txt"])
+    assert delete_keys(storage, ["folder/a.txt"]) == []
     assert storage.deleted == ["folder/a.txt"]
+
+
+def test_deleting_keys_returns_those_the_storage_could_not_delete(caplog):
+    class Storage:
+        deleted = []
+
+        def delete(self, key):
+            if key.startswith("down/"):
+                raise OSError("storage is not available")
+            self.deleted.append(key)
+
+    storage = Storage()
+    keys = ["down/a.txt", "up/b.txt", "down/c.txt"]
+
+    assert delete_keys(storage, keys) == ["down/a.txt", "down/c.txt"]
+    assert storage.deleted == ["up/b.txt"]
+    assert "down/a.txt: storage is not available" in caplog.text
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1713,35 +1724,26 @@ def test_a_result_recorded_twice_in_one_run_keeps_its_files(broker, backend):
 
 
 @pytest.mark.django_db(transaction=True)
-def test_a_recorded_result_invalidates_analyses_however_the_run_ends(broker, backend):
+def test_a_recorded_result_outdates_analyses_however_the_run_ends(broker, backend):
     """The custodian fails the run between recording its result and its end."""
     topo = Topography1DFactory()
     _edited(topo)
+    version = _version(topo)
     old_thumbnail = thumbnail_id(topo)
     task_id = _start(topo)
     result, _ = _inspect(Topography.objects.get(pk=topo.pk), run=task_id)
     real_apply = Topography.apply_inspection
-    refreshed = []
 
     def then_lost(self, result, **kwargs):
         recorded = real_apply(self, result, **kwargs)
         assert custodian.mark_lost(Topography.objects.get(pk=topo.pk))
         return recorded
 
-    def receiver(sender, instance, **kwargs):
-        refreshed.append(instance.pk)
-
-    post_refresh_cache.connect(receiver, sender=Topography)
-    try:
-        with mock.patch.object(Topography, "apply_inspection", then_lost):
-            assert not _record(
-                Topography.objects.get(pk=topo.pk), task_id, result
-            )
-    finally:
-        post_refresh_cache.disconnect(receiver, sender=Topography)
+    with mock.patch.object(Topography, "apply_inspection", then_lost):
+        assert not _record(Topography.objects.get(pk=topo.pk), task_id, result)
 
     stored = Topography.objects.get(pk=topo.pk)
-    assert refreshed == [topo.pk]
+    assert _version(topo) == version + 1
     assert stored.thumbnail_file().file.name in result.written_keys()
     assert all(default_storage.exists(key) for key in result.written_keys())
     assert not Manifest.objects.filter(pk=old_thumbnail).exists()
@@ -1887,11 +1889,119 @@ def test_deleting_keys_on_s3_takes_a_request_per_thousand(caplog):
     keys = [f"run/tiles/{i}.jpg" for i in range(2500)]
     bucket = _Bucket([f"media/{key}" for key in keys], errors=["media/run/tiles/7.jpg"])
 
-    delete_keys(_S3Storage(bucket), keys)
+    failed = delete_keys(_S3Storage(bucket), keys)
 
     assert [len(batch) for batch in bucket.deletions] == [1000, 1000, 500]
     assert bucket.stored == {"media/run/tiles/7.jpg"}
     assert "run/tiles/7.jpg: Access Denied" in caplog.text
+    # Returned as the storage key the caller passed, not as the object key
+    assert failed == ["run/tiles/7.jpg"]
+
+
+def test_deleting_keys_on_s3_returns_a_key_the_storage_does_not_accept(caplog):
+    # A key outside the storage's location is refused when it is turned into
+    # an object key (`S3Storage._normalize_name` raises SuspiciousOperation):
+    # that key failed, and the others, in this request and later ones, are
+    # deleted
+    class Storage(_S3Storage):
+        def _normalize_name(self, name):
+            if name.startswith(".."):
+                raise ValueError(f"Attempted access to '{name}' denied.")
+            return super()._normalize_name(name)
+
+    keys = [f"run/tiles/{i}.jpg" for i in range(1500)]
+    bucket = _Bucket([f"media/{key}" for key in keys])
+    asked = keys[:5] + ["../outside.txt"] + keys[5:]
+
+    failed = delete_keys(Storage(bucket), asked)
+
+    assert failed == ["../outside.txt"]
+    assert bucket.stored == set()
+    assert [len(batch) for batch in bucket.deletions] == [999, 501]
+    assert "../outside.txt: Attempted access" in caplog.text
+
+
+def _refuses_keys_outside():
+    class Storage(_S3Storage):
+        def _normalize_name(self, name):
+            if name.startswith(".."):
+                raise ValueError(f"Attempted access to '{name}' denied.")
+            return super()._normalize_name(name)
+
+    return Storage
+
+
+def test_deleting_keys_on_s3_returns_mixed_failures_in_the_order_given():
+    # One key the object store refuses to delete, then one the storage does
+    # not accept, which fails before the request is sent; and so again, with
+    # the keys the other way round
+    keys = ["blocked.txt", "../outside.txt", "a.txt", "../other.txt", "denied.txt"]
+    bucket = _Bucket(
+        ["media/blocked.txt", "media/a.txt", "media/denied.txt"],
+        errors=["media/blocked.txt", "media/denied.txt"],
+    )
+
+    failed = delete_keys(_refuses_keys_outside()(bucket), keys)
+
+    assert failed == ["blocked.txt", "../outside.txt", "../other.txt", "denied.txt"]
+    assert bucket.stored == {"media/blocked.txt", "media/denied.txt"}
+
+
+def test_deleting_keys_on_s3_returns_a_failed_request_in_the_order_given():
+    # The request fails as a whole, after a key of its batch failed on its
+    # own, and before one of the next batch does
+    keys = ["a.txt", "../outside.txt", "b.txt"] + [f"{i}.txt" for i in range(997)]
+    keys += ["../other.txt", "c.txt"]
+    bucket = _Bucket([f"media/{key}" for key in keys if not key.startswith("..")])
+    delete_objects = bucket.delete_objects
+
+    def fail_the_first_request(Delete):
+        if not bucket.deletions:
+            bucket.deletions.append([])
+            raise OSError("connection reset")
+        return delete_objects(Delete)
+
+    bucket.delete_objects = fail_the_first_request
+
+    failed = delete_keys(_refuses_keys_outside()(bucket), keys)
+
+    assert failed == keys[:1001]
+    assert bucket.stored == {
+        f"media/{key}" for key in keys[:1000] if not key.startswith("..")
+    }
+
+
+def test_deleting_keys_on_s3_sends_no_request_without_a_key_to_delete():
+    class Storage(_S3Storage):
+        def _normalize_name(self, name):
+            raise ValueError("denied")
+
+    bucket = _Bucket(["media/a.txt"])
+
+    assert delete_keys(Storage(bucket), ["../a.txt"]) == ["../a.txt"]
+    assert bucket.deletions == []
+
+
+def test_deleting_keys_on_s3_returns_the_keys_of_a_request_that_failed(caplog):
+    # The second of three requests does not reach the object store: its keys
+    # are not deleted, those of the other two are
+    keys = [f"run/tiles/{i}.jpg" for i in range(2500)]
+    bucket = _Bucket([f"media/{key}" for key in keys])
+    delete_objects = bucket.delete_objects
+
+    def fail_the_second_request(Delete):
+        if len(bucket.deletions) == 1:
+            bucket.deletions.append([])
+            raise OSError("connection reset")
+        return delete_objects(Delete)
+
+    bucket.delete_objects = fail_the_second_request
+
+    failed = delete_keys(_S3Storage(bucket), keys)
+
+    assert failed == keys[1000:2000]
+    assert bucket.stored == {f"media/{key}" for key in failed}
+    assert "Could not delete 1000 derived file(s)" in caplog.text
 
 
 def test_listing_a_folder_skips_the_names_a_storage_lists_for_empty_segments():

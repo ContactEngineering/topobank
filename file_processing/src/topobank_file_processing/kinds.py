@@ -322,6 +322,61 @@ class LineScanAdapter(SurfaceTopographyAdapter):
         return image_file
 
 
+#: Number of values of a map that `_shrink` averages at a time
+_SHRINK_BLOCK_SIZE = 2**20
+
+
+def _shrink(heights, width, height):
+    """
+    Average a map over square blocks of points, the largest that leave at
+    least `width` times `height` points, so that an image of that size is
+    rendered from a map of about its size rather than from all points.
+
+    The averages are taken a few rows at a time: the memory needed on top of
+    `heights` is that of `_SHRINK_BLOCK_SIZE` values. Undefined points are
+    left out of the averages, and a block without a defined point is
+    undefined. Points beyond the last full block (fewer than a block's side
+    along each axis) are left out.
+
+    Parameters
+    ----------
+    heights : np.ndarray or np.ma.MaskedArray
+        The map, first axis along `width`.
+    width, height : int
+        Size of the image.
+
+    Returns
+    -------
+    shrunk : np.ndarray or np.ma.MaskedArray
+        The averages; `heights` itself if it is too small to shrink.
+    """
+    nx, ny = heights.shape
+    factor = min(nx // max(1, width), ny // max(1, height))
+    if factor < 2:
+        return heights
+    mx, my = nx // factor, ny // factor
+    masked = np.ma.is_masked(heights)
+    sums = np.empty((mx, my))
+    counts = np.empty((mx, my), dtype=np.int64) if masked else None
+    # Whole blocks per step
+    step = max(1, _SHRINK_BLOCK_SIZE // (factor * my * factor))
+    for start in range(0, mx, step):
+        stop = min(mx, start + step)
+        rows = heights[start * factor:stop * factor, :my * factor]
+        shape = (stop - start, factor, my, factor)
+        if masked:
+            defined = ~np.ma.getmaskarray(rows)
+            counts[start:stop] = defined.reshape(shape).sum(axis=(1, 3))
+            rows = np.where(defined, np.ma.getdata(rows), 0)
+        else:
+            rows = np.ma.getdata(rows)
+        sums[start:stop] = rows.reshape(shape).sum(axis=(1, 3), dtype=float)
+    if masked:
+        empty = counts == 0
+        return np.ma.masked_array(sums / np.where(empty, 1, counts), mask=empty)
+    return sums / factor**2
+
+
 @register_adapter
 class TopographyMapAdapter(SurfaceTopographyAdapter):
     """A two-dimensional map of heights."""
@@ -346,13 +401,18 @@ class TopographyMapAdapter(SurfaceTopographyAdapter):
         else:
             height = height2
 
-        # Heights rescaled to [0, 1]
-        heights = data.heights()
+        # Heights rescaled to [0, 1], of a map shrunk to about the size of the
+        # thumbnail first: the colors take 32 bytes per point
+        heights = _shrink(data.heights(), width, height)
         mx, mn = heights.max(), heights.min()
         span = mx - mn
-        if span == 0:
-            # A perfectly flat map: normalizing would hand NaNs to the colormap
-            heights = np.zeros_like(heights)
+        if span is np.ma.masked:
+            # No defined point: all of it in the color of undefined data
+            pass
+        elif span <= 64 * np.finfo(float).eps * max(abs(mx), abs(mn)):
+            # A flat map: normalizing would hand NaNs to the colormap, or
+            # stretch the rounding errors of the averages over all colors
+            heights = heights * 0
         else:
             heights = (heights - mn) / span
         import matplotlib

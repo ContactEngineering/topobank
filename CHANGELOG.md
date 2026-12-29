@@ -16,6 +16,59 @@ trailing period.
 
 <!-- towncrier release notes start -->
 
+# 1.78.1 (2026-12-28)
+
+- SECURITY: An uploaded file larger than the limit for its kind is deleted
+  instead of confirmed, also where storage could not enforce the limit during
+  the upload (#1541)
+
+# 1.78.0 (2026-12-27)
+
+- ENH: import_container_zip can report the storage keys of the files it stores,
+  so a caller can delete them after a rollback; a failed import keeps the keys
+  of files it could not delete (#1521)
+- ENH: `import_datasets` accepts the DOI or URL of a published dataset, in
+  addition to the filename of a ZIP container (#1522)
+- ENH: Management command `make_pyramids` writes the height pyramid of maps that
+  have none, from the squeezed datafile, also where the original data file is
+  gone (#1523)
+- CI: New commits are checked for passwords, keys and tokens (#1519)
+
+# 1.77.1 (2026-12-22)
+
+- PERF: The migration that gives results of old analyses a folder lists their
+  files in parallel and resumes if interrupted; with many such results it took
+  hours (#1517)
+
+# 1.77.0 (2026-12-22)
+
+- API: The result of a workflow is kept, queryable, in
+  `WorkflowResult.result_data` (formerly `stored_result_metadata`) and names the
+  files of its parts under `file`, not `__external__` (#1503)
+- API: `result_metadata`, `SplitDictionaryHere` and `wrap_series` are
+  deprecated: workflows write their data series with `save_json` and name them
+  with `series_entry` (#1503)
+- API: `AnalysisController` is removed: it is part of topobank-rest-api now, as
+  `topobank_rest_api.analysis.v1.controller` (#1513)
+- ENH: Two detrend modes align the scan lines of a map along x or y, removing
+  the offset and tilt of each line (#1496)
+- ENH: Optional processing step "metadata" keeps the instrument metadata a
+  reader extracts from a data file, as metadata.json among the derived files
+  (#1506)
+- ENH: Measurements of a dataset have a stored order that users can change;
+  lists, exports and analysis plots follow it (#1507)
+- BUG: Measurements and analyses no longer stay "pending" for good: a task that
+  waited in the queue past its time limit is recorded as failed, and the twice-
+  daily cleanups run at fixed times (#1511)
+- SECURITY: Container imports are held to limits on the size of the files they
+  read and store, and on the number of datasets and measurements, checked before
+  anything is created (#1505)
+- MAINT: Processing steps a data file reports keep a parameter that is not a
+  finite number as null instead of dropping it; one conversion to JSON,
+  json_values (#1508)
+- CI: Tagging a release creates its page on GitHub from the version's section of
+  the changelog (#1501)
+
 # 1.76.0 (2026-12-16)
 
 - API: Submitting a workflow for a single subject no longer checks that the user

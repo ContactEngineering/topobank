@@ -1,11 +1,15 @@
 """
-Management command for importing a surface from file(s).
+Management command for importing surfaces from files, DOIs or URLs.
 
 ONLY USE FROM TRUSTED SOURCES!
 """
 
+import io
 import logging
+import os
+import re
 import zipfile
+from urllib.parse import quote
 
 from django.contrib.auth import get_user_model as _get_user_model
 from django.core.management.base import BaseCommand, CommandError
@@ -17,11 +21,27 @@ from topobank.manager.import_zip import (
     load_container_metadata,
 )
 from topobank.manager.models import Surface, Topography
+from topobank.manager.tasks import download_container
 from topobank.properties.models import Property
 
 User = _get_user_model()
 
 _log = logging.getLogger(__name__)
+
+# A DOI, with or without the "doi:" prefix
+DOI_REGEX = re.compile(r"(?:doi:\s*)?(10\.\d{4,9}/\S+)", re.IGNORECASE)
+
+
+def get_container_url(source):
+    """Return the URL a DOI or URL refers to, or None if `source` is a filename."""
+    if source.lower().startswith(("http://", "https://")):
+        return source
+    match = DOI_REGEX.fullmatch(source)
+    # A DOI without prefix could also be a relative path
+    if match and not os.path.exists(source):
+        # A DOI may contain characters that mean something else in a URL
+        return f"https://doi.org/{quote(match.group(1), safe='/')}"
+    return None
 
 
 class Command(BaseCommand):
@@ -31,9 +51,10 @@ class Command(BaseCommand):
     For development it's useful to transfer surface data from
     the production system to a development system.
     This command allows to import surface archives which were
-    previously downloaded.
+    previously downloaded. Published datasets can also be imported
+    directly, given their DOI or URL.
 
-    ONLY FOR USE WITH FILES FROM TRUSTED SOURCES.
+    ONLY FOR USE WITH DATA FROM TRUSTED SOURCES.
     """
 
     def add_arguments(self, parser):
@@ -48,7 +69,8 @@ class Command(BaseCommand):
             "surface_archives",
             nargs="+",
             type=str,
-            help="filename of surface archive(s)",
+            help="Surface archive(s) to import: a filename, the DOI of a published dataset "
+            "(e.g. 10.57703/ce-5cz7a) or a URL (of a published dataset or of an archive).",
         )
 
         parser.add_argument(
@@ -140,6 +162,7 @@ class Command(BaseCommand):
         user,
         dry_run=False,
         unsafe_yaml_loader=False,
+        origin=None,
     ):
         """Process surface archive i.e. importing the surfaces.
 
@@ -154,7 +177,13 @@ class Command(BaseCommand):
         unsafe_yaml_loader: bool
             If True, use an unsafe YAML loader for a legacy 'meta.yml'. Use this with care,
             if there is malicious code in the metadata, this can compromise your system.
+        origin: str
+            Where the archive came from, as recorded in the description of the surface.
+            Defaults to the filename of the archive.
         """
+        if origin is None:
+            origin = f'file "{surface_zip.filename}"'
+
         meta = load_container_metadata(
             surface_zip, unsafe_yaml_loader=unsafe_yaml_loader
         )
@@ -164,7 +193,7 @@ class Command(BaseCommand):
 
             surface_description = surface_meta.description
             surface_description += (
-                f'\n\nImported from file "{surface_zip.filename}" on {import_time}.'
+                f"\n\nImported from {origin} on {import_time}."
             )
             surface = Surface(
                 created_by=user,
@@ -272,17 +301,24 @@ class Command(BaseCommand):
         #
         # Then process the given archives with surfaces
         #
-        for filename in options["surface_archives"]:
+        for source in options["surface_archives"]:
             try:
-                with zipfile.ZipFile(filename, mode="r") as surface_zip:
+                url = get_container_url(source)
+                if url is None:
+                    archive, origin = source, f'file "{source}"'
+                else:
+                    self.stdout.write(self.style.NOTICE(f"Downloading '{url}'..."))
+                    archive, origin = io.BytesIO(download_container(url)), f"URL {url}"
+                with zipfile.ZipFile(archive, mode="r") as surface_zip:
                     self.process_dataset_archive(
                         surface_zip,
                         user,
                         dry_run=dry_run,
                         unsafe_yaml_loader=unsafe_yaml_loader,
+                        origin=origin,
                     )
             except Exception as exc:
-                err_msg = f"Cannot process file '{filename}'. Reason: {exc}"
+                err_msg = f"Cannot process '{source}'. Reason: {exc}"
                 self.stdout.write(self.style.ERROR(err_msg))
                 raise CommandError(err_msg) from exc
 
