@@ -323,58 +323,76 @@ class LineScanAdapter(SurfaceTopographyAdapter):
 
 
 #: Number of values of a map that `_shrink` averages at a time
-_SHRINK_BLOCK_SIZE = 2**20
+_SHRINK_BLOCK_SIZE = 2**18
 
 
 def _shrink(heights, width, height):
     """
-    Average a map over square blocks of points, the largest that leave at
-    least `width` times `height` points, so that an image of that size is
-    rendered from a map of about its size rather than from all points.
+    Average a map over blocks of points, along each axis the largest that
+    leave at least `width` and `height` points, so that an image of that size
+    is rendered from a map of about its size rather than from all points.
 
-    The averages are taken a few rows at a time: the memory needed on top of
-    `heights` is that of `_SHRINK_BLOCK_SIZE` values. Undefined points are
-    left out of the averages, and a block without a defined point is
-    undefined. Points beyond the last full block (fewer than a block's side
-    along each axis) are left out.
+    The averages are taken window by window: the memory needed on top of
+    `heights` is that of about `_SHRINK_BLOCK_SIZE` values, and of one block
+    where a single block is larger than that. Undefined points are left out
+    of the averages, and a block without a defined point is undefined. Points
+    beyond the last full block (fewer than a block's side along each axis)
+    are left out.
 
     Parameters
     ----------
-    heights : np.ndarray or np.ma.MaskedArray
-        The map, first axis along `width`.
+    heights : np.ndarray, np.ma.MaskedArray or HeightsView
+        The map, first axis along `width`. Indexed with slices only.
     width, height : int
         Size of the image.
 
     Returns
     -------
     shrunk : np.ndarray or np.ma.MaskedArray
-        The averages; `heights` itself if it is too small to shrink.
+        The averages; the heights themselves if the map has fewer than twice
+        the points of the image along both axes.
     """
     nx, ny = heights.shape
-    factor = min(nx // max(1, width), ny // max(1, height))
-    if factor < 2:
-        return heights
-    mx, my = nx // factor, ny // factor
-    masked = np.ma.is_masked(heights)
+    fx, fy = max(1, nx // max(1, width)), max(1, ny // max(1, height))
+    if fx == 1 and fy == 1:
+        return heights[:, :]
+    mx, my = nx // fx, ny // fy
     sums = np.empty((mx, my))
-    counts = np.empty((mx, my), dtype=np.int64) if masked else None
-    # Whole blocks per step
-    step = max(1, _SHRINK_BLOCK_SIZE // (factor * my * factor))
-    for start in range(0, mx, step):
-        stop = min(mx, start + step)
-        rows = heights[start * factor:stop * factor, :my * factor]
-        shape = (stop - start, factor, my, factor)
-        if masked:
-            defined = ~np.ma.getmaskarray(rows)
-            counts[start:stop] = defined.reshape(shape).sum(axis=(1, 3))
-            rows = np.where(defined, np.ma.getdata(rows), 0)
-        else:
-            rows = np.ma.getdata(rows)
-        sums[start:stop] = rows.reshape(shape).sum(axis=(1, 3), dtype=float)
-    if masked:
+    # Numbers of defined points, from the first window on that has undefined
+    # ones (a window of `heights_view` is masked only where it has to be)
+    counts = None
+    # Whole blocks per window: as many rows of blocks as fit, and of a single
+    # row that does not fit as many blocks as do
+    step_x = max(1, _SHRINK_BLOCK_SIZE // (fx * fy * my))
+    step_y = my if step_x > 1 else max(1, _SHRINK_BLOCK_SIZE // (fx * fy))
+    for x0 in range(0, mx, step_x):
+        x1 = min(mx, x0 + step_x)
+        for y0 in range(0, my, step_y):
+            y1 = min(my, y0 + step_y)
+            window = heights[x0 * fx:x1 * fx, y0 * fy:y1 * fy]
+            shape = (x1 - x0, fx, y1 - y0, fy)
+            if np.ma.is_masked(window):
+                if counts is None:
+                    counts = np.full((mx, my), fx * fy, dtype=np.int64)
+                defined = ~np.ma.getmaskarray(window)
+                counts[x0:x1, y0:y1] = defined.reshape(shape).sum(axis=(1, 3))
+                window = np.where(defined, np.ma.getdata(window), 0)
+            else:
+                window = np.ma.getdata(window)
+            sums[x0:x1, y0:y1] = window.reshape(shape).sum(axis=(1, 3), dtype=float)
+    if counts is not None:
         empty = counts == 0
         return np.ma.masked_array(sums / np.where(empty, 1, counts), mask=empty)
-    return sums / factor**2
+    return sums / (fx * fy)
+
+
+def _heights_by_window(data):
+    """The heights of the map `data`, as an array that is evaluated where it
+    is sliced if SurfaceTopography has one (`heights_view`): the detrended
+    heights of a map that is shrunk are then evaluated window by window, not
+    as a whole."""
+    heights_view = getattr(data, "heights_view", None)
+    return data.heights() if heights_view is None else heights_view()
 
 
 @register_adapter
@@ -403,7 +421,7 @@ class TopographyMapAdapter(SurfaceTopographyAdapter):
 
         # Heights rescaled to [0, 1], of a map shrunk to about the size of the
         # thumbnail first: the colors take 32 bytes per point
-        heights = _shrink(data.heights(), width, height)
+        heights = _shrink(_heights_by_window(data), width, height)
         mx, mn = heights.max(), heights.min()
         span = mx - mn
         if span is np.ma.masked:

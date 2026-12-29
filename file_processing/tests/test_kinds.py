@@ -99,28 +99,60 @@ def test_a_flat_map_has_a_thumbnail():
     assert image.getvalue().startswith(b"\x89PNG")
 
 
-def _block_means(heights, factor):
-    mx, my = heights.shape[0] // factor, heights.shape[1] // factor
-    blocks = heights[:mx * factor, :my * factor].reshape(mx, factor, my, factor)
+def _block_means(heights, fx, fy):
+    mx, my = heights.shape[0] // fx, heights.shape[1] // fy
+    blocks = heights[:mx * fx, :my * fy].reshape(mx, fx, my, fy)
     return blocks.mean(axis=(1, 3))
 
 
-@pytest.mark.parametrize("block_size", [2**20, 7])
-def test_shrinking_averages_over_square_blocks(block_size, monkeypatch):
-    """The blocks are the largest that leave at least the size asked for, and
-    the result does not depend on how many are averaged at a time."""
+@pytest.mark.parametrize("block_size", [2**20, 60, 7])
+def test_shrinking_averages_over_blocks(block_size, monkeypatch):
+    """The blocks are the largest that leave at least the size asked for
+    along each axis, and the result does not depend on how many are averaged
+    at a time: several rows of blocks, one row, or part of one."""
     monkeypatch.setattr(kinds, "_SHRINK_BLOCK_SIZE", block_size)
     heights = np.random.default_rng(0).standard_normal((103, 47))
     # 103 // 20 = 5 and 47 // 15 = 3
     shrunk = kinds._shrink(heights, 20, 15)
-    assert shrunk.shape == (34, 15)
+    assert shrunk.shape == (20, 15)
     assert not np.ma.isMaskedArray(shrunk)
-    np.testing.assert_allclose(shrunk, _block_means(heights, 3))
+    np.testing.assert_allclose(shrunk, _block_means(heights, 5, 3))
+    # Shrunk along the one axis that has the points for it
+    np.testing.assert_allclose(kinds._shrink(heights, 52, 15), _block_means(heights, 1, 3))
+    np.testing.assert_allclose(kinds._shrink(heights, 20, 24), _block_means(heights, 5, 1))
     # Too small to shrink: as it is
-    assert kinds._shrink(heights, 52, 24) is heights
+    np.testing.assert_array_equal(kinds._shrink(heights, 52, 24), heights)
 
 
-@pytest.mark.parametrize("block_size", [2**20, 7])
+class _Windows:
+    """An array that records the sizes of the windows it is asked for"""
+
+    def __init__(self, heights):
+        self.heights = heights
+        self.shape = heights.shape
+        self.sizes = []
+
+    def __getitem__(self, key):
+        window = self.heights[key]
+        self.sizes.append(window.size)
+        return window
+
+
+def test_shrinking_reads_windows_of_bounded_size(monkeypatch):
+    monkeypatch.setattr(kinds, "_SHRINK_BLOCK_SIZE", 2**10)
+    heights = np.random.default_rng(6).standard_normal((640, 4096))
+    # A map with few points along one axis and many along the other, in
+    # blocks of 1 x 64: a row of blocks has 4096 values
+    windows = _Windows(heights)
+    np.testing.assert_allclose(kinds._shrink(windows, 400, 64), _block_means(heights, 1, 64))
+    assert max(windows.sizes) <= 2**10
+    # Blocks of 16 x 256, each larger than a window should be: one at a time
+    windows = _Windows(heights)
+    np.testing.assert_allclose(kinds._shrink(windows, 40, 16), _block_means(heights, 16, 256))
+    assert max(windows.sizes) == 16 * 256
+
+
+@pytest.mark.parametrize("block_size", [2**20, 20, 7])
 def test_shrinking_leaves_undefined_points_out(block_size, monkeypatch):
     monkeypatch.setattr(kinds, "_SHRINK_BLOCK_SIZE", block_size)
     values = np.random.default_rng(1).standard_normal((12, 8))
@@ -143,6 +175,45 @@ def test_shrinking_leaves_undefined_points_out(block_size, monkeypatch):
     # A mask that masks nothing is no reason for a masked result
     unmasked = np.ma.masked_array(values, mask=np.zeros(values.shape, dtype=bool))
     assert not np.ma.isMaskedArray(kinds._shrink(unmasked, 6, 4))
+
+
+def test_the_thumbnail_of_a_detrended_map_does_not_hold_its_heights(monkeypatch):
+    """With `heights_view` of SurfaceTopography, the detrended heights are
+    evaluated a few rows at a time."""
+    import tracemalloc
+
+    if not hasattr(Topography, "heights_view"):
+        pytest.skip("SurfaceTopography without heights_view")
+    adapter = kinds.get_adapter("topography-map")
+
+    def detrended(seed):
+        rng = np.random.default_rng(seed)
+        heights = rng.standard_normal((2048, 2048)) + np.linspace(0, 50, 2048)[:, None]
+        heights = np.ma.masked_array(heights, mask=rng.random(heights.shape) < 0.01)
+        return Topography(heights, (1, 1)).detrend("curvature")
+
+    # Imports and caches of the libraries are not what is measured: they are
+    # filled by rendering another map first
+    adapter.render_thumbnail(detrended(5), format="png")
+
+    # The first rendering of this map, which fits the curvature too
+    topography = detrended(4)
+    tracemalloc.start()
+    try:
+        image = adapter.render_thumbnail(topography, format="png")
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < topography.heights().nbytes / 2
+    image.seek(0)
+    thumbnail = _decode(image)
+    assert thumbnail.shape == (400, 400, 3)
+
+    # The same picture as from all heights at once
+    monkeypatch.setattr(kinds, "_heights_by_window", lambda data: data.heights())
+    image = adapter.render_thumbnail(topography, format="png")
+    image.seek(0)
+    np.testing.assert_array_equal(thumbnail, _decode(image))
 
 
 def _decode(image):

@@ -12,7 +12,7 @@ import pytest
 from django.apps import apps
 from django.db import connection
 from django.db.migrations.loader import MigrationLoader
-from topobank_file_processing.steps import SqueezedStep
+from topobank_file_processing.steps import SqueezedStep, ThumbnailStep
 
 from topobank.files.models import Manifest
 from topobank.manager.models import ProcessingStepRecord, Topography
@@ -199,9 +199,13 @@ def test_a_deep_zoom_folder_without_the_height_pyramid_is_out_of_date(
     assert with_pyramid.processing_steps.get(name="pyramid").version == "1"
     assert not without.processing_steps.filter(name="pyramid").exists()
     # Both squeezed datafiles are of a version before the current one, which
-    # follows SurfaceTopography's; taken as current here
+    # follows SurfaceTopography's, and so are both thumbnails; taken as
+    # current here
     ProcessingStepRecord.objects.filter(name="squeezed").update(
         version=SqueezedStep.version
+    )
+    ProcessingStepRecord.objects.filter(name="thumbnail").update(
+        version=ThumbnailStep.version
     )
     assert outdated() == [without.pk]
 

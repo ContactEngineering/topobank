@@ -263,8 +263,8 @@ def test_steps_are_resolved_by_name_or_import_path():
 
 def test_options_are_part_of_the_version():
     step = steps.BUILTIN_STEPS["thumbnail"]
-    assert steps.step_version(step) == "1"
-    assert steps.step_version(step, {}) == "1"
+    assert steps.step_version(step) == step.version
+    assert steps.step_version(step, {}) == step.version
     assert steps.step_version(step, {"a": 1}) == steps.step_version(step, {"a": 1})
     assert steps.step_version(step, {"a": 1}) != steps.step_version(step, {"a": 2})
 
