@@ -82,8 +82,8 @@ dependencies = [
     # The last PyPI release (1.8.3) predates Django 4.2 support, so we cannot
     # use it; upstream master does support Django 5.2 but 1.9.0 was tagged
     # without ever being published. Upstream has been quiet since, so this is
-    # a candidate for replacement -- we only use the `notify` signal and the
-    # `Notification` model.
+    # a candidate for replacement. Only `topobank.notifications` uses it;
+    # everything else goes through that package.
     'django-notifications-hq @ git+https://github.com/django-notifications/django-notifications.git@4c44bcea2504d9a3fcd26366b232a13732a08f2a',
 
     # openpyxl

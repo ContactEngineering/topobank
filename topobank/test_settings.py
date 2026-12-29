@@ -13,6 +13,8 @@ from datetime import timedelta
 
 import environ
 
+from topobank.notifications import NOTIFICATIONS_APP
+
 env = environ.Env()
 
 SECRET_KEY = 'dummy'
@@ -30,7 +32,7 @@ INSTALLED_APPS = [
     "allauth.account",
     "allauth.socialaccount",
     "storages",
-    "notifications",
+    NOTIFICATIONS_APP,
     "django_tagulous",
     "django_celery_results",
     "topobank.testing.mock_auth.users.apps.UsersAppConfig",

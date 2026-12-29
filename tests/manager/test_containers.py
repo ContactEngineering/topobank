@@ -20,7 +20,6 @@ from django.db import (
     connections,
     transaction,
 )
-from notifications.models import Notification
 from topobank_file_processing.files import SQUEEZED_FILENAME
 
 import topobank
@@ -30,6 +29,7 @@ from topobank.manager import import_zip
 from topobank.manager.import_zip import import_container_zip, load_container_metadata
 from topobank.manager.models import Surface, Tag, Topography
 from topobank.manager.storage import delete_keys
+from topobank.notifications.models import Notification
 from topobank.testing.factories import (
     PropertyFactory,
     SurfaceFactory,
@@ -189,7 +189,7 @@ def test_import():
     assert (
         Notification.objects.filter(
             recipient=user,
-            verb="imported",
+            verb="dataset",
             description__startswith="Successfully import digital surface twin",
         ).count()
         == 1

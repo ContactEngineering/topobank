@@ -2673,9 +2673,6 @@ class Topography(PermissionMixin, TaskStateModel, SubjectMixin):
             and self.height_scale is not None
         )
 
-    def notify_users(self, sender, verb, description):
-        self.permissions.notify_users(sender, verb, description)
-
     def inspection_parameters(self, filename=""):
         """What `inspect_datafile` needs to know about this measurement.
 

@@ -3,7 +3,6 @@ import logging
 from django.contrib.contenttypes.models import ContentType
 from django.db.models.signals import m2m_changed, post_delete, post_save, pre_delete
 from django.dispatch import receiver
-from notifications.models import Notification
 
 from ..authorization import get_permission_model
 from ..files.models import (
@@ -13,6 +12,7 @@ from ..files.models import (
     lock_archives,
     upload_confirmed,
 )
+from ..notifications.models import Notification
 from .models import Surface, Topography
 from .zip_model import ZipContainer
 
