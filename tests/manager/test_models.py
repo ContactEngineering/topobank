@@ -567,6 +567,52 @@ def test_deepcopy_preserves_attachment_metadata(user_bob, handle_usage_statistic
 
 
 @pytest.mark.django_db
+def test_descendant_surfaces_of_tags_with_the_same_slug(user_alice):
+    """
+    "C++", "C#" and "C" all slugify to "c". Top-level tags may share a slug, so
+    they also share a path, and the descendants of one must not be taken for
+    the descendants of another.
+    """
+    surfaces = {}
+    for name in ["C++", "C++/cast", "C#", "C#/alloy", "C"]:
+        surfaces[name] = SurfaceFactory(created_by=user_alice)
+        surfaces[name].tags = [name]
+        surfaces[name].save()
+
+    def descendants(name):
+        tag = Tag.objects.get(name=name)
+        tag.authorize_user(user_alice)
+        return set(tag.get_descendant_surfaces())
+
+    assert descendants("C++") == {surfaces["C++"], surfaces["C++/cast"]}
+    assert descendants("C#") == {surfaces["C#"], surfaces["C#/alloy"]}
+    assert descendants("C") == {surfaces["C"]}
+
+
+@pytest.mark.django_db
+def test_descendant_surfaces_are_matched_case_sensitively(user_alice):
+    """
+    The tree is case-sensitive: "c/alloy" is the child of a tag "c", which is
+    created with it, and not of the existing tag "C".
+    """
+    surfaces = {}
+    for name in ["C", "C/cast", "c/alloy"]:
+        surfaces[name] = SurfaceFactory(created_by=user_alice)
+        surfaces[name].tags = [name]
+        surfaces[name].save()
+
+    assert Tag.objects.get(name="c/alloy").parent == Tag.objects.get(name="c")
+
+    def descendants(name):
+        tag = Tag.objects.get(name=name)
+        tag.authorize_user(user_alice)
+        return set(tag.get_descendant_surfaces())
+
+    assert descendants("C") == {surfaces["C"], surfaces["C/cast"]}
+    assert descendants("c") == {surfaces["c/alloy"]}
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("update_fields", [("name",), ["name"], {"name"}])
 def test_a_partial_save_of_a_dataset_restores_its_attachments(update_fields):
     """`update_fields` is any iterable; a dataset that lost its attachments

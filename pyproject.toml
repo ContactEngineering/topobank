@@ -39,14 +39,11 @@ dependencies = [
     'fido2',                # required by django-allauth
 
     # tagging support
-    # Pinned to a fork: the released django-tagulous (2.1.1) monkeypatches
-    # `serializer._get_model`, which Django 5.2 removed, so it raises an
-    # AttributeError on import. See radiac/django-tagulous#187. Upstream has
-    # fixed this on `main` but has not released it yet, and has meanwhile
-    # renamed the import path `tagulous` -> `django_tagulous`. When the next
-    # upstream release lands, move back to PyPI and update the `tagulous.*`
-    # imports in manager migrations 0011, 0049 and 0064 in the same change.
-    'django-tagulous @ git+https://github.com/stephendwolff/django-tagulous.git@d80ef84',
+    # 2.2 works on Django 5.2 (2.1.1 fails on import, radiac/django-tagulous#187)
+    # and is imported as `django_tagulous`. 3.0 will drop the `tagulous` alias,
+    # which downstream packages may still use, and change the default
+    # autocomplete adaptor.
+    'django-tagulous>=2.2.3,<3',
 
     #
     # Storage

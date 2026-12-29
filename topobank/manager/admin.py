@@ -1,12 +1,12 @@
-import tagulous.models.fields
+import django_tagulous.models.fields
 from django.contrib import admin
-from tagulous.admin import TagModelAdmin
+from django_tagulous.admin import TagModelAdmin
 
 from .models import Surface, Tag, Topography
 
 # Monkey-patch FakeQuerySet to display properly in admin
 # This is needed for Django 5.2 compatibility with tagulous
-_original_fakequeryset_str = tagulous.models.fields.FakeQuerySet.__str__
+_original_fakequeryset_str = django_tagulous.models.fields.FakeQuerySet.__str__
 
 
 def _fakequeryset_str(self):
@@ -16,20 +16,21 @@ def _fakequeryset_str(self):
     return _original_fakequeryset_str(self)
 
 
-tagulous.models.fields.FakeQuerySet.__str__ = _fakequeryset_str
+django_tagulous.models.fields.FakeQuerySet.__str__ = _fakequeryset_str
 
 
 class TagFieldAdminMixin:
-    """Mixin to fix TagField compatibility with Django 5.2
+    """Build the form field of a TagField without a queryset
 
-    If we upgrade to a tagulous version that supports Django 5.2,
-    this mixin can be removed.
+    `TagAdmin` sets `ordering`, so Django passes the ordered queryset of tags
+    to the form field of every relation to `Tag`, and the form field of a
+    TagField does not take one (still so in django-tagulous 2.2.3).
     """
 
     def formfield_for_manytomany(self, db_field, request, **kwargs):
         """Override to handle TagField compatibility with Django 5.2"""
-        import tagulous.models as tm
-        from tagulous.forms import AdminTagWidget
+        import django_tagulous.models as tm
+        from django_tagulous.forms import AdminTagWidget
 
         if isinstance(db_field, tm.TagField):
             # For TagFields, bypass Django's queryset injection and call formfield directly
@@ -54,8 +55,8 @@ class TagFieldAdminMixin:
 
     def formfield_for_dbfield(self, db_field, request, **kwargs):
         """Override to handle TagField compatibility"""
-        import tagulous.models as tm
-        from tagulous.forms import AdminTagWidget
+        import django_tagulous.models as tm
+        from django_tagulous.forms import AdminTagWidget
 
         # For TagFields, ensure queryset is not passed
         if isinstance(db_field, (tm.TagField, tm.SingleTagField)):
@@ -75,7 +76,9 @@ class TagFieldAdminMixin:
 
             return formfield
 
-        return super().formfield_for_dbfield(db_field, request, **kwargs)
+        # `request` by keyword: the mixin that django-tagulous adds to every
+        # ModelAdmin takes it from the keyword arguments only
+        return super().formfield_for_dbfield(db_field, request=request, **kwargs)
 
 
 @admin.register(Surface)
