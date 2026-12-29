@@ -178,12 +178,12 @@ def test_shrinking_leaves_undefined_points_out(block_size, monkeypatch):
 
 
 def test_the_thumbnail_of_a_detrended_map_does_not_hold_its_heights():
-    """With `lazy_heights` of SurfaceTopography, the detrended heights are
+    """With `heights_view` of SurfaceTopography, the detrended heights are
     evaluated a few rows at a time."""
     import tracemalloc
 
-    if not hasattr(Topography, "lazy_heights"):
-        pytest.skip("SurfaceTopography without lazy_heights")
+    if not hasattr(Topography, "heights_view"):
+        pytest.skip("SurfaceTopography without heights_view")
     rng = np.random.default_rng(4)
     heights = rng.standard_normal((2048, 2048)) + np.linspace(0, 50, 2048)[:, None]
     heights = np.ma.masked_array(heights, mask=rng.random(heights.shape) < 0.01)
@@ -196,7 +196,7 @@ def test_the_thumbnail_of_a_detrended_map_does_not_hold_its_heights():
     # The same picture as from all heights at once
     shrunk = kinds._shrink(topography.heights(), 400, 400)
     np.testing.assert_allclose(
-        np.ma.filled(kinds._shrink(topography.lazy_heights(), 400, 400), 0),
+        np.ma.filled(kinds._shrink(topography.heights_view(), 400, 400), 0),
         np.ma.filled(shrunk, 0),
     )
     assert thumbnail.shape == (400, 400, 3)

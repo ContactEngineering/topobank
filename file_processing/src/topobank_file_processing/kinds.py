@@ -341,7 +341,7 @@ def _shrink(heights, width, height):
 
     Parameters
     ----------
-    heights : np.ndarray, np.ma.MaskedArray or LazyHeights
+    heights : np.ndarray, np.ma.MaskedArray or HeightsView
         The map, first axis along `width`. Indexed with slices only.
     width, height : int
         Size of the image.
@@ -359,7 +359,7 @@ def _shrink(heights, width, height):
     mx, my = nx // fx, ny // fy
     sums = np.empty((mx, my))
     # Numbers of defined points, from the first window on that has undefined
-    # ones (a window of `lazy_heights` is masked only where it has to be)
+    # ones (a window of `heights_view` is masked only where it has to be)
     counts = None
     # Whole blocks per window: as many rows of blocks as fit, and of a single
     # row that does not fit as many blocks as do
@@ -388,11 +388,11 @@ def _shrink(heights, width, height):
 
 def _heights_by_window(data):
     """The heights of the map `data`, as an array that is evaluated where it
-    is sliced if SurfaceTopography has one (`lazy_heights`): the detrended
+    is sliced if SurfaceTopography has one (`heights_view`): the detrended
     heights of a map that is shrunk are then evaluated window by window, not
     as a whole."""
-    lazy_heights = getattr(data, "lazy_heights", None)
-    return data.heights() if lazy_heights is None else lazy_heights()
+    heights_view = getattr(data, "heights_view", None)
+    return data.heights() if heights_view is None else heights_view()
 
 
 @register_adapter
