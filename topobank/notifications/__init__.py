@@ -1,11 +1,8 @@
 """
 Notifications to users.
 
-This is the only place that knows which package stores notifications. At the
-moment that is ``django-notifications-hq``, which is no longer maintained and
-will be replaced by a model of our own in this package. Code that sends or lists
-notifications, and the settings and URLs of an application, therefore refer to
-this package and never to ``notifications`` directly:
+The app has taken over the table of the package ``django-notifications-hq``, and
+with it the app label ``notifications``. An application uses:
 
 * ``notify`` sends a notification.
 * ``NOTIFICATIONS_APP`` is the entry for ``INSTALLED_APPS``.
@@ -17,7 +14,7 @@ registry at import time.
 """
 
 #: The app to list in ``INSTALLED_APPS``.
-NOTIFICATIONS_APP = "notifications"
+NOTIFICATIONS_APP = "topobank.notifications"
 
 #: What a notification can be about.
 CATEGORIES = ("dataset", "workflow", "announcement")
@@ -52,9 +49,9 @@ def notify(
     actor : User, optional
         The user who caused it. None if no user did, as for an announcement.
     actor_organization : Organization, optional
-        The organization the actor acted in. Not supported yet.
+        The organization the actor acted in.
     organization : Organization, optional
-        The organization the recipient receives it in. Not supported yet.
+        The organization the recipient receives it in. None means all of them.
     surface : Surface, optional
         The dataset it links to. It is deleted along with the dataset.
     level : str, optional
@@ -70,7 +67,7 @@ def notify(
     Raises
     ------
     NotImplementedError
-        If a parameter is given that the current model has no field for.
+        If `context` is given, which the model has no field for yet.
     """
     if category not in CATEGORIES:
         raise ValueError(
@@ -82,17 +79,9 @@ def notify(
         )
     if not description:
         raise ValueError("A notification needs a description.")
-    for name, value in (
-        ("actor_organization", actor_organization),
-        ("organization", organization),
-        ("context", context),
-    ):
-        if value is not None:
-            raise NotImplementedError(f"Notifications cannot store '{name}' yet.")
+    if context is not None:
+        raise NotImplementedError("Notifications cannot store 'context' yet.")
 
-    from django.conf import settings
-    from django.contrib.contenttypes.models import ContentType
-    from django.contrib.sites.models import Site
     from django.db import models
 
     from .models import Notification
@@ -100,28 +89,19 @@ def notify(
     if isinstance(recipients, models.Model):
         recipients = [recipients]
 
-    # The current model requires an actor and a verb. The site stands in for a
-    # missing actor. The verb holds the category, which has no field yet.
-    if actor is None:
-        actor_type = ContentType.objects.get_for_model(Site)
-        actor_id = getattr(settings, "SITE_ID", 1)
-    else:
-        actor_type = ContentType.objects.get_for_model(actor)
-        actor_id = actor.pk
-    fields = {
-        "actor_content_type": actor_type,
-        "actor_object_id": str(actor_id),
-        "verb": category,
-        "description": description,
-        "level": level,
-    }
-    if surface is not None:
-        fields["target_content_type"] = ContentType.objects.get_for_model(surface)
-        fields["target_object_id"] = str(surface.pk)
-
     return Notification.objects.bulk_create(
         [
-            Notification(recipient_id=pk, **fields)
+            Notification(
+                recipient_id=pk,
+                organization=organization,
+                actor=actor,
+                actor_organization=actor_organization,
+                surface=surface,
+                # Holds the category, for which there is no field yet
+                verb=category,
+                description=description,
+                level=level,
+            )
             for pk in dict.fromkeys(user.pk for user in recipients)
         ],
         batch_size=_BATCH_SIZE,

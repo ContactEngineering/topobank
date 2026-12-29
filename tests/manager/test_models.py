@@ -13,8 +13,6 @@ from numpy.testing import assert_allclose
 from topobank_file_processing.files import SQUEEZED_FILENAME
 
 from topobank.manager.models import Surface, Tag, Topography
-from topobank.notifications import notify
-from topobank.notifications.models import Notification
 from topobank.testing.factories import (
     SurfaceFactory,
     Topography1DFactory,
@@ -284,84 +282,6 @@ def test_other_methods_about_sharing():
     surface.revoke_permission(user2)
     assert not surface.is_shared(user2)
     assert surface.get_permission(user2) is None
-
-
-@pytest.mark.django_db
-def test_notifications_are_deleted_when_surface_deleted():
-    password = "abcd$1234"
-    user = UserFactory(password=password)
-    surface = SurfaceFactory(created_by=user)
-    surface_id = surface.id
-
-    notify(user, "dataset", "You have a new surface", actor=user, surface=surface)
-    notify(user, "dataset", "Another info.", actor=user, surface=surface)
-
-    from django.contrib.contenttypes.models import ContentType
-
-    ct = ContentType.objects.get_for_model(surface)
-
-    assert (
-        Notification.objects.filter(
-            target_content_type=ct, target_object_id=surface_id
-        ).count()
-        == 2
-    )
-
-    #
-    # now delete the surface, the notification is no longer valid and should be also deleted
-    #
-    surface.delete()
-
-    assert (
-        Notification.objects.filter(
-            target_content_type=ct, target_object_id=surface_id
-        ).count()
-        == 0
-    )
-
-
-@pytest.mark.django_db
-def test_notifications_are_deleted_when_topography_deleted():
-    password = "abcd$1234"
-    user = UserFactory(password=password)
-    surface = SurfaceFactory(created_by=user)
-
-    topo = Topography1DFactory(surface=surface)
-    topo_id = topo.id
-
-    # `notify` only links to datasets, but older notifications may link to a
-    # measurement
-    for description in ("You have a new topography", "Another info."):
-        Notification.objects.create(
-            actor=user,
-            verb="create",
-            target=topo,
-            recipient=user,
-            description=description,
-        )
-
-    from django.contrib.contenttypes.models import ContentType
-
-    ct = ContentType.objects.get_for_model(topo)
-
-    assert (
-        Notification.objects.filter(
-            target_content_type=ct, target_object_id=topo_id
-        ).count()
-        == 2
-    )
-
-    #
-    # now delete the topography, the notification is no longer valid and should be also deleted
-    #
-    topo.delete()
-
-    assert (
-        Notification.objects.filter(
-            target_content_type=ct, target_object_id=topo_id
-        ).count()
-        == 0
-    )
 
 
 @pytest.mark.django_db

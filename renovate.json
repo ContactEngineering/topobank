@@ -11,20 +11,5 @@
             "matchFileNames": [".github/workflows/test.yml"],
             "enabled": false
         }
-    ],
-    "customManagers": [
-        {
-            "description": "Track the django-notifications commit pinned in pyproject.toml. The standard pep621 manager ignores `git+https` direct references, which would otherwise leave this dependency invisible to Renovate.",
-            "customType": "regex",
-            "managerFilePatterns": [
-                "/^pyproject\\.toml$/"
-            ],
-            "matchStrings": [
-                "git\\+https://github\\.com/(?<depName>django-notifications/django-notifications)\\.git@(?<currentDigest>[a-f0-9]{40})"
-            ],
-            "datasourceTemplate": "git-refs",
-            "packageNameTemplate": "https://github.com/{{{depName}}}",
-            "currentValueTemplate": "master"
-        }
     ]
 }

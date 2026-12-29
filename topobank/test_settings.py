@@ -222,5 +222,3 @@ SERIALIZATION_MODULES = {
     "python": "django_tagulous.serializers.python",
     "yaml": "django_tagulous.serializers.pyyaml",
 }
-
-DJANGO_NOTIFICATIONS_CONFIG = {"USE_JSONFIELD": True}
