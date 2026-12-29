@@ -32,7 +32,7 @@ from topobank_file_processing.schemas import (
     InspectionResult,
     RunReport,
 )
-from topobank_file_processing.steps import SqueezedStep
+from topobank_file_processing.steps import SqueezedStep, ThumbnailStep
 from topobank_file_processing.storage import FolderWriter
 
 from topobank.files.models import Manifest
@@ -195,7 +195,7 @@ def test_the_derived_files_are_referenced_where_they_were_written(broker, writte
         ("deepzoom", "2"),
         ("pyramid", "1"),
         ("squeezed", SqueezedStep.version),
-        ("thumbnail", "1"),
+        ("thumbnail", ThumbnailStep.version),
     ]
     assert all(name.startswith(f"{prefix}/") for name in names)
     assert stored.derived_file(SQUEEZED_FILENAME).size_bytes == stored.derived_file(SQUEEZED_FILENAME).file.size
