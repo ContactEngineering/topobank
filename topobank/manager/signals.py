@@ -6,7 +6,13 @@ from django.dispatch import receiver
 from notifications.models import Notification
 
 from ..authorization import get_permission_model
-from ..files.models import Manifest, upload_confirmed
+from ..files.models import (
+    Manifest,
+    ManifestSet,
+    folder_deletion,
+    lock_archives,
+    upload_confirmed,
+)
 from .models import Surface, Topography
 from .zip_model import ZipContainer
 
@@ -42,6 +48,28 @@ def pre_delete_topography(sender, instance, using, **kwargs):
         instance.surface = surface
     _remove_notifications(instance)
     instance.remove_files()
+
+
+@receiver(folder_deletion, sender=ManifestSet)
+@receiver(pre_delete, sender=ManifestSet)
+def lock_measurement_of_derived_folder(sender, instance, using, **kwargs):
+    """Lock the measurement whose derived folder is deleted before the files in
+    it, which are locked after this (`pre_delete_manifest`; Django sends the
+    signals of a folder before those of its files). Rerunning a processing step
+    takes them in that order: it locks the measurement and then moves the files
+    of the other steps to the new folder (`Topography._attach_derived`).
+
+    A folder deleted by itself (`folder_deletion`) is locked so before its
+    files are looked up: the files a rerun has moved by then are no longer in
+    it, and stay. Where the folder is deleted with something else (a cascade,
+    a query), which sends only `pre_delete`, they are deleted with it."""
+    list(
+        Topography.all_objects.using(using)
+        .select_for_update()
+        .filter(derived_id=instance.pk)
+        .order_by("pk")
+        .values_list("pk", flat=True)
+    )
 
 
 @receiver(post_delete, sender=Surface)
@@ -120,6 +148,14 @@ def update_search_vector_on_topography_tags_change(
 ):
     if action in ("post_add", "post_remove", "post_clear") and not reverse:
         _update_parent_search_vector(instance, persisted=True)
+
+
+@receiver(pre_delete, sender=ZipContainer)
+def pre_delete_zip_container(sender, instance, using, **kwargs):
+    """Lock the container's archives before its row is deleted (see
+    `lock_archives`): those the row has, which a stale instance need not know.
+    Whoever deletes several containers locks the archives of all of them first."""
+    lock_archives(ZipContainer._base_manager.filter(pk=instance.pk), using)
 
 
 @receiver(post_delete, sender=ZipContainer)

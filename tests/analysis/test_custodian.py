@@ -623,7 +623,9 @@ def test_a_run_records_its_staging_folder_while_it_computes(
 
 
 @pytest.mark.django_db
-def test_deletes_the_staging_folder_of_a_killed_run(hard_time_limit):
+def test_deletes_the_staging_folder_of_a_killed_run(
+    hard_time_limit, django_capture_on_commit_callbacks
+):
     from topobank.analysis.models import WorkflowResultStaging
     from topobank.files.models import Manifest, ManifestSet
 
@@ -632,7 +634,9 @@ def test_deletes_the_staging_folder_of_a_killed_run(hard_time_limit):
     file_name = folder.find_file("series-0.json").file.name
     storage = folder.find_file("series-0.json").file.storage
 
-    assert custodian.discard_abandoned_staging() == 1
+    # The files are deleted once the deletion of their manifests is committed
+    with django_capture_on_commit_callbacks(execute=True):
+        assert custodian.discard_abandoned_staging() == 1
 
     assert not WorkflowResultStaging.objects.exists()
     assert not ManifestSet.objects.filter(pk=folder.pk).exists()
@@ -657,16 +661,17 @@ def test_keeps_the_staging_folder_of_a_run_that_may_be_alive(hard_time_limit):
 
 @pytest.mark.django_db
 def test_nothing_is_left_of_the_staging_folder_of_a_result_that_is_gone(
-    hard_time_limit,
+    hard_time_limit, django_capture_on_commit_callbacks
 ):
     from topobank.files.models import ManifestSet
 
     analysis = TopographyAnalysisFactory()
     folder = _abandoned_staging(analysis, hard_time_limit * 2)
     file = folder.find_file("series-0.json").file
-    WorkflowResult.objects.filter(pk=analysis.pk).delete()
-
-    periodic_cleanup()
+    # The files are deleted once the deletion of their manifests is committed
+    with django_capture_on_commit_callbacks(execute=True):
+        WorkflowResult.objects.filter(pk=analysis.pk).delete()
+        periodic_cleanup()
 
     assert not ManifestSet.objects.filter(pk=folder.pk).exists()
     assert not file.storage.exists(file.name)

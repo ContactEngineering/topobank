@@ -420,7 +420,9 @@ def test_a_superseded_run_publishes_none_of_the_files_it_wrote(
 
 
 @pytest.mark.django_db
-def test_publishing_replaces_the_files_of_the_run_before(two_topos, test_workflow):
+def test_publishing_replaces_the_files_of_the_run_before(
+    two_topos, test_workflow, django_capture_on_commit_callbacks
+):
     """The files a run writes, the result file among them, replace those of
     the same names; the replaced ones are deleted, in storage too."""
     from django.core.files.base import ContentFile
@@ -435,7 +437,9 @@ def test_publishing_replaces_the_files_of_the_run_before(two_topos, test_workflo
         analysis.folder.save_file(name, "der", ContentFile(b'{"old": 1}'))
     old = {m.pk: m.file for m in analysis.folder.files.all()}
 
-    execute_workflow.apply(args=(analysis.id,))
+    # The files are deleted once the deletion of their manifests is committed
+    with django_capture_on_commit_callbacks(execute=True):
+        execute_workflow.apply(args=(analysis.id,))
 
     analysis.refresh_from_db()
     assert analysis.task_state == WorkflowResult.SUCCESS
@@ -485,7 +489,7 @@ def test_a_run_that_fails_to_record_its_result_keeps_the_files_before(
 
 @pytest.mark.django_db
 def test_a_returned_result_that_is_not_recorded_leaves_no_files(
-    two_topos, test_workflow, mocker
+    two_topos, test_workflow, mocker, django_capture_on_commit_callbacks
 ):
     """The files of a dictionary that a workflow returns are deleted, in
     storage too, if recording the result fails."""
@@ -516,7 +520,9 @@ def test_a_returned_result_that_is_not_recorded_leaves_no_files(
         WorkflowResult, "store_result_data", side_effect=RuntimeError("no")
     )
 
-    execute_workflow.apply(args=(analysis.id,))
+    # The files are deleted once the deletion of their manifests is committed
+    with django_capture_on_commit_callbacks(execute=True):
+        execute_workflow.apply(args=(analysis.id,))
 
     analysis.refresh_from_db()
     assert analysis.task_state == WorkflowResult.FAILURE

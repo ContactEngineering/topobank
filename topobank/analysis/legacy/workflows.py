@@ -128,7 +128,7 @@ def series_entry(series, file, primary_key="x"):
     entries = []
     for i, s in enumerate(series):
         filename = f"series-{i}.json"
-        analysis.folder.save_json(filename, s, cache_in_db=True)
+        analysis.folder.save_json(filename, s)
         entries.append(series_entry(s, filename))
     return {..., "series": entries}
     ```
