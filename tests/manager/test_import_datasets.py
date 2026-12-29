@@ -34,6 +34,7 @@ def container_archive(db):
     topo.make_squeezed()
     PropertyFactory.create(name="material", value="steel", surface=surface)
     PropertyFactory.create(name="thickness", value=2.0, unit="mm", surface=surface)
+    PropertyFactory.create(name="endless", value=float("inf"), unit="mm", surface=surface)
 
     handle = tempfile.NamedTemporaryFile(mode="wb", suffix=".zip", delete=False)
     export_container_zip(handle, [surface])
@@ -54,9 +55,10 @@ def test_import_datasets_creates_surface_with_data(container_archive):
     assert surface.topography_set.count() == 1
     # The import records its provenance in the description.
     assert "Imported from file" in surface.description
-    # Both the categorical and the numerical property were imported.
+    # Both the categorical and the numerical property were imported, but not the
+    # one that is not finite, which the archive holds as null.
     names = set(surface.properties.values_list("name", flat=True))
-    assert {"material", "thickness"} <= names
+    assert names == {"material", "thickness"}
 
 
 @pytest.mark.django_db

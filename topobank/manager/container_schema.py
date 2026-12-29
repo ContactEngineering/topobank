@@ -20,6 +20,7 @@ any field whose value is ``None`` is omitted entirely. In particular the
 ``attachments`` of a surface or topography are only written when present.
 """
 
+import math
 from datetime import date
 from typing import Optional, Union
 
@@ -49,8 +50,18 @@ class PropertyMeta(BaseModel):
     """A single custom key/value property attached to a surface."""
 
     name: str
-    value: Union[str, int, float]
+    # An export writes a number that is not finite (NaN, an infinity) as null
+    value: Optional[Union[str, int, float]]
     unit: Optional[str] = None
+
+    @property
+    def has_value(self):
+        """Whether there is a value to import: not null, NaN or an infinity
+        (which older exports wrote as such). An import skips the property
+        otherwise."""
+        if self.value is None:
+            return False
+        return not isinstance(self.value, float) or math.isfinite(self.value)
 
 
 class PublicationMeta(BaseModel):

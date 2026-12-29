@@ -1183,6 +1183,49 @@ def test_import_accepts_the_same_name_in_different_places():
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+def test_a_property_that_is_not_finite_does_not_prevent_import(value, caplog):
+    # JSON has no such number: the export writes null, and the import leaves the
+    # property out instead of refusing the whole archive
+    surface = SurfaceFactory()
+    PropertyFactory(surface=surface, name="bad", value=value, unit="m")
+    PropertyFactory(surface=surface, name="good", value=1.5, unit="m")
+    filename = _export_to_tempfile([surface])
+    try:
+        with zipfile.ZipFile(filename) as zf:
+            (meta,) = json.loads(zf.read("index.json"))["surfaces"]
+            (imported,) = import_container_zip(zf, UserFactory())
+    finally:
+        os.remove(filename)
+    assert {p["name"]: p["value"] for p in meta["properties"]} == {
+        "bad": None,
+        "good": 1.5,
+    }
+    assert [(p.name, p.value) for p in imported.properties.all()] == [("good", 1.5)]
+    assert "Skipping property 'bad'" in caplog.text
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("rewrite", [_rewrite_index, _as_legacy])
+def test_import_skips_an_infinity_written_by_an_older_version(rewrite):
+    def change(meta):
+        meta["surfaces"][0]["properties"] = [
+            {"name": "bad", "value": float("inf"), "unit": "m"},
+            {"name": "text", "value": "Infinity"},
+        ]
+
+    filename = rewrite(_container_with_measurements(1), change)
+    try:
+        with zipfile.ZipFile(filename) as zf:
+            (imported,) = import_container_zip(zf, UserFactory())
+    finally:
+        os.remove(filename)
+    assert [(p.name, p.value) for p in imported.properties.all()] == [
+        ("text", "Infinity")
+    ]
+
+
+@pytest.mark.django_db
 def test_import_accepts_metadata_at_the_database_limits():
     # Exactly at each limit fits the column, so the checks must not be off by
     # one; the import then succeeds
