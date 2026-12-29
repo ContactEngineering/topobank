@@ -5,6 +5,8 @@ from django.contrib.contenttypes.models import ContentType
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 
+from topobank.notifications import notify
+from topobank.notifications.models import Notification
 from topobank.testing.factories import (
     SurfaceFactory,
     Topography1DFactory,
@@ -77,6 +79,35 @@ def test_links_are_filled_from_the_generic_relations(old_model):
         "no number": (None, None),
         "removed model": (None, None),
     }
+
+
+def test_generic_relations_are_filled_when_reversed(transactional_db):
+    """The old model cannot do without an actor."""
+    user, actor = UserFactory(), UserFactory()
+    surface = SurfaceFactory(created_by=user)
+    notify(user, "dataset", "Dataset", actor=actor, surface=surface)
+    notify(user, "announcement", "Announcement")
+
+    try:
+        old_model = _migrate(SQUASHED).get_model("notifications", "Notification")
+        rows = {
+            n.description: (
+                n.actor_content_type.model,
+                n.actor_object_id,
+                n.target_content_type and n.target_content_type.model,
+                n.target_object_id,
+            )
+            for n in old_model.objects.all()
+        }
+    finally:
+        _migrate(FILLED)
+
+    assert rows == {
+        "Dataset": ("user", str(actor.pk), "surface", str(surface.pk)),
+        "Announcement": ("site", "1", None, None),
+    }
+    notification = Notification.objects.get(description="Dataset")
+    assert (notification.actor, notification.surface) == (actor, surface)
 
 
 @pytest.mark.django_db

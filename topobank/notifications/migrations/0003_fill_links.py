@@ -5,7 +5,8 @@ version of the code before this one, and are dropped in a later release.
 """
 
 from django.conf import settings
-from django.db import migrations
+from django.db import migrations, models
+from django.db.models.functions import Cast
 
 
 def fill_links(apps, schema_editor):
@@ -43,13 +44,48 @@ def fill_links(apps, schema_editor):
     fill("surface_id", "target", Topography, "surface_id")
 
 
+def fill_generic_relations(apps, schema_editor):
+    """
+    Fill the generic relations of notifications sent since from the plain
+    foreign keys: before this app, every notification had an actor.
+    """
+    Notification = apps.get_model("notifications", "Notification")
+    ContentType = apps.get_model("contenttypes", "ContentType")
+    using = schema_editor.connection.alias
+
+    def content_type(label):
+        app_label, model = label.lower().split(".")
+        return ContentType.objects.using(using).get_or_create(
+            app_label=app_label, model=model
+        )[0]
+
+    def as_text(column):
+        return Cast(column, models.CharField(max_length=255))
+
+    notifications = Notification.objects.using(using)
+    without_actor = notifications.filter(actor_content_type=None)
+    without_actor.filter(actor__isnull=False).update(
+        actor_content_type=content_type(settings.AUTH_USER_MODEL),
+        actor_object_id=as_text("actor_id"),
+    )
+    # The site stood in for a missing actor
+    without_actor.update(
+        actor_content_type=content_type("sites.Site"),
+        actor_object_id=str(getattr(settings, "SITE_ID", 1)),
+    )
+    notifications.filter(target_content_type=None, surface__isnull=False).update(
+        target_content_type=content_type("manager.Surface"),
+        target_object_id=as_text("surface_id"),
+    )
+
+
 class Migration(migrations.Migration):
     dependencies = [
         ("notifications", "0002_plain_links"),
     ]
 
     operations = [
-        migrations.RunPython(fill_links, migrations.RunPython.noop),
+        migrations.RunPython(fill_links, fill_generic_relations),
         migrations.SeparateDatabaseAndState(
             state_operations=[
                 migrations.RemoveField(model_name="notification", name=name)
