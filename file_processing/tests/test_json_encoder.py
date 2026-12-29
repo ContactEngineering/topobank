@@ -1,5 +1,6 @@
 import datetime
 import decimal
+import enum
 import json
 import uuid
 
@@ -179,3 +180,27 @@ def test_a_subclass_default_is_used():
             return "subclass"
 
     assert json.loads(json.dumps({"x": object()}, cls=Encoder)) == {"x": "subclass"}
+
+
+def test_keys_json_has_no_text_for_are_refused_or_skipped():
+    value = {"a": {(1, 2): 1, "(1, 2)": 2}}
+    with pytest.raises(TypeError, match="keys must be"):
+        json.dumps(value, cls=ExtendedJSONEncoder)
+    encoded = json.dumps(value, cls=ExtendedJSONEncoder, skipkeys=True)
+    assert json.loads(encoded) == {"a": {"(1, 2)": 2}}
+
+
+def test_keys_are_written_as_json_dumps_writes_them():
+    class Text(str, enum.Enum):
+        A = "a"
+
+    class Number(enum.IntEnum):
+        ONE = 1
+
+    value = {Text.A: 1, Number.ONE: 2, 1.5: 3, True: 4, None: 5}
+    assert json.dumps(value, cls=ExtendedJSONEncoder) == json.dumps(value)
+
+
+def test_numpy_numbers_are_keys():
+    value = {np.int64(1): 1, np.float32(0.5): 2}
+    assert json.loads(json.dumps(value, cls=ExtendedJSONEncoder)) == {"1": 1, "0.5": 2}

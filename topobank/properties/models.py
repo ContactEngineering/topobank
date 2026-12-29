@@ -194,8 +194,10 @@ class Property(PermissionMixin, models.Model):
         if self.value_numerical is None:
             return True
         try:
-            return math.isfinite(self.value_numerical)
-        except OverflowError:  # an integer beyond the range of a float
+            # float(): the field also takes a number as text
+            return math.isfinite(float(self.value_numerical))
+        except (OverflowError, TypeError, ValueError):
+            # An integer beyond the range of a float, or no number at all
             return False
 
     @property

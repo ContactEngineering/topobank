@@ -88,3 +88,19 @@ def test_a_stored_value_that_is_not_finite_does_not_prevent_a_copy():
 
     assert [p.name for p in copy.properties.all()] == ["good"]
     assert surface.properties.count() == 2
+
+
+@pytest.mark.django_db
+def test_a_number_given_as_text_is_stored_as_a_number():
+    # `import_datasets` passes on what the archive holds, which may be text
+    surface = SurfaceFactory()
+    prop = Property.objects.create(
+        surface=surface, name="p", value_numerical="1.5", unit="mm"
+    )
+    prop.refresh_from_db()
+    assert prop.value == 1.5
+    for value in ["inf", "no number"]:
+        with pytest.raises(ValidationError, match="finite number"):
+            Property.objects.create(
+                surface=surface, name="q", value_numerical=value, unit="mm"
+            )
