@@ -12,9 +12,9 @@ from typing import Any, List
 from uuid import UUID, uuid4
 
 import django.dispatch
+import django_tagulous.models as tm
 import numpy as np
 import pydantic
-import tagulous.models as tm
 from botocore.exceptions import ClientError
 from celery.exceptions import SoftTimeLimitExceeded
 from django.conf import settings
@@ -573,9 +573,13 @@ class Tag(tm.TagTreeModel, SubjectMixin):
                 "no user was specified. Use `authorize_user` "
                 "to restrict user permissions."
             )
+        # Descendants are found by name, not by `path`: the path is built from
+        # slugs, and slugs are not unique at the top level ("C++", "C#" and "C"
+        # all have the path "c"), so it would also match the descendants of
+        # another tag.
         return (
             Surface.objects.for_user(self._user)
-            .filter(Q(tags=self) | Q(tags__path__istartswith=f"{self.path}/"))
+            .filter(Q(tags=self) | Q(tags__name__startswith=f"{self.name}/"))
             .distinct()
         )
 
