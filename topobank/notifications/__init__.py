@@ -6,8 +6,9 @@ with it the app label ``notifications``. An application uses:
 
 * ``notify`` sends a notification.
 * ``NOTIFICATIONS_APP`` is the entry for ``INSTALLED_APPS``.
-* ``topobank.notifications.urls`` holds the URLs to include.
 * ``topobank.notifications.models`` holds the ``Notification`` model.
+
+The API for reading notifications is in ``topobank-rest-api``.
 
 Settings modules import from here, so nothing in this module may need the app
 registry at import time.

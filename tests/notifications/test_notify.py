@@ -8,14 +8,13 @@ from django.conf import settings
 from django.contrib import admin
 from django.contrib.auth import get_user_model
 from django.test import override_settings
-from django.urls import include, path, reverse
+from django.urls import path, reverse
 
 from topobank.notifications import NOTIFICATIONS_APP, notify
 from topobank.notifications.models import Notification
 from topobank.testing.factories import OrganizationFactory, SurfaceFactory, UserFactory
 
 urlpatterns = [
-    path("inbox/", include("topobank.notifications.urls", namespace="notifications")),
     path("admin/", admin.site.urls),
 ]
 
@@ -157,48 +156,11 @@ def test_context_has_no_field_yet():
 
 
 @pytest.mark.django_db
-@override_settings(ROOT_URLCONF=__name__)
-def test_unread_list(client):
-    """The one endpoint the notification panel uses."""
-    user, other = UserFactory(), UserFactory()
-    notify(user, "dataset", "For the user", actor=other)
-    notify(other, "dataset", "For somebody else", actor=user)
-    client.force_login(user)
-
-    url = reverse("notifications:live_unread_notification_list")
-    assert url == "/inbox/api/unread_list/"
-    data = client.get(url).json()
-    assert data["unread_count"] == 1
-    assert [n["description"] for n in data["unread_list"]] == ["For the user"]
-
-    client.get(url, {"mark_as_read": "true"})
-    assert client.get(url).json()["unread_count"] == 0
-
-
-@pytest.mark.django_db
-@override_settings(ROOT_URLCONF=__name__)
-def test_unread_list_holds_the_newest(client):
+def test_unread():
     user = UserFactory()
-    for i in range(12):
-        notify(user, "dataset", f"Number {i}")
-    client.force_login(user)
-    url = reverse("notifications:live_unread_notification_list")
-
-    data = client.get(url, {"mark_as_read": "true"}).json()
-
-    assert [n["description"] for n in data["unread_list"]] == [
-        f"Number {i}" for i in range(11, 1, -1)
-    ]
-    # Only the listed ones are marked as read
-    assert data["unread_count"] == 2
-    assert client.get(url).json()["unread_count"] == 2
-
-
-@pytest.mark.django_db
-@override_settings(ROOT_URLCONF=__name__)
-def test_unread_list_of_a_visitor(client):
-    data = client.get(reverse("notifications:live_unread_notification_list")).json()
-    assert data == {"unread_count": 0, "unread_list": []}
+    read, unread = (notify(user, "dataset", d)[0] for d in ("Read", "Unread"))
+    Notification.objects.filter(pk=read.pk).update(unread=False)
+    assert list(user.notifications.unread()) == [unread]
 
 
 @pytest.mark.django_db
