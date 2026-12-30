@@ -1,6 +1,5 @@
 import logging
 
-from django.contrib.contenttypes.models import ContentType
 from django.db.models.signals import m2m_changed, post_delete, post_save, pre_delete
 from django.dispatch import receiver
 
@@ -12,7 +11,6 @@ from ..files.models import (
     lock_archives,
     upload_confirmed,
 )
-from ..notifications.models import Notification
 from .models import Surface, Topography
 from .zip_model import ZipContainer
 
@@ -22,13 +20,6 @@ _log = logging.getLogger(__name__)
 # touch other fields (e.g. task state updates) do not trigger a re-index.
 _SURFACE_SEARCH_FIELDS = {"name", "description", "created_by"}
 _TOPOGRAPHY_SEARCH_FIELDS = {"name", "description", "created_by"}
-
-
-def _remove_notifications(instance):
-    ct = ContentType.objects.get_for_model(instance)
-    Notification.objects.filter(
-        target_object_id=instance.id, target_content_type=ct
-    ).delete()
 
 
 @receiver(pre_delete, sender=Topography)
@@ -46,7 +37,6 @@ def pre_delete_topography(sender, instance, using, **kwargs):
         # The dataset the row is in, which may differ from the one cached on a
         # stale instance: what the deletion does next refers to this one
         instance.surface = surface
-    _remove_notifications(instance)
     instance.remove_files()
 
 
@@ -74,7 +64,6 @@ def lock_measurement_of_derived_folder(sender, instance, using, **kwargs):
 
 @receiver(post_delete, sender=Surface)
 def post_delete_surface(sender, instance, using, **kwargs):
-    _remove_notifications(instance)
     # Delete permission set, which triggers deletion of all other associated data.
     # Needs to be in post_delete to avoid recursion.
     instance.permissions.delete()
