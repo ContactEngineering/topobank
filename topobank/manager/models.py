@@ -786,7 +786,11 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
     # `Topography.data_version`) and where a measurement is added, removed or
     # restored (see `bump_data_version`). An analysis records the version it
     # was computed for and is out of date once that is not this one.
-    data_version = models.PositiveIntegerField(default=1, editable=False)
+    # The default in the database is for the previous version of the code, which
+    # inserts datasets without this column while a deployment is under way.
+    data_version = models.PositiveIntegerField(
+        db_default=1, default=1, editable=False
+    )
 
     # When `data_version` was incremented last; null if never. The custodian
     # deletes an outdated analysis once its subject's data changed longer ago
