@@ -16,6 +16,44 @@ trailing period.
 
 <!-- towncrier release notes start -->
 
+# 1.79.0 (2026-12-30)
+
+- API: Notifications are sent with `topobank.notifications.notify`; the unused
+  `notify_users` methods of measurements and permission sets are removed (#1546)
+- ENH: Analyses are outdated when the data versions they were computed from
+  differ from the current ones, instead of relying on a mark that a missed
+  signal could lose
+- BUG: The custodian deletes the files a workflow run wrote before its worker
+  was killed, once the run is past the hard time limit of the task (#1494)
+- BUG: Every file the application stores gets a storage key of its own, and the
+  file it replaces is deleted only once the replacement is committed (#1502)
+- BUG: A measurement with an instrument parameter stored without a value, e.g. a
+  resolution left empty in the form, can be read again: the parameter counts as
+  not set (#1544)
+- BUG: The custodian also fails workflow results that have been pending for more
+  than the horizon but carry no submission time; these stayed pending for good
+  (#1545)
+- BUG: Setting permissions for a tag, downloading it or reading its properties
+  also reached datasets of other tags whose names reduce to the same slug, such
+  as "C#/alloy" for "C++" (#1547)
+- BUG: The previous version keeps running on the migrated database during a
+  deployment and after a rollback: a column it reads is dropped one release
+  later, and one it does not write has a default
+- PERF: The thumbnail of a map is rendered from block averages of about its
+  size, not from the colors of all points (32 bytes per point): 1.1 GB instead
+  of 4.4 GB for 8192² points (#1550)
+- PERF: The thumbnail of a map averages each axis by its own factor; with
+  `heights_view` of SurfaceTopography it reads the heights window by window,
+  without a second copy of a detrended map (#1551)
+- DEP: django-tagulous 2.2.3 from PyPI instead of the pinned fork; it is now
+  imported as `django_tagulous`, the old name `tagulous` remains as an alias
+  (#1547)
+- DEP: `django-notifications-hq`, `jsonfield`, `django-model-utils` and
+  `swapper` are no longer needed (#1552)
+- MAINT: Notifications have a model of their own, with links to the user who
+  caused them and to the dataset instead of generic relations; the migrations
+  take over the existing notifications (#1552)
+
 # 1.78.1 (2026-12-28)
 
 - SECURITY: An uploaded file larger than the limit for its kind is deleted
