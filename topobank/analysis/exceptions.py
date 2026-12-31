@@ -40,8 +40,10 @@ class MeasurementNotReadableError(Exception):
     """
 
     def __init__(self, topography):
-        self._name = topography.name
-        super().__init__(topography.name)
+        # The measurement, or its name: an exception is rebuilt from its
+        # arguments when it is copied or unpickled (as Celery does)
+        self._name = getattr(topography, "name", topography)
+        super().__init__(self._name)
 
     def __str__(self):
         return (
