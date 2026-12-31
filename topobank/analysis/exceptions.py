@@ -30,3 +30,22 @@ class SubjectNotReadyException(Exception):
 
     def __str__(self):
         return f"The workflow subject {self._subject} is not in SUCCESS state."
+
+
+class MeasurementNotReadableError(Exception):
+    """The measurement to analyse was never read: processing its file failed.
+
+    The message is shown to the user in the analysis card. Without this, the
+    analysis fails with the list of everything the file readers tried.
+    """
+
+    def __init__(self, topography):
+        self._name = topography.name
+        super().__init__(topography.name)
+
+    def __str__(self):
+        return (
+            f"The file of the measurement '{self._name}' could not be read, so "
+            "there is no data to analyse. The measurement shows what was wrong "
+            "with the file; upload it again, or in another format, to analyse it."
+        )

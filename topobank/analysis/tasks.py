@@ -22,10 +22,31 @@ from ..taskapp.memory import track_memory_usage
 from ..taskapp.models import Configuration, TaskRun
 from ..taskapp.tasks import ProgressRecorder
 from ..taskapp.utils import get_package_version, hard_deadline
+from .exceptions import MeasurementNotReadableError
 from .sizing import check_memory_budget
 from .workflows import WorkflowDefinition
 
 _log = get_task_logger(__name__)
+
+
+def check_measurement_is_readable(analysis):
+    """
+    Raise `MeasurementNotReadableError` if the measurement to analyse was never
+    read: processing its file failed before its grid was known. Reading it for
+    the analysis would fail the same way, with an error that lists every file
+    reader that was tried.
+
+    A measurement that was read once and whose later processing failed (the
+    raw file got lost, say) still has its derived data, and is analysed.
+    """
+    topography = analysis.subject_topography
+    if (
+        topography is not None
+        and topography.task_state == Topography.FAILURE
+        and topography.resolution_x is None
+    ):
+        raise MeasurementNotReadableError(topography)
+
 
 # Time limits for the workflow tasks below. Long-running workflows (e.g. model
 # training) can exceed a fixed one-hour budget, so the limits are taken from
@@ -844,6 +865,7 @@ def execute_workflow(
         # which leaves the user with no explanation and (when the whole container
         # goes) a row stuck in "running". Raising here instead means the handler
         # below records a FAILURE carrying a message the user can act on.
+        check_measurement_is_readable(analysis)
         check_memory_budget(analysis)
 
         dois = set()
