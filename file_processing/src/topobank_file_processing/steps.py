@@ -138,7 +138,8 @@ class PyramidStep:
     """
 
     name = "pyramid"
-    version = "1"
+    # 2: records how the heights were detrended, whatever data it is made from
+    version = "2"
     required = True
 
     def check(self):

@@ -166,7 +166,7 @@ def test_the_pyramid_step_writes_the_heights_in_one_file(tmp_path):
     # The squeezed datafile is written whatever is listed
     assert sorted(result.derived) == ["pyramid", "squeezed"]
     assert _files(result, "pyramid") == ["pyramid.ozx"]
-    assert result.derived["pyramid"]["version"] == "1"
+    assert result.derived["pyramid"]["version"] == "2"
     with open(os.path.join(str(tmp_path), "pyramid.ozx"), "rb") as fobj:
         assert fobj.read(2) == b"PK"  # a ZIP
 
