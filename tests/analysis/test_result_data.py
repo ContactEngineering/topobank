@@ -10,6 +10,7 @@ from unittest import mock
 
 import numpy as np
 import pytest
+from django.core.files.base import ContentFile
 
 from topobank.analysis import models as analysis_models
 from topobank.analysis.models import RESULT_FILE_BASENAME, Workflow, WorkflowResult
@@ -177,14 +178,15 @@ def test_a_resubmitted_result_drops_the_previous_copy(two_topos, returning_workf
 
 
 @pytest.mark.django_db
-def test_non_finite_values_are_stored(two_topos, test_workflow, monkeypatch):
-    """The database stores standard JSON only, which has no NaN or Infinity; a
-    result file has them, e.g. for a roughness parameter that is undefined."""
+def test_non_finite_values_are_stored_as_null(two_topos, test_workflow, monkeypatch):
+    """JSON has no NaN or Infinity: a value that is not finite, e.g. a roughness
+    parameter that is undefined, is written to the result file as null, which
+    every reader of the file can parse, and is None in the result."""
 
     def topography_implementation(self, analysis, progress_recorder=None, timer=None):
         return {
             "name": "Non-finite",
-            "undefined": np.float32("nan"),  # written as NaN
+            "undefined": np.float32("nan"),
             "large": math.inf,
             "small": -math.inf,
             "rows": [{"value": np.float32("nan")}, {"value": 1.5}],
@@ -201,25 +203,34 @@ def test_non_finite_values_are_stored(two_topos, test_workflow, monkeypatch):
 
     analysis = WorkflowResult.objects.get(pk=analysis.pk)
     assert analysis.task_state == WorkflowResult.SUCCESS
+    content = analysis.folder.find_file(f"{RESULT_FILE_BASENAME}.json").read()
+    json.loads(content, parse_constant=_refuse)
     assert analysis.result_data is not None
     with _no_storage_reads():
         metadata = analysis.result
-    assert math.isnan(metadata["undefined"])
-    assert metadata["large"] == math.inf
-    assert metadata["small"] == -math.inf
-    assert math.isnan(metadata["rows"][0]["value"])
-    assert metadata["rows"][1]["value"] == 1.5
+    assert metadata["undefined"] is None
+    assert metadata["large"] is None
+    assert metadata["small"] is None
+    assert metadata["rows"] == [{"value": None}, {"value": 1.5}]
+
+
+def _refuse(constant):
+    raise ValueError(f"{constant} is not JSON")
 
 
 @pytest.mark.django_db
 def test_non_finite_values_are_stored_when_first_read(test_workflow):
-    """An older result whose file holds `Infinity` gets its copy like any other,
-    the first time it is read."""
+    """An older result whose file holds `NaN` or `Infinity`, which results were
+    written with before they were written as null, gets its copy like any
+    other, the first time it is read."""
     analysis = TopographyAnalysisFactory()
-    store_split_dict(
-        analysis.folder,
-        RESULT_FILE_BASENAME,
-        {"name": "Older", "large": math.inf, "small": -math.inf, "series": []},
+    analysis.folder.save_file(
+        f"{RESULT_FILE_BASENAME}.json",
+        "der",
+        ContentFile(
+            b'{"name": "Older", "large": Infinity, "small": -Infinity, '
+            b'"undefined": NaN, "series": []}'
+        ),
     )
     WorkflowResult.objects.filter(pk=analysis.pk).update(result_data=None)
     analysis = WorkflowResult.objects.get(pk=analysis.pk)
@@ -232,6 +243,7 @@ def test_non_finite_values_are_stored_when_first_read(test_workflow):
         metadata = analysis.result
     assert metadata["large"] == math.inf
     assert metadata["small"] == -math.inf
+    assert math.isnan(metadata["undefined"])
 
 
 @pytest.mark.django_db
@@ -362,3 +374,35 @@ def test_constants_read_the_same_from_storage_and_database(test_workflow, monkey
         task_state=WorkflowResult.STARTED
     )
     assert WorkflowResult.objects.get(pk=analysis.pk).result["value"] == math.inf
+
+
+@pytest.mark.django_db
+def test_a_run_submitted_again_meanwhile_records_nothing(
+    two_topos, test_workflow, monkeypatch
+):
+    """A resubmission while the run computes takes the row over: the old run,
+    computed for the data as it was, writes neither its result file nor the
+    row, which stays the new run's."""
+    analysis = _pending_analysis(Topography.objects.first(), "topobank.testing.test")
+    resubmission = str(uuid.uuid4())
+
+    def submitted_again_meanwhile(self, analysis, progress_recorder=None, timer=None):
+        row = WorkflowResult.objects.get(pk=analysis.pk)
+        row.set_pending_state()
+        WorkflowResult.objects.filter(pk=analysis.pk).update(task_id=resubmission)
+        return {"name": "Stale", "xunit": "m", "series": []}
+
+    monkeypatch.setattr(
+        test_workflow.implementation,
+        "topography_implementation",
+        submitted_again_meanwhile,
+    )
+
+    execute_workflow.apply(args=(analysis.id,))
+
+    analysis = WorkflowResult.objects.get(pk=analysis.pk)
+    assert analysis.task_state == WorkflowResult.PENDING
+    assert str(analysis.task_id) == resubmission
+    assert analysis.task_end_time is None
+    assert analysis.result_data is None
+    assert not analysis.folder.exists(f"{RESULT_FILE_BASENAME}.json")

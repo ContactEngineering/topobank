@@ -9,8 +9,10 @@ command path: user lookup, archive parsing, topography creation and property
 import.
 """
 
+import json
 import os
 import tempfile
+import zipfile
 
 import pytest
 from django.core.management import call_command
@@ -27,6 +29,20 @@ from topobank.testing.factories import (
 )
 
 
+def _add_infinite_property(filename):
+    """As an archive of an older version may hold it."""
+    with zipfile.ZipFile(filename) as zf:
+        members = {name: zf.read(name) for name in zf.namelist()}
+    meta = json.loads(members["index.json"])
+    meta["surfaces"][0]["properties"].append(
+        {"name": "endless", "value": float("inf"), "unit": "mm"}
+    )
+    members["index.json"] = json.dumps(meta).encode()
+    with zipfile.ZipFile(filename, "w") as zf:
+        for name, data in members.items():
+            zf.writestr(name, data)
+
+
 @pytest.fixture
 def container_archive(db):
     """Build a real surface container ZIP on disk and return its path."""
@@ -40,6 +56,7 @@ def container_archive(db):
     handle = tempfile.NamedTemporaryFile(mode="wb", suffix=".zip", delete=False)
     export_container_zip(handle, [surface])
     handle.close()
+    _add_infinite_property(handle.name)
     yield handle.name
     os.unlink(handle.name)
 
@@ -56,9 +73,10 @@ def test_import_datasets_creates_surface_with_data(container_archive):
     assert surface.topography_set.count() == 1
     # The import records its provenance in the description.
     assert "Imported from file" in surface.description
-    # Both the categorical and the numerical property were imported.
+    # Both the categorical and the numerical property were imported, but not the
+    # one that is infinite.
     names = set(surface.properties.values_list("name", flat=True))
-    assert {"material", "thickness"} <= names
+    assert names == {"material", "thickness"}
 
 
 @pytest.mark.django_db

@@ -173,10 +173,6 @@ class PermissionSet(AbstractPermissionSet):
                 f"permission '{access_level}'."
             )
 
-    def notify_users(self, sender, verb, description):
-        """Notify all users with permissions except sender"""
-        pass  # No-op for mock
-
     def get_users(self):
         """Return all users with their permissions"""
         return [(perm.user, perm.allow) for perm in self.user_permissions.all()]

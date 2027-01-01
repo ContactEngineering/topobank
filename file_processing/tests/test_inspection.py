@@ -134,7 +134,7 @@ def test_inspection_needs_no_database(tmp_path):
     assert {name: entry["version"] for name, entry in result.derived.items()} == {
         "deepzoom": "2",
         "squeezed": steps.SqueezedStep.version,
-        "thumbnail": "1",
+        "thumbnail": "2",
     }
     for key in result.written_keys():
         assert os.path.getsize(os.path.join(str(tmp_path), key)) > 0

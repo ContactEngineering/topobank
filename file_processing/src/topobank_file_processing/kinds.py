@@ -342,6 +342,79 @@ class LineScanAdapter(SurfaceTopographyAdapter):
         return image_file
 
 
+#: Number of values of a map that `_shrink` averages at a time
+_SHRINK_BLOCK_SIZE = 2**18
+
+
+def _shrink(heights, width, height):
+    """
+    Average a map over blocks of points, along each axis the largest that
+    leave at least `width` and `height` points, so that an image of that size
+    is rendered from a map of about its size rather than from all points.
+
+    The averages are taken window by window: the memory needed on top of
+    `heights` is that of about `_SHRINK_BLOCK_SIZE` values, and of one block
+    where a single block is larger than that. Undefined points are left out
+    of the averages, and a block without a defined point is undefined. Points
+    beyond the last full block (fewer than a block's side along each axis)
+    are left out.
+
+    Parameters
+    ----------
+    heights : np.ndarray, np.ma.MaskedArray or HeightsView
+        The map, first axis along `width`. Indexed with slices only.
+    width, height : int
+        Size of the image.
+
+    Returns
+    -------
+    shrunk : np.ndarray or np.ma.MaskedArray
+        The averages; the heights themselves if the map has fewer than twice
+        the points of the image along both axes.
+    """
+    nx, ny = heights.shape
+    fx, fy = max(1, nx // max(1, width)), max(1, ny // max(1, height))
+    if fx == 1 and fy == 1:
+        return heights[:, :]
+    mx, my = nx // fx, ny // fy
+    sums = np.empty((mx, my))
+    # Numbers of defined points, from the first window on that has undefined
+    # ones (a window of `heights_view` is masked only where it has to be)
+    counts = None
+    # Whole blocks per window: as many rows of blocks as fit, and of a single
+    # row that does not fit as many blocks as do
+    step_x = max(1, _SHRINK_BLOCK_SIZE // (fx * fy * my))
+    step_y = my if step_x > 1 else max(1, _SHRINK_BLOCK_SIZE // (fx * fy))
+    for x0 in range(0, mx, step_x):
+        x1 = min(mx, x0 + step_x)
+        for y0 in range(0, my, step_y):
+            y1 = min(my, y0 + step_y)
+            window = heights[x0 * fx:x1 * fx, y0 * fy:y1 * fy]
+            shape = (x1 - x0, fx, y1 - y0, fy)
+            if np.ma.is_masked(window):
+                if counts is None:
+                    counts = np.full((mx, my), fx * fy, dtype=np.int64)
+                defined = ~np.ma.getmaskarray(window)
+                counts[x0:x1, y0:y1] = defined.reshape(shape).sum(axis=(1, 3))
+                window = np.where(defined, np.ma.getdata(window), 0)
+            else:
+                window = np.ma.getdata(window)
+            sums[x0:x1, y0:y1] = window.reshape(shape).sum(axis=(1, 3), dtype=float)
+    if counts is not None:
+        empty = counts == 0
+        return np.ma.masked_array(sums / np.where(empty, 1, counts), mask=empty)
+    return sums / (fx * fy)
+
+
+def _heights_by_window(data):
+    """The heights of the map `data`, as an array that is evaluated where it
+    is sliced if SurfaceTopography has one (`heights_view`): the detrended
+    heights of a map that is shrunk are then evaluated window by window, not
+    as a whole."""
+    heights_view = getattr(data, "heights_view", None)
+    return data.heights() if heights_view is None else heights_view()
+
+
 @register_adapter
 class TopographyMapAdapter(SurfaceTopographyAdapter):
     """A two-dimensional map of heights."""
@@ -366,13 +439,18 @@ class TopographyMapAdapter(SurfaceTopographyAdapter):
         else:
             height = height2
 
-        # Heights rescaled to [0, 1]
-        heights = data.heights()
+        # Heights rescaled to [0, 1], of a map shrunk to about the size of the
+        # thumbnail first: the colors take 32 bytes per point
+        heights = _shrink(_heights_by_window(data), width, height)
         mx, mn = heights.max(), heights.min()
         span = mx - mn
-        if span == 0:
-            # A perfectly flat map: normalizing would hand NaNs to the colormap
-            heights = np.zeros_like(heights)
+        if span is np.ma.masked:
+            # No defined point: all of it in the color of undefined data
+            pass
+        elif span <= 64 * np.finfo(float).eps * max(abs(mx), abs(mn)):
+            # A flat map: normalizing would hand NaNs to the colormap, or
+            # stretch the rounding errors of the averages over all colors
+            heights = heights * 0
         else:
             heights = (heights - mn) / span
         import matplotlib
