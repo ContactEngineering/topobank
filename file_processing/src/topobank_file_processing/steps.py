@@ -104,7 +104,7 @@ class ThumbnailStep:
     """A thumbnail image, `thumbnail.<TOPOBANK_THUMBNAIL_FORMAT>`."""
 
     name = "thumbnail"
-    version = "1"
+    version = "2"
     required = True
 
     def applies_to(self, adapter):

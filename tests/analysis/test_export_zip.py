@@ -309,7 +309,9 @@ def _expire(container):
 
 
 @pytest.mark.django_db
-def test_custodian_also_removes_the_archive_of_an_expired_container():
+def test_custodian_also_removes_the_archive_of_an_expired_container(
+    django_capture_on_commit_callbacks,
+):
     """Expiring a container must not leave its archive behind.
 
     The `manifest` foreign key is SET_NULL, so nothing would ever collect the
@@ -325,14 +327,17 @@ def test_custodian_also_removes_the_archive_of_an_expired_container():
     assert default_storage.exists(storage_path)
 
     _expire(container)
-    periodic_cleanup()
+    with django_capture_on_commit_callbacks(execute=True):
+        periodic_cleanup()
 
     assert not Manifest.objects.filter(pk=manifest_id).exists()
     assert not default_storage.exists(storage_path)
 
 
 @pytest.mark.django_db
-def test_deleting_a_container_directly_also_removes_the_archive():
+def test_deleting_a_container_directly_also_removes_the_archive(
+    django_capture_on_commit_callbacks,
+):
     """The same has to hold for a single delete, e.g. from the admin."""
     analysis = TopographyAnalysisFactory()
     container = _container(analysis.permissions.user_permissions.first().user)
@@ -341,7 +346,8 @@ def test_deleting_a_container_directly_also_removes_the_archive():
     manifest_id = container.manifest.id
     storage_path = container.manifest.file.name
 
-    container.delete()
+    with django_capture_on_commit_callbacks(execute=True):
+        container.delete()
 
     assert not Manifest.objects.filter(pk=manifest_id).exists()
     assert not default_storage.exists(storage_path)

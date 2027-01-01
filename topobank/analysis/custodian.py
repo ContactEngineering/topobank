@@ -2,12 +2,14 @@ import logging
 from datetime import timedelta
 
 from django.conf import settings
+from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
+from ..files.models import lock_archives
 from ..taskapp.celeryapp import app
 from ..taskapp.utils import custodian_deadline, delete_tolerating_restrict
-from .models import WorkflowResult
+from .models import WorkflowResult, WorkflowResultStaging
 from .zip_model import ResultZipContainer
 
 _log = logging.getLogger(__name__)
@@ -32,8 +34,8 @@ _delete_tolerating_restrict = delete_tolerating_restrict
 
 @app.task
 def periodic_cleanup():
-    # Delete all workflow results that were marked as deprecated and that are
-    # not saved
+    # Delete all workflow results that are out of date, since their subject's
+    # data changed longer than the delay ago, and that are not saved
     analysis_delay = getattr(
         settings, "TOPOBANK_ANALYSIS_DELETE_DELAY", settings.TOPOBANK_DELETE_DELAY
     )
@@ -45,12 +47,25 @@ def periodic_cleanup():
     linked_to_surface = Exists(
         WorkflowResult.surfaces.through.objects.filter(workflowresult=OuterRef("pk"))
     )
-    deprecated = WorkflowResult.objects.filter(
+    has_subject = (
         Q(subject_topography__isnull=False)
         | Q(subject_surface__isnull=False)
         | Q(subject_tag__isnull=False)
-        | linked_to_surface,
-        deprecation_time__lt=timezone.now() - analysis_delay,
+        | linked_to_surface
+    )
+    deprecated = WorkflowResult.objects.filter(
+        # Out of date (see `WorkflowResult.outdated_q`) since the delay; or
+        # marked deprecated (before the data versions were recorded, or when
+        # a dataset of its set was deleted for good). A marked result needs no
+        # surviving subject: deleting the last dataset of a set removes its
+        # last link.
+        (
+            has_subject
+            & WorkflowResult.outdated_q(
+                changed_before=timezone.now() - analysis_delay
+            )
+        )
+        | Q(deprecation_time__lt=timezone.now() - analysis_delay),
         name__isnull=True,
         # Soft-deleted rows belong to the retention clause below; they stay
         # restorable until their window closes.
@@ -60,7 +75,7 @@ def periodic_cleanup():
     if count:
         _log.info(
             f"Custodian: Deleting {count} workflow results because "
-            "they were marked as deprecated."
+            "they are out of date."
         )
         delete_tolerating_restrict(
             deprecated, "deprecated workflow results", deadline=deadline
@@ -99,7 +114,10 @@ def periodic_cleanup():
         _log.info(
             f"Custodian: Deleting {count} temporary ZIP containers of workflow results."
         )
-        q.delete()
+        with transaction.atomic():
+            # The archives of all of them first, in one order
+            lock_archives(q)
+            q.delete()
 
     # Update WorkflowResults stuck in pending state with no Celery task assigned
     q = WorkflowResult.objects.filter(
@@ -129,10 +147,15 @@ def periodic_cleanup():
     horizon = getattr(
         settings, "TOPOBANK_ANALYSIS_PENDING_HORIZON", DEFAULT_PENDING_HORIZON
     )
+    # Rows from before the submission time was recorded have none; a
+    # comparison with NULL matches nothing, so those were never failed. They
+    # are judged by when the row was created.
+    cutoff = timezone.now() - horizon
     q = WorkflowResult.objects.filter(
+        Q(task_submission_time__lt=cutoff)
+        | Q(task_submission_time__isnull=True, created_at__lt=cutoff),
         task_state=WorkflowResult.PENDING,
         task_id__isnull=False,
-        task_submission_time__lt=timezone.now() - horizon,
     )
     count = q.count()
     if count:
@@ -143,6 +166,48 @@ def periodic_cleanup():
             horizon,
         )
         q.update(task_state=WorkflowResult.FAILURE, task_error=LOST_MESSAGE_ERROR)
+
+    discard_abandoned_staging()
+
+
+def discard_abandoned_staging(now=None):
+    """Delete the staging folders of runs that can no longer publish them.
+
+    A run writes its files to a staging folder and deletes it when it ends
+    (`tasks.execute_workflow`). A worker that is killed leaves the folder
+    behind, whatever becomes of the result afterwards: failed as lost,
+    submitted again or deleted. Each folder records when the worker has killed
+    its run at the latest (`WorkflowResultStaging.expires_at`, from the hard
+    time limit the worker enforces), so an expired folder belongs to no run. That is
+    not `reclaim_after`, which `TOPOBANK_TASK_RECLAIM_AFTER` may set below
+    the time a run is allowed: a run taken over may still be writing. A run
+    without a known limit is not bounded, and its folder is kept. Returns
+    how many folders were deleted."""
+    now = now or timezone.now()
+    abandoned = WorkflowResultStaging.objects.filter(
+        expires_at__lt=now
+    ).select_related("folder")
+    discarded = 0
+    for record in abandoned.iterator():
+        try:
+            WorkflowResultStaging.discard(record.folder)
+        except Exception:  # the next pass tries again
+            _log.exception(
+                "Custodian: could not discard staging folder %s of workflow "
+                "result %s (task %s).",
+                record.folder_id,
+                record.result_id,
+                record.task_id,
+            )
+        else:
+            discarded += 1
+    if discarded:
+        _log.info(
+            "Custodian: Deleted %d staging folders of workflow runs that "
+            "ended without cleaning up.",
+            discarded,
+        )
+    return discarded
 
 
 ABANDONED_WAIT_ERROR = (

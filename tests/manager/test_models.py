@@ -9,8 +9,6 @@ from django.apps import apps
 from django.core.files.base import ContentFile
 from django.db import transaction
 from django.db.utils import IntegrityError
-from notifications.models import Notification
-from notifications.signals import notify
 from numpy.testing import assert_allclose
 from topobank_file_processing.files import SQUEEZED_FILENAME
 
@@ -287,100 +285,6 @@ def test_other_methods_about_sharing():
 
 
 @pytest.mark.django_db
-def test_notifications_are_deleted_when_surface_deleted():
-    password = "abcd$1234"
-    user = UserFactory(password=password)
-    surface = SurfaceFactory(created_by=user)
-    surface_id = surface.id
-
-    notify.send(
-        sender=user,
-        verb="create",
-        target=surface,
-        recipient=user,
-        description="You have a new surface",
-    )
-    notify.send(
-        sender=user,
-        verb="info",
-        target=surface,
-        recipient=user,
-        description="Another info.",
-    )
-
-    from django.contrib.contenttypes.models import ContentType
-
-    ct = ContentType.objects.get_for_model(surface)
-
-    assert (
-        Notification.objects.filter(
-            target_content_type=ct, target_object_id=surface_id
-        ).count()
-        == 2
-    )
-
-    #
-    # now delete the surface, the notification is no longer valid and should be also deleted
-    #
-    surface.delete()
-
-    assert (
-        Notification.objects.filter(
-            target_content_type=ct, target_object_id=surface_id
-        ).count()
-        == 0
-    )
-
-
-@pytest.mark.django_db
-def test_notifications_are_deleted_when_topography_deleted():
-    password = "abcd$1234"
-    user = UserFactory(password=password)
-    surface = SurfaceFactory(created_by=user)
-
-    topo = Topography1DFactory(surface=surface)
-    topo_id = topo.id
-
-    notify.send(
-        sender=user,
-        verb="create",
-        target=topo,
-        recipient=user,
-        description="You have a new topography",
-    )
-    notify.send(
-        sender=user,
-        verb="info",
-        target=topo,
-        recipient=user,
-        description="Another info.",
-    )
-
-    from django.contrib.contenttypes.models import ContentType
-
-    ct = ContentType.objects.get_for_model(topo)
-
-    assert (
-        Notification.objects.filter(
-            target_content_type=ct, target_object_id=topo_id
-        ).count()
-        == 2
-    )
-
-    #
-    # now delete the topography, the notification is no longer valid and should be also deleted
-    #
-    topo.delete()
-
-    assert (
-        Notification.objects.filter(
-            target_content_type=ct, target_object_id=topo_id
-        ).count()
-        == 0
-    )
-
-
-@pytest.mark.django_db
 @pytest.mark.parametrize("height_scale_factor", [1, 2])
 @pytest.mark.parametrize("detrend_mode", ["center", "height", "curvature"])
 def test_squeezed_datafile(
@@ -580,3 +484,66 @@ def test_deepcopy_preserves_attachment_metadata(user_bob, handle_usage_statistic
     assert copied.created_by == user_bob
     assert copied.size_bytes == len(content)
     assert copied.content_type == "application/pdf"
+
+
+@pytest.mark.django_db
+def test_descendant_surfaces_of_tags_with_the_same_slug(user_alice):
+    """
+    "C++", "C#" and "C" all slugify to "c". Top-level tags may share a slug, so
+    they also share a path, and the descendants of one must not be taken for
+    the descendants of another.
+    """
+    surfaces = {}
+    for name in ["C++", "C++/cast", "C#", "C#/alloy", "C"]:
+        surfaces[name] = SurfaceFactory(created_by=user_alice)
+        surfaces[name].tags = [name]
+        surfaces[name].save()
+
+    def descendants(name):
+        tag = Tag.objects.get(name=name)
+        tag.authorize_user(user_alice)
+        return set(tag.get_descendant_surfaces())
+
+    assert descendants("C++") == {surfaces["C++"], surfaces["C++/cast"]}
+    assert descendants("C#") == {surfaces["C#"], surfaces["C#/alloy"]}
+    assert descendants("C") == {surfaces["C"]}
+
+
+@pytest.mark.django_db
+def test_descendant_surfaces_are_matched_case_sensitively(user_alice):
+    """
+    The tree is case-sensitive: "c/alloy" is the child of a tag "c", which is
+    created with it, and not of the existing tag "C".
+    """
+    surfaces = {}
+    for name in ["C", "C/cast", "c/alloy"]:
+        surfaces[name] = SurfaceFactory(created_by=user_alice)
+        surfaces[name].tags = [name]
+        surfaces[name].save()
+
+    assert Tag.objects.get(name="c/alloy").parent == Tag.objects.get(name="c")
+
+    def descendants(name):
+        tag = Tag.objects.get(name=name)
+        tag.authorize_user(user_alice)
+        return set(tag.get_descendant_surfaces())
+
+    assert descendants("C") == {surfaces["C"], surfaces["C/cast"]}
+    assert descendants("c") == {surfaces["c/alloy"]}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("update_fields", [("name",), ["name"], {"name"}])
+def test_a_partial_save_of_a_dataset_restores_its_attachments(update_fields):
+    """`update_fields` is any iterable; a dataset that lost its attachments
+    folder gets a new one, saved with the fields named."""
+    surface = SurfaceFactory()
+    Surface.objects.filter(pk=surface.pk).update(attachments=None)
+    surface = Surface.objects.get(pk=surface.pk)
+    surface.name = "Renamed"
+
+    surface.save(update_fields=update_fields)
+
+    surface.refresh_from_db()
+    assert surface.name == "Renamed"
+    assert surface.attachments is not None

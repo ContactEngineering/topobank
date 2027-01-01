@@ -23,4 +23,5 @@ finds.
 - `rendering`: thumbnail and JPEG deep zoom writers
 - `steps`: the processing steps that write derived files
 - `inspection`: `inspect_datafile`, the compute core
+- `json_values`: `to_json` and `ExtendedJSONEncoder`, values as JSON
 """

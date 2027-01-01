@@ -252,6 +252,14 @@ class Command(BaseCommand):
                             f"Processing property {prop_idx + 1}/{num_properties} in archive..."
                         )
                     )
+                    if not prop_meta.has_value:
+                        self.stdout.write(
+                            self.style.WARNING(
+                                f"Skipping property '{prop_meta.name}': its value is "
+                                f"not a finite number."
+                            )
+                        )
+                        continue
                     unit = prop_meta.unit
                     Property.objects.create(
                         surface=surface,

@@ -3,11 +3,17 @@
 import os
 
 import numpy as np
+import pydantic
+import pytest
 from numpy.testing import assert_allclose
 from SurfaceTopography import NonuniformLineScan, open_topography
 
 from topobank_file_processing.metadata import detrend_parameters
-from topobank_file_processing.readers import read_topography
+from topobank_file_processing.readers import (
+    instrument_info,
+    instrument_parameters_model,
+    read_topography,
+)
 
 from fp_helpers import parameters
 
@@ -54,6 +60,83 @@ def test_the_stored_instrument_replaces_the_files():
     assert topography.info["instrument"] == {
         "name": "AFM",
         "parameters": {"tip_radius": {"value": 10, "unit": "nm"}},
+    }
+
+
+#
+# Instrument parameters without a value
+#
+
+
+def test_a_parameter_without_a_value_is_not_set():
+    """The form stores the unit of a field that was left empty. Such a
+    measurement could not be read: '' is no number."""
+    stored = {
+        "resolution": {"unit": "nm", "value": ""},
+        "tip_radius": {"unit": "nm", "value": "7"},
+    }
+
+    assert instrument_info("AFM", stored) == {
+        "instrument": {
+            "name": "AFM",
+            "parameters": {"tip_radius": {"value": 7.0, "unit": "nm"}},
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"unit": "nm", "value": ""},
+        {"unit": "nm", "value": "   "},
+        {"unit": "nm", "value": None},
+        {"unit": "nm"},
+        {},
+        None,
+        "",
+    ],
+)
+def test_the_ways_a_parameter_has_no_value(entry):
+    model = instrument_parameters_model({"resolution": entry})
+
+    assert model.resolution is None
+    assert model == instrument_parameters_model({})
+
+
+def test_no_stored_parameters_are_no_parameters():
+    assert instrument_parameters_model(None) == instrument_parameters_model({})
+
+
+def test_a_value_of_zero_is_a_value():
+    model = instrument_parameters_model({"resolution": {"unit": "nm", "value": 0}})
+
+    assert model.resolution.value == 0
+
+
+def test_a_value_that_is_no_number_is_still_refused():
+    with pytest.raises(pydantic.ValidationError):
+        instrument_parameters_model({"resolution": {"unit": "nm", "value": "fine"}})
+
+
+def test_a_measurement_with_a_parameter_without_a_value_is_read(tmp_path):
+    fn = os.path.join(tmp_path, "heights.txt")
+    np.savetxt(fn, np.arange(12.0).reshape(3, 4))
+    params = parameters(
+        size_x=4.0,
+        size_y=3.0,
+        unit="µm",
+        instrument_name="AFM",
+        instrument_parameters={
+            "resolution": {"unit": "nm", "value": ""},
+            "tip_radius": {"unit": "nm", "value": "7"},
+        },
+    )
+
+    topography = read_topography(open_topography(fn), params, apply_filters=False)
+
+    assert topography.info["instrument"] == {
+        "name": "AFM",
+        "parameters": {"tip_radius": {"value": 7.0, "unit": "nm"}},
     }
 
 

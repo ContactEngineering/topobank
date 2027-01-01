@@ -71,9 +71,6 @@ class AbstractPermissionSet(models.Model):
     def get_users(self) -> list:
         raise NotImplementedError
 
-    def notify_users(self, sender, verb, description):
-        raise NotImplementedError
-
     class Meta:
         abstract = True
 

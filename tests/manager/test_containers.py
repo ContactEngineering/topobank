@@ -13,8 +13,13 @@ from unittest import mock
 import pytest
 import yaml
 from django.core.files.base import ContentFile
-from django.db import DatabaseError, OperationalError, connection, connections
-from notifications.models import Notification
+from django.db import (
+    DatabaseError,
+    OperationalError,
+    connection,
+    connections,
+    transaction,
+)
 from topobank_file_processing.files import SQUEEZED_FILENAME
 
 import topobank
@@ -23,6 +28,8 @@ from topobank.manager.export_zip import export_container_zip
 from topobank.manager import import_zip
 from topobank.manager.import_zip import import_container_zip, load_container_metadata
 from topobank.manager.models import Surface, Tag, Topography
+from topobank.manager.storage import delete_keys
+from topobank.notifications.models import Notification
 from topobank.testing.factories import (
     PropertyFactory,
     SurfaceFactory,
@@ -182,7 +189,7 @@ def test_import():
     assert (
         Notification.objects.filter(
             recipient=user,
-            verb="imported",
+            verb="dataset",
             description__startswith="Successfully import digital surface twin",
         ).count()
         == 1
@@ -905,6 +912,125 @@ def test_a_failure_while_storing_leaves_no_files_in_storage():
 
 
 @pytest.mark.django_db
+def test_stored_keys_lists_every_file_the_import_stores():
+    # The measurement's data file and both attachments, as storage names them
+    filename = _container_with_attachments(
+        [("a.txt", b"a" * 100)], topo_attachments=[("b.txt", b"b" * 100)]
+    )
+    stored, storage, patch = _stored_names()
+    stored_keys = []
+    try:
+        with patch, zipfile.ZipFile(filename, mode="r") as zf:
+            import_container_zip(zf, UserFactory(), stored_keys=stored_keys)
+    finally:
+        os.remove(filename)
+    assert len(stored) == 3
+    assert sorted(stored_keys) == sorted(stored)
+
+
+@pytest.mark.django_db
+def test_a_failed_import_keeps_the_files_of_an_earlier_one_on_the_same_list():
+    # One list for two imports: the second fails after storing an attachment
+    # and removes its own files, not those of the first, whose rows exist
+    storage = Manifest._meta.get_field("file").storage
+    user = UserFactory()
+    stored_keys = []
+    first = _container_with_attachments([("a.txt", b"a" * 100)])
+    second = _container_with_attachments([("a.txt", b"a" * 100)])
+    _declare_size(second, _measurement_name(second), 1)
+    try:
+        with zipfile.ZipFile(first, mode="r") as zf:
+            (surface,) = import_container_zip(zf, user, stored_keys=stored_keys)
+        earlier = list(stored_keys)
+        assert len(earlier) == 2
+        after_first = _listing(storage)
+        stored, _, patch = _stored_names()
+        with patch, mock.patch(
+            "topobank.manager.import_zip.check_contents"
+        ), zipfile.ZipFile(second, mode="r") as zf:
+            with pytest.raises(Exception):
+                import_container_zip(zf, user, stored_keys=stored_keys)
+    finally:
+        os.remove(first)
+        os.remove(second)
+    # The second import did store something, which is gone again
+    assert stored
+    assert _listing(storage) == after_first
+    assert all(storage.exists(key) for key in earlier)
+    assert Surface.objects.filter(pk=surface.pk).exists()
+    # The list names the files that are there
+    assert stored_keys == earlier
+
+
+@pytest.mark.django_db
+def test_a_failed_import_keeps_the_keys_of_the_files_it_could_not_delete():
+    # Storage is out of reach for one of the files when the failed import
+    # cleans up: that file is still there, and so is its key, after the keys
+    # of an earlier import, so that the caller can delete it later
+    storage = Manifest._meta.get_field("file").storage
+    user = UserFactory()
+    stored_keys = []
+    first = _container_with_attachments([("a.txt", b"a" * 100)])
+    second = _container_with_attachments(
+        [("a.txt", b"a" * 100), ("b.txt", b"b" * 100)]
+    )
+    _declare_size(second, _measurement_name(second), 1)
+    asked = []
+
+    def delete_all_but_the_first(storage, keys):
+        keys = list(keys)
+        asked.extend(keys)
+        return keys[:1] + delete_keys(storage, keys[1:])
+
+    try:
+        with zipfile.ZipFile(first, mode="r") as zf:
+            import_container_zip(zf, user, stored_keys=stored_keys)
+        earlier = list(stored_keys)
+        after_first = _listing(storage)
+        with mock.patch(
+            "topobank.manager.import_zip.delete_keys", delete_all_but_the_first
+        ), mock.patch(
+            "topobank.manager.import_zip.check_contents"
+        ), zipfile.ZipFile(second, mode="r") as zf:
+            with pytest.raises(Exception):
+                import_container_zip(zf, user, stored_keys=stored_keys)
+    finally:
+        os.remove(first)
+        os.remove(second)
+    # The second import stored two attachments and asked to delete only those
+    assert len(asked) == 2
+    assert not set(asked) & set(earlier)
+    # The one that could not be deleted is still listed; the other is not
+    assert stored_keys == earlier + asked[:1]
+    assert _listing(storage) - after_first == set(asked[:1])
+    # With its key, the caller deletes it once storage is back
+    assert delete_keys(storage, stored_keys[len(earlier):]) == []
+    assert _listing(storage) == after_first
+
+
+@pytest.mark.django_db
+def test_stored_keys_let_a_caller_remove_the_files_when_it_rolls_back():
+    # A caller whose own transaction goes on after the import, and fails: the
+    # rows are rolled back, and with the keys it can remove their files without
+    # asking the database, which may no longer answer
+    filename = _container_with_attachments([("a.txt", b"a" * 100)])
+    storage = Manifest._meta.get_field("file").storage
+    before = _listing(storage)
+    stored_keys = []
+    try:
+        with pytest.raises(RuntimeError, match="after the import"):
+            with transaction.atomic(), zipfile.ZipFile(filename, mode="r") as zf:
+                import_container_zip(zf, UserFactory(), stored_keys=stored_keys)
+                raise RuntimeError("the caller fails after the import")
+    finally:
+        os.remove(filename)
+    assert not Surface.objects.filter(description__contains="Imported").exists()
+    assert len(stored_keys) == 2
+    delete_keys(storage, stored_keys)
+    assert _listing(storage) - before == set()
+
+
+@pytest.mark.django_db
 def test_import_rejects_a_measurement_file_named_twice():
     # Stored once for each time it is named, but in the archive only once
     filename = _container_with_measurements(2)
@@ -1180,6 +1306,29 @@ def test_import_accepts_the_same_name_in_different_places():
     finally:
         os.remove(filename)
     assert len(surfaces) == 2
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("rewrite", [_rewrite_index, _as_legacy])
+@pytest.mark.parametrize("value", [None, float("inf"), float("nan")])
+def test_import_skips_a_property_that_is_not_finite(value, rewrite, caplog):
+    # Older versions wrote NaN as null and an infinity as `Infinity`
+    def change(meta):
+        meta["surfaces"][0]["properties"] = [
+            {"name": "bad", "value": value, "unit": "m"},
+            {"name": "text", "value": "Infinity"},
+        ]
+
+    filename = rewrite(_container_with_measurements(1), change)
+    try:
+        with zipfile.ZipFile(filename) as zf:
+            (imported,) = import_container_zip(zf, UserFactory())
+    finally:
+        os.remove(filename)
+    assert [(p.name, p.value) for p in imported.properties.all()] == [
+        ("text", "Infinity")
+    ]
+    assert "Skipping property 'bad'" in caplog.text
 
 
 @pytest.mark.django_db
