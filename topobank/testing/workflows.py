@@ -5,6 +5,7 @@ import numpy as np
 import pydantic
 from django.core.files.base import ContentFile
 from muTimer import Timer
+from topobank_file_processing.json_values import ExtendedJSONEncoder
 
 from ..analysis.models import RESULT_FILE_BASENAME, Workflow
 from ..analysis.outputs import OutputFile
@@ -12,7 +13,6 @@ from ..analysis.registry import register_implementation
 from ..analysis.workflows import WorkflowDefinition, WorkflowImplementation
 from ..manager.models import Surface, Tag, Topography
 from ..supplib.dict import store_split_dict
-from ..supplib.json import ExtendedJSONEncoder
 
 
 @register_implementation

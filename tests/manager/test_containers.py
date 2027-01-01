@@ -1309,6 +1309,29 @@ def test_import_accepts_the_same_name_in_different_places():
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("rewrite", [_rewrite_index, _as_legacy])
+@pytest.mark.parametrize("value", [None, float("inf"), float("nan")])
+def test_import_skips_a_property_that_is_not_finite(value, rewrite, caplog):
+    # Older versions wrote NaN as null and an infinity as `Infinity`
+    def change(meta):
+        meta["surfaces"][0]["properties"] = [
+            {"name": "bad", "value": value, "unit": "m"},
+            {"name": "text", "value": "Infinity"},
+        ]
+
+    filename = rewrite(_container_with_measurements(1), change)
+    try:
+        with zipfile.ZipFile(filename) as zf:
+            (imported,) = import_container_zip(zf, UserFactory())
+    finally:
+        os.remove(filename)
+    assert [(p.name, p.value) for p in imported.properties.all()] == [
+        ("text", "Infinity")
+    ]
+    assert "Skipping property 'bad'" in caplog.text
+
+
+@pytest.mark.django_db
 def test_import_accepts_metadata_at_the_database_limits():
     # Exactly at each limit fits the column, so the checks must not be off by
     # one; the import then succeeds

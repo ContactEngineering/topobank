@@ -1,3 +1,5 @@
+import math
+
 import pint
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -32,6 +34,19 @@ class Property(PermissionMixin, models.Model):
                     )
                 ),
                 name="property_category_key_iff_categorical",
+            ),
+            # Neither NaN (which PostgreSQL orders above infinity) nor an
+            # infinity: JSON cannot hold them. `validate()` says so in words;
+            # this catches a row written without save().
+            models.CheckConstraint(
+                condition=(
+                    models.Q(value_numerical__isnull=True)
+                    | models.Q(
+                        value_numerical__gt=float("-inf"),
+                        value_numerical__lt=float("inf"),
+                    )
+                ),
+                name="property_value_is_finite",
             ),
         ]
 
@@ -102,6 +117,7 @@ class Property(PermissionMixin, models.Model):
         - 3. if `value_categorical` is not `None`, unit is `None`
 
         This enforces the definition of a categorical values -> no units.
+        - 4. `value_numerical` is a finite number, not NaN or an infinity
 
         IMPORTANT!
         The opposite is not the case!
@@ -122,6 +138,11 @@ class Property(PermissionMixin, models.Model):
         if self.value_categorical is not None and self.unit is not None:
             raise ValidationError(
                 "If the Property is categorical, the unit must be None"
+            )
+        # Invariant 4
+        if not self.has_finite_value:
+            raise ValidationError(
+                f"The value of property '{self.name}' must be a finite number."
             )
         # Check unit
         if self.unit is not None:
@@ -169,6 +190,18 @@ class Property(PermissionMixin, models.Model):
         copy.surface = to_surface
         copy.permissions = to_surface.permissions
         copy.save()
+
+    @property
+    def has_finite_value(self):
+        """False if the value is NaN or an infinity, which `save` refuses."""
+        if self.value_numerical is None:
+            return True
+        try:
+            # float(): the field also takes a number as text
+            return math.isfinite(float(self.value_numerical))
+        except (OverflowError, TypeError, ValueError):
+            # An integer beyond the range of a float, or no number at all
+            return False
 
     @property
     def is_numerical(self):

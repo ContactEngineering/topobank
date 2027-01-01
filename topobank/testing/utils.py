@@ -288,7 +288,7 @@ class InMemoryFolder:
         self.files[filename] = data.encode("utf-8") if isinstance(data, str) else data
 
     def save_json(self, filename, data):
-        from ..supplib.json import ExtendedJSONEncoder
+        from topobank_file_processing.json_values import ExtendedJSONEncoder
 
         self.files[filename] = json.dumps(data, cls=ExtendedJSONEncoder).encode("utf-8")
 

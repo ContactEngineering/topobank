@@ -3,7 +3,6 @@
 import json
 
 import pytest
-
 from topobank_file_processing.json_values import to_json
 
 
@@ -81,3 +80,51 @@ def test_a_default_decides_on_values_that_are_none_of_these():
 
     with pytest.raises(TypeError):
         to_json({"a": object()}, default=refuse)
+
+
+def test_keys_are_written_as_json_dumps_writes_them():
+    """None, True and False must not collide with the keys "None", "True" and
+    "False"."""
+    value = {None: 1, "None": 2, True: 3, "True": 4, False: 5, 6: 7}
+    assert to_json(value) == {
+        "null": 1,
+        "None": 2,
+        "true": 3,
+        "True": 4,
+        "false": 5,
+        "6": 7,
+    }
+    assert json.loads(json.dumps(to_json(value))) == json.loads(json.dumps(value))
+
+
+def test_numpy_keys_that_are_not_finite_are_written_as_json_spells_them():
+    import numpy as np
+
+    assert to_json({np.float32("nan"): 1, np.float64("-inf"): 2}) == {
+        "NaN": 1,
+        "-Infinity": 2,
+    }
+
+
+def test_keys_that_are_not_finite_are_written_as_json_dumps_writes_them():
+    """NaN and infinities must not collide with the keys "nan", "inf" and
+    "-inf"."""
+    value = {
+        float("nan"): 1,
+        "nan": 2,
+        float("inf"): 3,
+        "inf": 4,
+        float("-inf"): 5,
+        "-inf": 6,
+        1.5: 7,
+    }
+    assert to_json(value) == {
+        "NaN": 1,
+        "nan": 2,
+        "Infinity": 3,
+        "inf": 4,
+        "-Infinity": 5,
+        "-inf": 6,
+        "1.5": 7,
+    }
+    assert json.loads(json.dumps(to_json(value))) == json.loads(json.dumps(value))

@@ -1,3 +1,4 @@
+import logging
 import zipfile
 import zlib
 from typing import Optional
@@ -32,6 +33,8 @@ from .container_schema import (
 )
 from .models import Surface, Tag, Topography
 from .storage import delete_keys
+
+_log = logging.getLogger(__name__)
 
 #: Ceiling on the size of the metadata file of a container
 MAX_METADATA_BYTES = 10 * 1024**2
@@ -723,6 +726,14 @@ def _import_surfaces(meta, surface_zip, user, tag, surfaces, stored_keys):
             from topobank.properties.models import Property
 
             for property_meta in surface_meta.properties:
+                if not property_meta.has_value:
+                    _log.warning(
+                        "Skipping property %r of imported dataset %s: its value is "
+                        "not a finite number.",
+                        property_meta.name,
+                        surface.id,
+                    )
+                    continue
                 Property.objects.create(
                     surface=surface,
                     name=property_meta.name,

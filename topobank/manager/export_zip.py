@@ -15,9 +15,9 @@ from django.conf import settings
 from django.utils.text import slugify
 from django.utils.timezone import now
 from topobank_file_processing.files import SQUEEZED_FILENAME
+from topobank_file_processing.json_values import ExtendedJSONEncoder
 
 import topobank
-from topobank.supplib.json import ExtendedJSONEncoder
 
 from .container_schema import CONTAINER_METADATA_FILENAME, ContainerMeta
 from .models import Topography
