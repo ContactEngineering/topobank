@@ -14,6 +14,16 @@ from .kinds import UnsupportedChannelError, adapter_of_data
 from .schemas import GLOBAL_DETREND_MODES
 
 
+def applied_detrend_mode(detrend_mode):
+    """
+    The trend that reading a map with `detrend_mode` removes from it as a
+    whole (see `readers.read_topography`): the mode itself, and the mean
+    height for the scan line modes, which align the lines and then center the
+    map.
+    """
+    return detrend_mode if detrend_mode in GLOBAL_DETREND_MODES else "center"
+
+
 def visualization_topography(st_topo, detrend_mode, visualization_detrend_mode):
     """
     Return the topography as its thumbnail and deep zoom images show it.

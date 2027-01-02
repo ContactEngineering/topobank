@@ -375,15 +375,21 @@ def _inspect(source, params, writer, timer, label, result, reraise=()):
             with timer("refresh_bandwidth_cache"):
                 fields.update(bandwidth_fields(st_topo))
 
-        # The deployment's processing steps, each writing its derived files
+        # The deployment's processing steps, each writing its derived files.
+        # They share the data in the form the adapter evaluates it to once
+        # (for heights: with the filters applied), and the data as read is
+        # given up: of a large map, each of the two takes gigabytes.
         result.complete = True
+        with timer("evaluate"):
+            data = adapter.evaluated(st_topo)
+        del st_topo
         for step in resolve_steps(current.steps):
             if not step.applies_to(adapter):
                 continue
             with timer(f"step:{step.name}"):
                 try:
                     result.derived[step.name] = run_step(
-                        step, st_topo, adapter, current, writer
+                        step, data, adapter, current, writer
                     )
                 except reraise:
                     # E.g. the worker is out of time, which is no fault of the

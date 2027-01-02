@@ -193,7 +193,7 @@ def test_the_derived_files_are_referenced_where_they_were_written(broker, writte
     assert stored.kind == "topography-map"
     assert sorted(stored.processing_steps.values_list("name", "version")) == [
         ("deepzoom", "2"),
-        ("pyramid", "1"),
+        ("pyramid", "2"),
         ("squeezed", SqueezedStep.version),
         ("thumbnail", ThumbnailStep.version),
     ]
