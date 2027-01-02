@@ -91,6 +91,15 @@ def test_removing_and_restoring_a_measurement_modify_the_dataset(surface, topo):
 
 
 @pytest.mark.django_db
+def test_restoring_a_dataset_modifies_it(surface, topo):
+    surface.lazy_delete(deleted_by=UserFactory())
+    _age(surface)
+    Surface.all_objects.get(pk=surface.pk).restore()
+    assert Topography.objects.filter(pk=topo.pk).exists()
+    assert _modified(surface)
+
+
+@pytest.mark.django_db
 def test_deleting_a_measurement_for_good_modifies_the_dataset(surface, topo):
     topo.delete()
     assert not Topography.all_objects.filter(pk=topo.pk).exists()

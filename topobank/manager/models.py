@@ -1023,6 +1023,8 @@ class Surface(PermissionMixin, models.Model, SubjectMixin):
         # The data version stays: the data of a deleted dataset cannot change,
         # so that the analyses restored with it are as current as before
         self.save(update_fields=["deleted_at", "deleted_by"])
+        # ...but its measurements are back, as if each had been restored
+        Surface.measurements_modified(self.pk)
         # The search document includes the measurements, which were hidden.
         # Built from the row as locked, not from this instance, whose name or
         # description may predate an edit.
