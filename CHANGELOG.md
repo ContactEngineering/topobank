@@ -16,6 +16,24 @@ trailing period.
 
 <!-- towncrier release notes start -->
 
+# 1.80.0 (2027-01-02)
+
+- API: `nan_to_none` and `none_to_nan` in topobank.supplib.json are deprecated
+  (#1514)
+- BUG: A property of a dataset can no longer be NaN or infinite; a migration
+  deletes those that are, and a ZIP import skips them (#1514)
+- BUG: An analysis of a measurement whose file could not be read says so,
+  instead of failing with the errors of every file reader that was tried (#1554)
+- PERF: The processing steps share the measurement with its filters applied
+  once, instead of each filtering a copy of the heights; needs SurfaceTopography
+  1.33.0 (#1549)
+- MAINT: Results are written with every number that is not finite as null, which
+  any JSON reader can parse; ExtendedJSONEncoder converts values with
+  json_values (#1514)
+- MAINT: ExtendedJSONEncoder is now in topobank_file_processing.json_values and
+  needs no Django; it writes durations as PT1M30S and refuses lazy translated
+  text (#1514)
+
 # 1.79.0 (2026-12-30)
 
 - API: Notifications are sent with `topobank.notifications.notify`; the unused
