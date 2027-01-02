@@ -676,3 +676,50 @@ def test_a_run_without_an_enforced_limit_does_not_expire(
     )
 
     assert expires_at is None
+
+
+# ---------------------------------------------------------------------------
+# Measurements whose file was never read
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db
+def test_a_measurement_whose_file_was_never_read_is_not_analysed(
+    two_topos, test_workflow, mocker
+):
+    """Processing the file failed before anything was known about it: the
+    analysis says so instead of failing with the errors of all file readers."""
+    topo = Topography.objects.first()
+    Topography.objects.filter(pk=topo.pk).update(
+        task_state=Topography.FAILURE,
+        task_error="tried XYZReader: Could not parse file as XYZ.",
+        resolution_x=None,
+        resolution_y=None,
+    )
+    read = mocker.patch.object(Topography, "read")
+    analysis = _pending_analysis(topo, "topobank.testing.test")
+
+    perform_analysis.apply(args=(analysis.id, True))
+
+    analysis.refresh_from_db()
+    assert analysis.task_state == WorkflowResult.FAILURE
+    assert "could not be read" in analysis.task_error
+    assert topo.name in analysis.task_error
+    assert "XYZReader" not in analysis.task_error
+    read.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_a_measurement_that_was_read_once_is_analysed_although_it_failed_later(
+    two_topos, test_workflow
+):
+    """Its derived data is still there (the raw file got lost, say)"""
+    topo = Topography.objects.first()
+    assert topo.resolution_x is not None
+    Topography.objects.filter(pk=topo.pk).update(task_state=Topography.FAILURE)
+    analysis = _pending_analysis(topo, "topobank.testing.test")
+
+    perform_analysis.apply(args=(analysis.id, True))
+
+    analysis.refresh_from_db()
+    assert analysis.task_state == WorkflowResult.SUCCESS
