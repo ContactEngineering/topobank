@@ -22,6 +22,18 @@ _SURFACE_SEARCH_FIELDS = {"name", "description", "created_by"}
 _TOPOGRAPHY_SEARCH_FIELDS = {"name", "description", "created_by"}
 
 
+def _modify_dataset(topography, surface_id):
+    """Record that the dataset `surface_id` was modified by a change of its
+    measurement `topography`, unless that is marked for deletion: the dataset
+    was modified when it was marked, and deleting it for good (which removes
+    its tags first), as the custodian does days later, changes nothing anybody
+    sees."""
+    if Topography.all_objects.filter(
+        pk=topography.pk, deleted_at__isnull=True
+    ).exists():
+        Surface.measurements_modified(surface_id)
+
+
 @receiver(pre_delete, sender=Topography)
 def pre_delete_topography(sender, instance, using, **kwargs):
     # Lock the dataset, then the measurement, before anything else touches
@@ -37,6 +49,8 @@ def pre_delete_topography(sender, instance, using, **kwargs):
         # The dataset the row is in, which may differ from the one cached on a
         # stale instance: what the deletion does next refers to this one
         instance.surface = surface
+        # Removing a measurement modifies its dataset
+        _modify_dataset(instance, surface.pk)
     instance.remove_files()
 
 
@@ -107,7 +121,8 @@ def _update_parent_search_vector(topography, persisted):
     """Index the dataset of `topography` anew. With `persisted`, the dataset
     the row is in, not the one cached on the instance, which may be stale: a
     stale dataset is no dataset this change concerns, and updating it would
-    lock it out of order (see `Topography._lock_with_dataset`)."""
+    lock it out of order (see `Topography._lock_with_dataset`). Returns the id
+    of the dataset."""
     surface_id = None
     if persisted:
         surface_id = (
@@ -121,6 +136,7 @@ def _update_parent_search_vector(topography, persisted):
     if surface is not None:
         # None where the dataset is deleted along with its measurements
         surface.update_search_vector()
+    return surface_id
 
 
 @receiver(m2m_changed, sender=Surface.tags.through)
@@ -136,7 +152,9 @@ def update_search_vector_on_topography_tags_change(
     sender, instance, action, reverse, **kwargs
 ):
     if action in ("post_add", "post_remove", "post_clear") and not reverse:
-        _update_parent_search_vector(instance, persisted=True)
+        surface_id = _update_parent_search_vector(instance, persisted=True)
+        # Tagging a measurement modifies the dataset it is in
+        _modify_dataset(instance, surface_id)
 
 
 @receiver(pre_delete, sender=ZipContainer)
